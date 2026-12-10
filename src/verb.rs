@@ -19,7 +19,7 @@ use std::path::Path;
 use crate::answer::{self, Answer};
 use crate::batch::{self, Batch, Destination, Operation, WriteType};
 use crate::calculation;
-use crate::cells;
+use crate::cells::{self, Filter};
 use crate::diff::{self, Difference};
 use crate::error::Error;
 use crate::merged;
@@ -96,9 +96,25 @@ pub fn get(path: &Path, targets: &[String], trace: &Trace) -> crate::Result<Answ
 
 /// `cells`: every occupied cell of the sheets named.
 pub fn cells(path: &Path, sheets: &[String], trace: &Trace) -> crate::Result<Answer> {
+    cells_filtered(path, sheets, &Filter::default(), trace)
+}
+
+/// `cells` under `--formulas`, `--strings` or `--ranges`: the occupied cells
+/// of the sheets named that `filter` keeps.
+pub fn cells_filtered(
+    path: &Path,
+    sheets: &[String],
+    filter: &Filter,
+    trace: &Trace,
+) -> crate::Result<Answer> {
     let (mut package, workbook) = open(path, trace)?;
     trace.say(&format!("reading {} sheet(s)", sheets.len()));
-    answer::sheet_cells(&cells::read_sheets(&mut package, &workbook, sheets)?)
+    answer::sheet_cells(&cells::read_sheets(
+        &mut package,
+        &workbook,
+        sheets,
+        filter,
+    )?)
 }
 
 /// `merged`: the merged areas of the sheets named.

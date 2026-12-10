@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 
 use xlsplice::answer;
+use xlsplice::cells::Filter;
 use xlsplice::error::Error;
 use xlsplice::render::OutputMode;
 use xlsplice::verb::{self, Trace};
@@ -81,7 +82,22 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
         Command::Sheets { file } => verb::sheets(&file, &trace),
         Command::Names { file } => verb::names(&file, &trace),
         Command::Get { file, targets } => verb::get(&file, &targets, &trace),
-        Command::Cells { file, sheets } => verb::cells(&file, &sheets, &trace),
+        Command::Cells {
+            file,
+            sheets,
+            formulas,
+            strings,
+            ranges,
+        } => verb::cells_filtered(
+            &file,
+            &sheets,
+            &Filter {
+                formulas,
+                strings,
+                areas: ranges,
+            },
+            &trace,
+        ),
         Command::Merged { file, sheets } => verb::merged(&file, &sheets, &trace),
         Command::Validations { file, sheets } => verb::validations(&file, &sheets, &trace),
         Command::Diff {

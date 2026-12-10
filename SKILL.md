@@ -46,6 +46,7 @@ xlsplice sheets -- book.xlsx
 xlsplice names -- book.xlsx
 xlsplice get -- book.xlsx Inputs!A1 MergedInput
 xlsplice cells -- book.xlsx Inputs
+xlsplice cells --formulas --ranges A1:Z50,AB3 -- book.xlsx Inputs
 xlsplice merged -- book.xlsx Inputs
 xlsplice validations -- book.xlsx Inputs
 xlsplice props get -- book.xlsx
@@ -82,6 +83,18 @@ range covering those cells, such as `A1:AF44`, or `null` for a sheet holding
 none. `protected` is whether the sheet is protected, so that its locked cells
 cannot be edited; it has no field in a row, as `extent` has none.
 Use `cells` to scan a sheet whose layout you do not know.
+
+Three flags narrow what `cells` reports, and only ever drop cells.
+`--formulas` keeps the cells holding a formula, of any role. `--strings`
+keeps the cells whose `type` is `s`, `inlineStr` or `str`; `str` is a
+formula's string result, so this keeps those formula cells too. Given both, a
+cell matching either is kept. `--ranges A1:Z50,AB3` keeps only the cells
+inside one of the areas, written in A1 form with no sheet name, comma-separated
+or with the flag repeated; the areas apply to every sheet named, on top of the
+other two. A cell the sheet does not hold is never a row, even inside a range:
+use `get` to ask about cells that may be empty. `extent` and `protected` are
+still the whole sheet's under any filter. A malformed area exits 2 `usage`
+before the package is opened.
 
 `merged` reads the merged areas of each sheet named, as the sheet declares
 them. A merged area's value is held in its top-left cell and the other cells

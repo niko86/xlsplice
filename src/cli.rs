@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 
 use xlsplice::batch::{Destination, WriteType};
 use xlsplice::help::Topic;
+use xlsplice::reference::Area;
 
 /// Surgical edits to Excel packages.
 #[derive(Debug, Parser)]
@@ -128,7 +129,15 @@ pub enum Command {
     /// whether its format locks it and hides its formula, and each sheet with
     /// whether it is protected. To read cells by address or defined name, use
     /// `get`.
-    #[command(after_help = "Example:\n  xlsplice cells book.xlsx Inputs")]
+    ///
+    /// `--formulas`, `--strings` and `--ranges` narrow the cells reported,
+    /// and only ever drop cells: a cell the sheet does not hold is never a
+    /// row, even inside a range. Each sheet's extent is still that of every
+    /// occupied cell, whatever the filters keep, so a narrowed answer still
+    /// says how far the sheet goes.
+    #[command(
+        after_help = "Examples:\n  xlsplice cells book.xlsx Inputs\n  xlsplice cells book.xlsx Inputs --formulas --ranges A1:Z50,AB3"
+    )]
     Cells {
         /// The package to read.
         #[arg(value_name = "FILE")]
@@ -138,6 +147,28 @@ pub enum Command {
         /// sheet, in the order given.
         #[arg(value_name = "SHEET", required = true)]
         sheets: Vec<String>,
+
+        /// Keep only the cells holding a formula, of any role: plain, a shared
+        /// formula's master or child, array, or data table. With `--strings`,
+        /// a cell matching either is kept.
+        #[arg(long)]
+        formulas: bool,
+
+        /// Keep only the cells whose stored type is a string: `s`,
+        /// `inlineStr`, or `str`, a formula's string result, so this keeps
+        /// such formula cells too. With `--formulas`, a cell matching either
+        /// is kept.
+        #[arg(long)]
+        strings: bool,
+
+        /// Keep only the cells inside at least one of these areas: single
+        /// cells or rectangles in A1 form with no sheet name, separated by
+        /// commas, such as `A1:Z50,AB3`. The flag may be repeated. The areas
+        /// apply to every sheet named, on top of `--formulas` and
+        /// `--strings`. An occupied cell inside them is a row; an empty one
+        /// is not, though `get` would answer it as `empty`.
+        #[arg(long, value_name = "AREAS", value_delimiter = ',', value_parser = area)]
+        ranges: Vec<Area>,
     },
 
     /// List the merged areas of one or more sheets, as each sheet declares
@@ -413,6 +444,18 @@ fn write_type() -> impl TypedValueParser<Value = WriteType> {
         }),
     )
     .map(|name| WriteType::named(&name).expect("clap offers only the names it was given"))
+}
+
+/// What `--ranges` accepts for each area: a cell or a rectangle in A1 form,
+/// read by the same rule as every reference the tool takes, so a malformed
+/// one is clap's to refuse before any package is opened.
+fn area(text: &str) -> Result<Area, String> {
+    Area::parse(text).ok_or_else(|| {
+        format!(
+            "'{text}' is not an area: give a cell or a rectangle in A1 form, such as B2 or \
+             A1:Z50, with no sheet name"
+        )
+    })
 }
 
 /// Whether `--json` appears in `argv` as a flag.

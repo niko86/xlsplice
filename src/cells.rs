@@ -18,7 +18,7 @@ use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
 use crate::package::Package;
-use crate::reference::{Address, Cell};
+use crate::reference::{Address, Area, Cell};
 use crate::relationships::Relationships;
 use crate::strings::SharedStrings;
 use crate::styles::Styles;
@@ -224,17 +224,55 @@ fn read_cell(
     })
 }
 
-/// Read every occupied cell of each sheet `sheets` names, in the order the
-/// sheets were named and, within each, in the order the part holds them.
+/// Which of a sheet's occupied cells `cells` reports: by default all of them.
+///
+/// `formulas` and `strings` are kinds of cell to keep, and a cell matching
+/// any kind given is kept; with neither given, every kind is. `areas` is a
+/// restriction on top: given any, a cell is kept only inside one of them. A
+/// filter only ever drops occupied cells. It never adds a row for a cell the
+/// sheet does not hold, which is what keeps it a filter rather than the range
+/// target ADR-0008 turned down.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Keep the cells holding a formula, of any role.
+    pub formulas: bool,
+    /// Keep the cells whose stored type is a string: a shared string, an
+    /// inline string, or a formula's string result.
+    pub strings: bool,
+    /// Keep only the cells inside at least one of these, on every sheet read.
+    pub areas: Vec<Area>,
+}
+
+impl Filter {
+    /// Whether the cell at `cell`, storing `stored`, is one to report.
+    fn keeps(&self, cell: Cell, stored: &Stored) -> bool {
+        let any_kind = !self.formulas && !self.strings;
+        let of_a_kind = any_kind
+            || (self.formulas && stored.formula.is_some())
+            || (self.strings
+                && matches!(
+                    stored.kind,
+                    StoredType::Shared | StoredType::InlineString | StoredType::FormulaString
+                ));
+        of_a_kind && (self.areas.is_empty() || self.areas.iter().any(|area| area.contains(cell)))
+    }
+}
+
+/// Read the occupied cells `filter` keeps of each sheet `sheets` names, in
+/// the order the sheets were named and, within each, in the order the part
+/// holds them.
 ///
 /// Every sheet is resolved before any part is read, as targets are, and
 /// any cell that cannot be read fails the whole read, for the reason
 /// [`read`] gives. A sheet named twice is answered twice; its part is parsed
-/// once.
+/// once. The filter is applied as each part is walked, so a cell it drops is
+/// never read into a [`ReadCell`]; the extent is still that of every
+/// occupied cell, so a narrowed answer says how far the sheet goes.
 pub fn read_sheets<R: Read + Seek>(
     package: &mut Package<R>,
     workbook: &Workbook,
     sheets: &[String],
+    filter: &Filter,
 ) -> Result<Vec<SheetReport>> {
     let rels = Relationships::read(package, workbook.part())?;
     let resolved: Vec<(String, String)> = sheets
@@ -249,20 +287,30 @@ pub fn read_sheets<R: Read + Seek>(
         }
         let xml = package.read_part_text(part)?;
         let document = worksheet::parsed(xml).map_err(|err| err.within(part))?;
-        let occupied = Worksheet::of(&document)
-            .and_then(|sheet| sheet.occupied())
+        let mut kept = Vec::new();
+        let mut extent = Extent::default();
+        Worksheet::of(&document)
+            .and_then(|sheet| {
+                sheet.occupied(|cell, stored| {
+                    extent.cover(cell);
+                    if filter.keeps(cell, &stored) {
+                        kept.push((cell, stored));
+                    }
+                })
+            })
             .map_err(|err| err.within(part))?;
         let protected = worksheet::sheet_protected(&document).map_err(|err| err.within(part))?;
         held.push(ReadPart {
             part: part.clone(),
-            occupied,
+            kept,
+            extent: extent.spelled(),
             protected,
         });
     }
 
     let wanted = held
         .iter()
-        .flat_map(|read| &read.occupied)
+        .flat_map(|read| &read.kept)
         .any(|(_, cell)| cell.kind == StoredType::Shared);
     let strings = match wanted {
         true => SharedStrings::read(package, &rels)?,
@@ -272,12 +320,12 @@ pub fn read_sheets<R: Read + Seek>(
     resolved
         .into_iter()
         .map(|(sheet, part)| {
-            let (occupied, protected) = held
+            let (kept, extent, protected) = held
                 .iter()
                 .find(|read| read.part == part)
-                .map(|read| (read.occupied.as_slice(), read.protected))
+                .map(|read| (read.kept.as_slice(), read.extent.clone(), read.protected))
                 .unwrap_or_default();
-            let cells = occupied
+            let cells = kept
                 .iter()
                 .map(|(cell, stored)| {
                     let address = Address {
@@ -288,7 +336,7 @@ pub fn read_sheets<R: Read + Seek>(
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(SheetReport {
-                extent: extent(occupied.iter().map(|(cell, _)| *cell)),
+                extent,
                 sheet,
                 cells,
                 protected,
@@ -297,30 +345,54 @@ pub fn read_sheets<R: Read + Seek>(
         .collect()
 }
 
-/// One worksheet part `cells` has read: its occupied cells, and whether it
-/// protects its sheet.
+/// One worksheet part `cells` has read: the occupied cells the filter kept,
+/// the extent of all of them, and whether it protects its sheet.
 struct ReadPart {
     part: String,
-    occupied: Vec<(Cell, Stored)>,
+    kept: Vec<(Cell, Stored)>,
+    extent: Option<String>,
     protected: bool,
 }
 
-/// The smallest rectangle covering `cells`, spelled as a reference, or
-/// `None` for no cells at all.
-fn extent(cells: impl Iterator<Item = Cell>) -> Option<String> {
-    let (mut top, mut left, mut bottom, mut right) = (u32::MAX, u32::MAX, 0, 0);
-    for cell in cells {
-        top = top.min(cell.row());
-        left = left.min(cell.column());
-        bottom = bottom.max(cell.row());
-        right = right.max(cell.column());
+/// The smallest rectangle covering every cell it has been shown, grown one
+/// cell at a time as a part is walked.
+struct Extent {
+    top: u32,
+    left: u32,
+    bottom: u32,
+    right: u32,
+}
+
+impl Default for Extent {
+    /// The extent of no cells, which every cell grows.
+    fn default() -> Self {
+        Extent {
+            top: u32::MAX,
+            left: u32::MAX,
+            bottom: 0,
+            right: 0,
+        }
     }
-    let from = Cell::new(left, top)?;
-    let to = Cell::new(right, bottom)?;
-    Some(match from == to {
-        true => from.a1(),
-        false => format!("{}:{}", from.a1(), to.a1()),
-    })
+}
+
+impl Extent {
+    /// Grow to cover `cell`.
+    fn cover(&mut self, cell: Cell) {
+        self.top = self.top.min(cell.row());
+        self.left = self.left.min(cell.column());
+        self.bottom = self.bottom.max(cell.row());
+        self.right = self.right.max(cell.column());
+    }
+
+    /// The rectangle spelled as a reference, or `None` for no cells at all.
+    fn spelled(&self) -> Option<String> {
+        let from = Cell::new(self.left, self.top)?;
+        let to = Cell::new(self.right, self.bottom)?;
+        Some(match from == to {
+            true => from.a1(),
+            false => format!("{}:{}", from.a1(), to.a1()),
+        })
+    }
 }
 
 /// The typed value a cell's stored text stands for.

@@ -249,18 +249,21 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         })
     }
 
-    /// Every occupied cell the sheet holds, with what it stores, in the order
-    /// the part holds them.
+    /// Hand `each` every occupied cell the sheet holds, with what it stores,
+    /// in the order the part holds them.
     ///
     /// A cell is occupied when it holds a value or a formula; an element
     /// carrying nothing but a style is not, and is left out. Rows and cells
     /// that do not declare where they are follow the one before them, as
     /// [`Worksheet::row`] and [`cell_in`] count them.
-    pub fn occupied(&self) -> Result<Vec<(Cell, Stored)>> {
+    ///
+    /// The cells are handed over one at a time rather than collected, so that
+    /// a caller keeping only some of them decides as the sheet is walked and
+    /// never holds the ones it drops.
+    pub fn occupied(&self, mut each: impl FnMut(Cell, Stored)) -> Result<()> {
         let Some(data) = self.data else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        let mut held = Vec::new();
         let mut number = 0;
         for row in children(data, "row") {
             number = match row.attribute("r") {
@@ -285,11 +288,11 @@ impl<'a, 'input> Worksheet<'a, 'input> {
                 column = at.column();
                 let stored = stored(node, at)?;
                 if stored.raw.is_some() || stored.formula.is_some() {
-                    held.push((at, stored));
+                    each(at, stored);
                 }
             }
         }
-        Ok(held)
+        Ok(())
     }
 
     /// Find the element `cell` sits in, or the one it would go into, without

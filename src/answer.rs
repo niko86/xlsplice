@@ -384,6 +384,11 @@ struct FormulaEntry {
     /// The formula text as stored, without a leading `=`. A shared child
     /// stores none of its own, and carries the empty string.
     text: String,
+    /// The formula's R1C1 form, or `null` where it could not be worked out.
+    /// Only under `--r1c1`: without it there is no such key, so the payload
+    /// is what it was before the flag existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    r1c1: Option<Option<String>>,
     /// `plain`, `shared_master`, `shared_child`, `array` or `data_table`.
     role: &'static str,
     /// The range a shared master or an array formula carries, as stored, else
@@ -396,9 +401,10 @@ struct FormulaEntry {
 }
 
 impl FormulaEntry {
-    fn of(formula: &Formula) -> Self {
+    fn of(formula: &Formula, r1c1: bool) -> Self {
         FormulaEntry {
             text: formula.text.clone(),
+            r1c1: r1c1.then(|| formula.r1c1.clone()),
             role: formula.role.as_str(),
             range: formula.range.clone(),
             group: formula.group,
@@ -406,10 +412,12 @@ impl FormulaEntry {
     }
 
     /// The four columns a formula fills. A cell with none leaves all four
-    /// empty, which is what [`Default`] gives.
+    /// empty, which is what [`Default`] gives. The R1C1 form's column is
+    /// there only under `--r1c1`, and [`with_r1c1`] puts it on the end.
     fn fields(&self) -> [String; 4] {
         let FormulaEntry {
             text,
+            r1c1: _,
             role,
             range,
             group,
@@ -425,8 +433,9 @@ impl FormulaEntry {
 
 impl ReadCellEntry {
     /// What the cell holds is turned into both of its spellings here, and its
-    /// formula unwrapped here, so neither is done twice.
-    fn of(read: &ReadCell) -> Self {
+    /// formula unwrapped here, so neither is done twice. `r1c1` is whether
+    /// the formula's R1C1 form was asked for.
+    fn of(read: &ReadCell, r1c1: bool) -> Self {
         let (value, value_text) = match &read.value {
             Value::Number(number) => (number_json(*number), number.to_string()),
             Value::Text(text) => (serde_json::Value::String(text.clone()), text.clone()),
@@ -441,7 +450,10 @@ impl ReadCellEntry {
             value,
             value_text,
             raw: read.raw.clone(),
-            formula: read.formula.as_ref().map(FormulaEntry::of),
+            formula: read
+                .formula
+                .as_ref()
+                .map(|formula| FormulaEntry::of(formula, r1c1)),
             style: read.style,
             locked: read.locked,
             hidden: read.hidden,
@@ -496,13 +508,45 @@ impl Entry<11> for ReadCellEntry {
 }
 
 impl CellEntry {
-    fn of(report: &CellReport) -> Self {
+    fn of(report: &CellReport, r1c1: bool) -> Self {
         CellEntry {
             target: report.target.clone(),
             name: report.name.clone(),
-            cell: ReadCellEntry::of(&report.cell),
+            cell: ReadCellEntry::of(&report.cell, r1c1),
         }
     }
+}
+
+/// `get`'s columns under `--r1c1`: its own, then the R1C1 form's, last so
+/// that no column moves for it.
+const GET_R1C1_HEADERS: [&str; 14] = [
+    "TARGET", "NAME", "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE",
+    "GROUP", "LOCKED", "HIDDEN", "R1C1",
+];
+
+/// `cells`'s columns under `--r1c1`, the same way.
+const CELLS_R1C1_HEADERS: [&str; 12] = [
+    "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE", "GROUP", "LOCKED",
+    "HIDDEN", "R1C1",
+];
+
+/// `rows`, each with the R1C1 form of its cell's formula on the end: empty
+/// where the cell has no formula, or the formula no form.
+fn with_r1c1<'a>(
+    rows: Vec<Vec<String>>,
+    cells: impl Iterator<Item = &'a ReadCellEntry>,
+) -> Vec<Vec<String>> {
+    rows.into_iter()
+        .zip(cells)
+        .map(|(mut row, cell)| {
+            let form = cell
+                .formula
+                .as_ref()
+                .and_then(|formula| formula.r1c1.clone());
+            row.push(form.flatten().unwrap_or_default());
+            row
+        })
+        .collect()
 }
 
 impl Entry<13> for CellEntry {
@@ -547,10 +591,20 @@ impl Entry<13> for CellEntry {
 
 /// What `get` answers: one cell per target, in the order the targets were
 /// given.
-pub fn cells(reports: &[CellReport]) -> Result<Answer> {
-    let cells: Vec<CellEntry> = reports.iter().map(CellEntry::of).collect();
+/// Under `r1c1`, each formula carries its R1C1 form, and each row ends with it.
+pub fn cells(reports: &[CellReport], r1c1: bool) -> Result<Answer> {
+    let cells: Vec<CellEntry> = reports
+        .iter()
+        .map(|report| CellEntry::of(report, r1c1))
+        .collect();
     let rows = rows_of(&cells);
-    Answer::rows(Cells { cells }, &CellEntry::HEADERS, rows)
+    match r1c1 {
+        false => Answer::rows(Cells { cells }, &CellEntry::HEADERS, rows),
+        true => {
+            let rows = with_r1c1(rows, cells.iter().map(|entry| &entry.cell));
+            Answer::rows(Cells { cells }, &GET_R1C1_HEADERS, rows)
+        }
+    }
 }
 
 /// The payload of `cells --json`.
@@ -576,22 +630,33 @@ struct SheetCellsEntry {
 /// What `cells` answers: one block per sheet named, in the order they were
 /// named. The rows are the cells alone, one after another: a sheet's extent
 /// has no row, because every row is as wide as the columns, and the address
-/// says which sheet a cell is on.
-pub fn sheet_cells(reports: &[SheetReport]) -> Result<Answer> {
+/// says which sheet a cell is on. Under `r1c1`, as for [`cells`].
+pub fn sheet_cells(reports: &[SheetReport], r1c1: bool) -> Result<Answer> {
     let sheets: Vec<SheetCellsEntry> = reports
         .iter()
         .map(|report| SheetCellsEntry {
             sheet: report.sheet.clone(),
             extent: report.extent.clone(),
             protected: report.protected,
-            cells: report.cells.iter().map(ReadCellEntry::of).collect(),
+            cells: report
+                .cells
+                .iter()
+                .map(|cell| ReadCellEntry::of(cell, r1c1))
+                .collect(),
         })
         .collect();
     let rows = sheets
         .iter()
         .flat_map(|sheet| rows_of(&sheet.cells))
         .collect();
-    Answer::rows(SheetsOfCells { sheets }, &ReadCellEntry::HEADERS, rows)
+    match r1c1 {
+        false => Answer::rows(SheetsOfCells { sheets }, &ReadCellEntry::HEADERS, rows),
+        true => {
+            let cells = sheets.iter().flat_map(|sheet| &sheet.cells);
+            let rows = with_r1c1(rows, cells);
+            Answer::rows(SheetsOfCells { sheets }, &CELLS_R1C1_HEADERS, rows)
+        }
+    }
 }
 
 /// The payload of `merged --json`.
@@ -1227,7 +1292,7 @@ mod tests {
 
     /// The value column of a cell's row.
     fn value_column(value: Value) -> String {
-        CellEntry::of(&holding(value)).row()[4].clone()
+        CellEntry::of(&holding(value), false).row()[4].clone()
     }
 
     #[test]

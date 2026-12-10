@@ -125,6 +125,12 @@ pub struct Formula {
     pub range: Option<String>,
     /// The shared group a master or a child belongs to.
     pub group: Option<u32>,
+    /// The formula's R1C1 form, where a read asked for it and it could be
+    /// worked out. It is no part of what the element says: what it comes to
+    /// depends on the cell holding it and, for a shared child, on its
+    /// master, so the read that walks the sheet fills it in (see
+    /// [`crate::r1c1`]).
+    pub r1c1: Option<String>,
 }
 
 impl Formula {
@@ -176,6 +182,7 @@ impl Formula {
                     ))
                 })?),
             },
+            r1c1: None,
         })
     }
 }
@@ -297,6 +304,43 @@ impl<'a, 'input> Worksheet<'a, 'input> {
             }
         }
         Ok(())
+    }
+
+    /// The cell and text of the last master of shared `group` the part holds
+    /// before `cell`, in part order: the master a child at `cell` takes its
+    /// formula from, as a walk of the part would have met it.
+    ///
+    /// Nothing here fails. A row or a cell that does not say plainly where it
+    /// is ends the search with what it had found, because nothing after it
+    /// can be placed, and reading it is the business of whatever reads the
+    /// cell at `cell`.
+    pub fn master_before(&self, group: u32, cell: Cell) -> Option<(Cell, String)> {
+        let mut found = None;
+        let mut number = 0;
+        for row in children(self.data?, "row") {
+            let Ok(next) = row_number(row.attribute("r"), number) else {
+                return found;
+            };
+            number = next;
+            let mut column = 0;
+            for node in children(row, "c") {
+                let Ok(at) = cell_address(node.attribute("r"), column, number) else {
+                    return found;
+                };
+                if at == cell {
+                    return found;
+                }
+                column = at.column();
+                if let Some(formula) = children(node, "f").next()
+                    && formula.attribute("t") == Some("shared")
+                    && formula.attribute("ref").is_some()
+                    && formula.attribute("si").and_then(|si| si.parse().ok()) == Some(group)
+                {
+                    found = Some((at, text_of(formula)));
+                }
+            }
+        }
+        found
     }
 
     /// Find the element `cell` sits in, or the one it would go into, without

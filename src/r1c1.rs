@@ -1,0 +1,522 @@
+//! A formula's R1C1 form: its A1 text with every reference spelled relative
+//! to the cell holding it, as Excel spells it in R1C1 mode.
+//!
+//! The tokenizer is our own, as the reference parsing is (ADR-0002), and is
+//! scoped to what Excel writes in a cell's formula element: strings, sheet
+//! prefixes quoted or bare, external workbook indexes, structured
+//! references, error literals, numbers, names and functions. It reads only
+//! as far as it has to in order to tell a reference from everything else,
+//! and copies everything else through as written. Text it cannot read
+//! through, such as a string with no closing quote, has no R1C1 form here,
+//! and the caller reports `null` for it rather than failing the read.
+//!
+//! A shared formula's children carry no text of their own, and every cell of
+//! a fill-down has the same R1C1 form, so a child is given its master's form
+//! without translating anything: [`Forms`] remembers one form per group as
+//! the sheet passes, never one per cell.
+
+use std::collections::HashMap;
+
+use crate::reference::{Cell, MAX_COLUMN, MAX_ROW};
+use crate::worksheet::{Formula, FormulaRole};
+
+/// The R1C1 form of `text`, a formula's A1 text without its leading `=`, as
+/// held in the cell `at`; `None` where the text cannot be read through.
+pub fn form(text: &str, at: Cell) -> Option<String> {
+    let mut translation = Translation {
+        rest: text,
+        out: String::with_capacity(text.len() + text.len() / 2),
+        at,
+        untouched: false,
+    };
+    translation.run()?;
+    Some(translation.out)
+}
+
+/// The R1C1 forms of the shared formulas one sheet has passed, by group.
+///
+/// Excel writes a group's master before its children, in part order, so a
+/// sheet read in that order has met every master before it meets a child of
+/// it. A child met before its master has no form.
+#[derive(Debug, Default)]
+pub struct Forms {
+    masters: HashMap<u32, Option<String>>,
+}
+
+impl Forms {
+    /// The R1C1 form of `formula`, held in the cell `at`, noting a master's
+    /// form for its children to come.
+    ///
+    /// A data table's formula is not in its text but in attributes this does
+    /// not read, so it has none.
+    pub fn of(&mut self, formula: &Formula, at: Cell) -> Option<String> {
+        match (formula.role, formula.group) {
+            (FormulaRole::Plain | FormulaRole::Array, _) => form(&formula.text, at),
+            (FormulaRole::DataTable, _) => None,
+            (FormulaRole::SharedMaster, Some(group)) => {
+                self.note(group, &formula.text, at);
+                self.masters.get(&group).cloned().flatten()
+            }
+            (FormulaRole::SharedMaster, None) => form(&formula.text, at),
+            (FormulaRole::SharedChild, group) => group
+                .and_then(|group| self.masters.get(&group))
+                .cloned()
+                .flatten(),
+        }
+    }
+
+    /// Note the master of `group`, whose text is `text`, held in `at`.
+    pub fn note(&mut self, group: u32, text: &str, at: Cell) {
+        self.masters.insert(group, form(text, at));
+    }
+}
+
+/// One formula's text being read, and its R1C1 form so far.
+struct Translation<'a> {
+    rest: &'a str,
+    out: String,
+    at: Cell,
+    /// Whether the reference being read follows an external workbook's
+    /// prefix, which leaves it as written, up to the end of its range.
+    untouched: bool,
+}
+
+/// One coordinate of a reference: a row or a column number, and whether a
+/// `$` holds it where it is.
+#[derive(Clone, Copy)]
+struct Coordinate {
+    absolute: bool,
+    number: u32,
+}
+
+impl Coordinate {
+    /// Spelled after `letter`, relative to `here` unless absolute: `R3`,
+    /// `R[-1]`, or the letter alone for an offset of nothing.
+    fn spelled(self, letter: char, here: u32) -> String {
+        let offset = i64::from(self.number) - i64::from(here);
+        match (self.absolute, offset) {
+            (true, _) => format!("{letter}{}", self.number),
+            (false, 0) => letter.to_string(),
+            (false, offset) => format!("{letter}[{offset}]"),
+        }
+    }
+}
+
+/// The error literals Excel writes, longest first where one begins another.
+const ERRORS: [&str; 16] = [
+    "#GETTING_DATA",
+    "#DIV/0!",
+    "#VALUE!",
+    "#NULL!",
+    "#NAME?",
+    "#NUM!",
+    "#REF!",
+    "#N/A",
+    "#SPILL!",
+    "#CALC!",
+    "#FIELD!",
+    "#BLOCKED!",
+    "#CONNECT!",
+    "#BUSY!",
+    "#UNKNOWN!",
+    "#PYTHON!",
+];
+
+/// Whether `ch` may begin a name, a function, a bare sheet name or a
+/// reference.
+fn begins_word(ch: char) -> bool {
+    ch.is_alphabetic() || matches!(ch, '_' | '\\' | '$')
+}
+
+/// The length of the word `text` begins with: the letters, digits and marks
+/// a name, a bare sheet name or a reference is spelled in.
+fn word_length(text: &str) -> usize {
+    text.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\' | '?' | '$')))
+        .unwrap_or(text.len())
+}
+
+/// The column `text` spells, `$` included, where all of it spells one.
+fn column(text: &str) -> Option<Coordinate> {
+    let (absolute, letters) = dollar(text);
+    if letters.is_empty() || letters.len() > 3 || !letters.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let number = letters.bytes().fold(0, |number, letter| {
+        number * 26 + u32::from(letter.to_ascii_uppercase() - b'A') + 1
+    });
+    (number <= MAX_COLUMN).then_some(Coordinate { absolute, number })
+}
+
+/// The row `text` spells, `$` included, where all of it spells one.
+fn row(text: &str) -> Option<Coordinate> {
+    let (absolute, digits) = dollar(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = digits.parse().ok()?;
+    (1..=MAX_ROW)
+        .contains(&number)
+        .then_some(Coordinate { absolute, number })
+}
+
+/// The cell `text` spells, `$` included, where all of it spells one.
+fn cell(text: &str) -> Option<(Coordinate, Coordinate)> {
+    let (_, unmarked) = dollar(text);
+    let letters = unmarked.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let split = text.len() - unmarked.len() + letters;
+    Some((column(&text[..split])?, row(&text[split..])?))
+}
+
+fn dollar(text: &str) -> (bool, &str) {
+    match text.strip_prefix('$') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    }
+}
+
+impl Translation<'_> {
+    fn run(&mut self) -> Option<()> {
+        while let Some(first) = self.rest.chars().next() {
+            if first != ':' && !begins_word(first) && !first.is_ascii_digit() {
+                self.untouched = false;
+            }
+            match first {
+                '"' => self.string()?,
+                '\'' => self.quoted_prefix()?,
+                '[' => {
+                    self.bracketed()?;
+                    self.untouched = true;
+                }
+                '#' => self.error(),
+                '$' if self.rest[1..].starts_with(|ch: char| ch.is_ascii_digit()) => {
+                    self.digits()?;
+                }
+                ch if ch.is_ascii_digit() => self.digits()?,
+                ch if begins_word(ch) => self.word()?,
+                ch => self.copy(ch.len_utf8()),
+            }
+        }
+        Some(())
+    }
+
+    /// Copy the first `length` bytes of what is left through as written.
+    fn copy(&mut self, length: usize) {
+        self.out.push_str(&self.rest[..length]);
+        self.rest = &self.rest[length..];
+    }
+
+    /// Put `spelled` for the first `length` bytes, or copy them where they
+    /// follow an external workbook's prefix.
+    fn put(&mut self, length: usize, spelled: impl FnOnce(Cell) -> String) {
+        match self.untouched {
+            true => self.out.push_str(&self.rest[..length]),
+            false => self.out.push_str(&spelled(self.at)),
+        }
+        self.rest = &self.rest[length..];
+        self.untouched = self.untouched && self.rest.starts_with(':');
+    }
+
+    /// A string literal, its doubled quotes included.
+    fn string(&mut self) -> Option<()> {
+        let mut at = 1;
+        loop {
+            at += self.rest[at..].find('"')? + 1;
+            if !self.rest[at..].starts_with('"') {
+                break;
+            }
+            at += 1;
+        }
+        self.copy(at);
+        Some(())
+    }
+
+    /// A quoted sheet prefix, `'My Sheet'!`, kept exactly as written. One
+    /// naming another workbook, which holds a `[`, leaves the reference after
+    /// it as written too.
+    fn quoted_prefix(&mut self) -> Option<()> {
+        let mut at = 1;
+        loop {
+            at += self.rest[at..].find('\'')? + 1;
+            if !self.rest[at..].starts_with('\'') {
+                break;
+            }
+            at += 1;
+        }
+        if !self.rest[at..].starts_with('!') {
+            return None;
+        }
+        let external = self.rest[..at].contains('[');
+        self.copy(at + 1);
+        self.untouched = external;
+        Some(())
+    }
+
+    /// A bracketed group copied whole: an external workbook's index, or a
+    /// structured reference's selector, inside which `'` escapes the
+    /// character after it.
+    fn bracketed(&mut self) -> Option<()> {
+        let mut depth = 0;
+        let mut escaped = false;
+        for (at, ch) in self.rest.char_indices() {
+            match (escaped, ch) {
+                (true, _) => escaped = false,
+                (false, '\'') => escaped = true,
+                (false, '[') => depth += 1,
+                (false, ']') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.copy(at + 1);
+                        return Some(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// An error literal, or else the spill operator after a reference, which
+    /// is the one other place a `#` stands outside a string.
+    fn error(&mut self) {
+        let length = ERRORS
+            .iter()
+            .find(|error| {
+                self.rest
+                    .get(..error.len())
+                    .is_some_and(|text| text.eq_ignore_ascii_case(error))
+            })
+            .map_or(1, |error| error.len());
+        self.copy(length);
+    }
+
+    /// A number, or a range of whole rows, `2:4`.
+    fn digits(&mut self) -> Option<()> {
+        if self.rows() {
+            return Some(());
+        } else if self.rest.starts_with('$') {
+            // A `$` before digits is only ever a row.
+            return None;
+        }
+        let digits = |text: &str| {
+            text.find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(text.len())
+        };
+        let mut length = digits(self.rest);
+        if self.rest[length..].starts_with('.') {
+            length += 1 + digits(&self.rest[length + 1..]);
+        }
+        let after = &self.rest[length..];
+        if after.starts_with(['e', 'E']) {
+            let signed = usize::from(after[1..].starts_with(['+', '-']));
+            let exponent = digits(&after[1 + signed..]);
+            if exponent > 0 {
+                length += 1 + signed + exponent;
+            }
+        }
+        self.copy(length);
+        Some(())
+    }
+
+    /// Put a range of whole rows, where what is left begins with one.
+    fn rows(&mut self) -> bool {
+        let length = word_length(self.rest);
+        let Some(second) = self.rest[length..].strip_prefix(':') else {
+            return false;
+        };
+        let other = word_length(second);
+        let (Some(first), Some(last)) = (row(&self.rest[..length]), row(&second[..other])) else {
+            return false;
+        };
+        self.put(length + 1 + other, |at| span(first, last, 'R', at.row()));
+        true
+    }
+
+    /// A word: a function's name, a table's, a bare sheet prefix, a
+    /// reference, or a name, which is copied.
+    fn word(&mut self) -> Option<()> {
+        let length = word_length(self.rest);
+        let word = &self.rest[..length];
+        let after = &self.rest[length..];
+        match after.chars().next() {
+            Some('(') => self.copy(length),
+            Some('[') => {
+                self.copy(length);
+                self.bracketed()?;
+            }
+            Some('!') => self.copy(length + 1),
+            _ => {
+                if let Some(second) = after.strip_prefix(':') {
+                    let other = word_length(second);
+                    if other > 0 && second[other..].starts_with('!') {
+                        // A prefix spanning sheets, `Sheet1:Sheet3!`.
+                        self.copy(length + 1 + other + 1);
+                        return Some(());
+                    }
+                    if let (Some(first), Some(last)) = (column(word), column(&second[..other])) {
+                        self.put(length + 1 + other, |at| span(first, last, 'C', at.column()));
+                        return Some(());
+                    }
+                }
+                match cell(word) {
+                    Some((column, row)) => self.put(length, |at| {
+                        row.spelled('R', at.row()) + &column.spelled('C', at.column())
+                    }),
+                    None => self.copy(length),
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// A range of whole rows or columns, said once where both ends spell the
+/// same, as `A:A` is `C[-1]` from column B.
+fn span(first: Coordinate, last: Coordinate, letter: char, here: u32) -> String {
+    let first = first.spelled(letter, here);
+    let last = last.spelled(letter, here);
+    match first == last {
+        true => first,
+        false => format!("{first}:{last}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(a1: &str) -> Cell {
+        Cell::parse(a1).expect("the test names a cell")
+    }
+
+    /// The fixture set #58 asks for, each with the cell holding it and the
+    /// R1C1 form Excel shows for it there.
+    const FIXTURES: [(&str, &str, &str); 24] = [
+        // Relative, with an offset of nothing written bare.
+        ("A1+B2", "C3", "R[-2]C[-2]+R[-1]C[-1]"),
+        ("C2*B3/C3", "C3", "R[-1]C*RC[-1]/RC"),
+        ("D4", "C3", "R[1]C[1]"),
+        // Absolute, and mixed.
+        ("$A$1", "C3", "R1C1"),
+        ("$A1*A$1", "C3", "R[-2]C1*R1C[-2]"),
+        ("E$7-$B9", "C3", "R7C[2]-R[6]C2"),
+        // Whole rows, one of them said once.
+        ("SUM(2:4)", "C3", "SUM(R[-1]:R[1])"),
+        ("SUM($3:$3)", "C3", "SUM(R3)"),
+        ("SUM(3:3)", "C3", "SUM(R)"),
+        // Whole columns, likewise.
+        ("SUM(A:A)", "C3", "SUM(C[-2])"),
+        ("SUM(A:E)", "C3", "SUM(C[-2]:C[2])"),
+        ("SUM($B:$D)", "C3", "SUM(C2:C4)"),
+        // An area.
+        ("SUM(C2:F5)", "C3", "SUM(R[-1]C:R[2]C[3])"),
+        // Another sheet's cells, its name kept exactly as written.
+        (
+            "Sheet2!B3+Sheet2!$A$1:B2",
+            "C3",
+            "Sheet2!RC[-1]+Sheet2!R1C1:R[-1]C[-1]",
+        ),
+        ("'My Sheet'!A1", "C3", "'My Sheet'!R[-2]C[-2]"),
+        ("'Bob''s'!$C$3", "C3", "'Bob''s'!R3C3"),
+        ("SUM(Sheet1:Sheet3!B3)", "C3", "SUM(Sheet1:Sheet3!RC[-1])"),
+        // A defined name, and functions spelled like cells.
+        ("Rate*A1", "C3", "Rate*R[-2]C[-2]"),
+        (
+            "LOG10(A1)+ATAN2(B3,C2)",
+            "C3",
+            "LOG10(R[-2]C[-2])+ATAN2(RC[-1],R[-1]C)",
+        ),
+        // A string holding a cell's address, its doubled quotes too.
+        (
+            r#""A1"&A1&"say ""B2""""#,
+            "C3",
+            r#""A1"&R[-2]C[-2]&"say ""B2""""#,
+        ),
+        // A structured reference and external ones, as written.
+        (
+            "SUM(Table1[Col])+Table1[[#This Row],[B2]]",
+            "C3",
+            "SUM(Table1[Col])+Table1[[#This Row],[B2]]",
+        ),
+        (
+            "[1]Sheet1!A1+[1]Sheet1!B2:C3+'[2]My Sheet'!$A$1",
+            "C3",
+            "[1]Sheet1!A1+[1]Sheet1!B2:C3+'[2]My Sheet'!$A$1",
+        ),
+        // Errors, numbers and booleans, as written.
+        (
+            "IF(A1=1.5E+3,#N/A,TRUE)+#REF!",
+            "C3",
+            "IF(R[-2]C[-2]=1.5E+3,#N/A,TRUE)+#REF!",
+        ),
+        (
+            "_xlfn.XLOOKUP(B3,A$1:A$9,{1,2;3,4})",
+            "C3",
+            "_xlfn.XLOOKUP(RC[-1],R1C[-2]:R9C[-2],{1,2;3,4})",
+        ),
+    ];
+
+    #[test]
+    fn each_fixture_has_the_r1c1_form_excel_shows_at_its_cell() {
+        for (a1, holder, expected) in FIXTURES {
+            assert_eq!(
+                form(a1, at(holder)).as_deref(),
+                Some(expected),
+                "{a1} at {holder}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_copy_of_a_mixed_anchor_fill_down_has_one_form() {
+        for (a1, holder) in [("$A2*B$1", "C2"), ("$A3*B$1", "C3"), ("$A4*B$1", "C4")] {
+            assert_eq!(form(a1, at(holder)).as_deref(), Some("RC1*R1C[-1]"));
+        }
+    }
+
+    #[test]
+    fn text_that_cannot_be_read_through_has_no_form() {
+        for a1 in [
+            "\"unterminated",
+            "'Unterminated!A1",
+            "'Quoted'+1",
+            "Table1[Col",
+            "$1+1",
+        ] {
+            assert_eq!(form(a1, at("C3")), None, "{a1}");
+        }
+    }
+
+    fn formula(role: FormulaRole, text: &str, group: Option<u32>) -> Formula {
+        Formula {
+            text: text.to_owned(),
+            role,
+            range: None,
+            group,
+            r1c1: None,
+        }
+    }
+
+    #[test]
+    fn a_child_takes_its_masters_form_and_one_met_first_has_none() {
+        let mut forms = Forms::default();
+        let child = formula(FormulaRole::SharedChild, "", Some(0));
+        assert_eq!(
+            forms.of(&child, at("B9")),
+            None,
+            "its master is yet to come"
+        );
+
+        let master = formula(FormulaRole::SharedMaster, "A1*2", Some(0));
+        assert_eq!(forms.of(&master, at("B1")).as_deref(), Some("RC[-1]*2"));
+        assert_eq!(forms.of(&child, at("B9")).as_deref(), Some("RC[-1]*2"));
+        let stranger = formula(FormulaRole::SharedChild, "", Some(1));
+        assert_eq!(forms.of(&stranger, at("B9")), None);
+    }
+
+    #[test]
+    fn a_data_table_has_no_form_because_its_formula_is_not_in_its_text() {
+        let table = formula(FormulaRole::DataTable, "", None);
+        assert_eq!(Forms::default().of(&table, at("B2")), None);
+    }
+}

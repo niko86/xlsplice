@@ -89,6 +89,24 @@ pub struct Formulas {
     pub replace_formula: bool,
 }
 
+/// Whether a cell-reading verb adds each formula's R1C1 form.
+///
+/// Declared once and flattened into `get` and `cells`, as [`Landing`] is
+/// into the writing verbs, so the two cannot drift apart in how they spell
+/// it.
+#[derive(Debug, clap::Args)]
+pub struct R1c1 {
+    /// Add each formula's R1C1 form beside its text, as `r1c1`, and as an
+    /// R1C1 column after the others: every reference spelled relative to the
+    /// cell holding it, as Excel shows it in R1C1 mode, so every cell of a
+    /// fill-down has the same form. A shared formula's child has its
+    /// master's. A formula whose text cannot be read through, a data table,
+    /// or a child whose master comes after it, has `null`, and the read goes
+    /// on.
+    #[arg(long = "r1c1")]
+    pub on: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// List the package's sheets with their state and kind, in workbook order.
@@ -122,6 +140,9 @@ pub enum Command {
         /// anchor. One result comes back per target, in the order given.
         #[arg(value_name = "TARGET", required = true)]
         targets: Vec<String>,
+
+        #[command(flatten)]
+        r1c1: R1c1,
     },
 
     /// List the occupied cells of one or more sheets: every cell holding a
@@ -169,6 +190,9 @@ pub enum Command {
         /// is not, though `get` would answer it as `empty`.
         #[arg(long, value_name = "AREAS", value_delimiter = ',', value_parser = area)]
         ranges: Vec<Area>,
+
+        #[command(flatten)]
+        r1c1: R1c1,
     },
 
     /// List the merged areas of one or more sheets, as each sheet declares

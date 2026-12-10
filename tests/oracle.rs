@@ -58,6 +58,11 @@
 //! the case that needs it, and each such case asks Excel about the package it
 //! starts from as well as the one xlsplice wrote, so that a repair is never
 //! ambiguous about which of the two Excel objected to.
+//!
+//! And one package that is not about writing at all (#61): cells spelling
+//! their protection each of the ways that issue lists, built in code, where
+//! Excel is asked not whether it opens the package but whether each cell is
+//! locked and its formula hidden, and `cells` is held to the same answer.
 
 mod support;
 
@@ -66,8 +71,11 @@ use std::path::Path;
 use support::container::{SHEET1, WORKBOOK, part_text, parts};
 use support::corpus;
 use support::library::op;
-use support::oracle::{Verdict, Where, asked, decided, opened_by, requires};
-use support::workspace::{Workspace, built, copy_of, fixture};
+use support::library::{envelope, under_json};
+use support::oracle::{
+    Protection, Verdict, Where, asked, asked_protection, decided, opened_by, protections, requires,
+};
+use support::workspace::{PROTECTION_SPELLINGS, Workspace, built, copy_of, fixture};
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
 use xlsplice::batch::WriteType;
@@ -81,14 +89,19 @@ const FIXTURES: [&str; 4] = [
     "dated-row.xlsx",
 ];
 
-/// The two calls that put a package in front of Excel: a case makes the first
-/// itself, or the second, which makes the first for every output of a set.
+/// The calls that put a package in front of Excel: a case makes the first
+/// itself, or the second, which makes the first for every output of a set,
+/// or the third, which asks Excel about the cells of the package it opened.
 /// Nothing else here reaches Excel.
 ///
 /// Named up here, above the first case, so that the test that reads this file
 /// for them does not find its own body among the things it is looking for.
 /// They used to be spelled in halves and joined at run time for that reason.
-const REACHES_EXCEL: [&str; 2] = ["assert_verdict(", "opens_clean_after_the_fixed_set("];
+const REACHES_EXCEL: [&str; 3] = [
+    "assert_verdict(",
+    "opens_clean_after_the_fixed_set(",
+    "assert_protection_as_excel_reads_it(",
+];
 
 /// The gate that keeps Excel out of an ordinary build, as a case carries it.
 /// Every case that reaches Excel has this and nothing else here does, which
@@ -106,6 +119,59 @@ fn assert_verdict(package: &Path, wanted: Verdict, what: &str) -> bool {
         return false;
     };
     assert_eq!(said, wanted, "{what}");
+    true
+}
+
+/// Ask Excel whether each cell #61 asks about is locked and hidden, and
+/// assert that `cells` says the same of every one; unless there is no oracle
+/// to ask. Answers whether there was.
+///
+/// Every disagreement is gathered before anything fails, because what a
+/// disagreement means is which question it answers: one row wrong is one
+/// rule to correct, and a run that stopped at the first would hide the rest.
+/// A cell `cells` did not answer for is a disagreement too, not a row left
+/// out. Excel's whole answer is printed either way, for the record on #61.
+fn assert_protection_as_excel_reads_it(package: &Path) -> bool {
+    let asked: Vec<&str> = PROTECTION_SPELLINGS.iter().map(|(cell, _)| *cell).collect();
+    let Some(answer) = asked_protection(package, &asked) else {
+        return false;
+    };
+    let excel = answer.unwrap_or_else(|verdict| {
+        panic!("Excel must open the package clean before it can say anything: {verdict:?}")
+    });
+    let read = envelope(&under_json(verb::cells(
+        package,
+        &["Protection".to_owned()],
+        &Trace::Off,
+    )));
+    let ours = |wanted: &str| {
+        read["sheets"][0]["cells"]
+            .as_array()
+            .expect("the sheet's cells")
+            .iter()
+            .find(|cell| cell["cell"] == wanted)
+            .map(|cell| Protection {
+                locked: cell["locked"].as_bool().expect("locked"),
+                hidden: cell["hidden"].as_bool().expect("hidden"),
+            })
+    };
+    let mut disagreements = Vec::new();
+    for ((cell, question), said) in PROTECTION_SPELLINGS.iter().zip(&excel) {
+        let ours = ours(cell);
+        eprintln!("{cell}: Excel says {said:?}; cells says {ours:?} ({question})");
+        if ours != Some(*said) {
+            disagreements.push(format!(
+                "{cell} ({question}): Excel {said:?}, cells {ours:?}"
+            ));
+        }
+    }
+    assert!(
+        disagreements.is_empty(),
+        "Excel and cells disagree on {} of {} cells:\n{}",
+        disagreements.len(),
+        asked.len(),
+        disagreements.join("\n")
+    );
     true
 }
 
@@ -932,6 +998,56 @@ fn requiring_an_oracle_turns_absence_into_a_failure() {
     decided(
         Verdict::Unavailable("Excel is not installed".to_owned()),
         true,
+    );
+}
+
+/// #61: what Excel itself makes of each way a cell's protection can be
+/// spelled, against what `cells` and `get` report by #55's rule. The corpus
+/// cannot settle it: no format there pairs `applyProtection="0"` with a
+/// `<protection>` element, so the readings only part on packages built to
+/// part them.
+#[test]
+#[ignore = "drives Excel"]
+fn excel_reads_every_spelling_of_protection_as_cells_does() {
+    let package = built("oracle-protection", |w| {
+        w.protection_spellings("protection.xlsx")
+    });
+
+    assert_protection_as_excel_reads_it(&package);
+}
+
+/// What a backend prints about protection is one line a cell, the cell and
+/// then whether it is locked and whether its formula is hidden. The Mac says
+/// `true` and Windows says `True`, and both are the same answer. The cells
+/// come back in the order they were asked about, whatever order the lines
+/// are in, and a cell the backend said nothing about is no answer rather than
+/// a guess.
+#[test]
+fn a_backends_lines_about_protection_are_read_one_cell_each_in_the_order_asked() {
+    let read = protections("B1 True False\nA1 false true\n", &["A1", "B1"]);
+
+    assert_eq!(
+        read,
+        Ok(vec![
+            Protection {
+                locked: false,
+                hidden: true
+            },
+            Protection {
+                locked: true,
+                hidden: false
+            },
+        ])
+    );
+    let silent = protections("A1 false true\n", &["A1", "C1"]);
+    assert!(
+        silent.is_err_and(|why| why.contains("C1")),
+        "a cell left out is named"
+    );
+    let garbled = protections("A1 maybe true\n", &["A1"]);
+    assert!(
+        garbled.is_err_and(|why| why.contains("maybe")),
+        "what it said is shown"
     );
 }
 

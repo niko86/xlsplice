@@ -6,8 +6,10 @@
 //! has never seen is one it will open without complaint, so this is the one
 //! judge the tool does not supply.
 //!
-//! One operation, [`opened`], answers [`Verdict::Clean`], [`Verdict::Repair`]
-//! or [`Verdict::Unavailable`]. Unavailable is not a failure: a machine with
+//! [`opened`] answers [`Verdict::Clean`], [`Verdict::Repair`] or
+//! [`Verdict::Unavailable`]. [`protection`] opens a package the same way and,
+//! once Excel holds it open clean, asks what Excel makes of some of its cells
+//! (#61); short of a clean open it answers the verdict instead. Unavailable is not a failure: a machine with
 //! no Excel, or an operating system with no backend here, cannot answer, and a
 //! suite that cannot be run is not a suite that has failed. Setting
 //! [`REQUIRE`] to `require` turns that round, for the one machine where the
@@ -69,6 +71,16 @@ pub enum Verdict {
 /// machine where a missing Excel means the harness is broken rather than the
 /// machine being the wrong one.
 pub const REQUIRE: &str = "XLSPLICE_ORACLE";
+
+/// What Excel says one cell's format does once its sheet is protected: the
+/// range's `Locked` and `FormulaHidden`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protection {
+    /// Whether the cell cannot be edited on a protected sheet.
+    pub locked: bool,
+    /// Whether the cell's formula is hidden on a protected sheet.
+    pub hidden: bool,
+}
 
 /// Where Excel is, as a platform names it.
 ///
@@ -158,24 +170,91 @@ pub fn opened(package: &Path) -> Verdict {
 /// so is every case that asks.
 #[cfg(target_os = "macos")]
 pub fn opened_by(at: &Where, package: &Path) -> Verdict {
+    match open_then(at, package, || Ok(())) {
+        Ok(()) => Verdict::Clean,
+        Err(verdict) => verdict,
+    }
+}
+
+/// Have Excel open `package`, and while it holds the workbook open clean,
+/// `ask` it something. Excel is put away afterwards whatever happened.
+///
+/// Anything short of a clean open is the verdict it was: a repair, or no
+/// answer and why. A question Excel would not answer once the workbook was
+/// open is no answer either, and says so.
+#[cfg(target_os = "macos")]
+fn open_then<T>(
+    at: &Where,
+    package: &Path,
+    ask: impl FnOnce() -> Result<T, String>,
+) -> Result<T, Verdict> {
     let excel = Path::new(at.as_str());
     if !excel.exists() {
-        return Verdict::Unavailable(format!("Excel is not installed: no {}", excel.display()));
+        return Err(Verdict::Unavailable(format!(
+            "Excel is not installed: no {}",
+            excel.display()
+        )));
     }
     if let Some(refusal) = reads_the_screen() {
-        return Verdict::Unavailable(refusal);
+        return Err(Verdict::Unavailable(refusal));
     }
     if let Some(refusal) = readied() {
-        return Verdict::Unavailable(refusal);
+        return Err(Verdict::Unavailable(refusal));
     }
-    match launched(package) {
-        Err(why) => Verdict::Unavailable(why),
-        Ok(()) => {
-            let verdict = watched(package);
-            tidied();
-            verdict
-        }
+    launched(package).map_err(Verdict::Unavailable)?;
+    let outcome = answered_clean(watched(package), ask);
+    tidied();
+    outcome
+}
+
+/// What a question asked of an open workbook comes to, given the verdict on
+/// opening it: `ask`'s answer where Excel opened it clean, and otherwise the
+/// verdict, since a workbook Excel did not open clean has nothing to say. A
+/// question Excel would not answer is no answer, and says so. Both backends
+/// come through here.
+fn answered_clean<T>(
+    verdict: Verdict,
+    ask: impl FnOnce() -> Result<T, String>,
+) -> Result<T, Verdict> {
+    match verdict {
+        Verdict::Clean => ask().map_err(|why| {
+            Verdict::Unavailable(format!(
+                "Excel opened the package clean and would not answer the question: {why}"
+            ))
+        }),
+        other => Err(other),
     }
+}
+
+/// Ask Excel to open `package` and say, for each of `cells` on its first
+/// sheet, whether it is locked and its formula hidden: what Excel itself
+/// makes of however the package spells the cell's protection.
+///
+/// A package Excel will not open clean has no answer to give, and comes back
+/// as the verdict it got instead.
+pub fn protection(package: &Path, cells: &[&str]) -> Result<Vec<Protection>, Verdict> {
+    protection_by(&Where::installed(), package, cells)
+}
+
+/// [`protection`], on the Mac: the workbook opened as [`opened`] opens it,
+/// and the ranges asked about over an Apple Event while it is open. Asking
+/// is all an Apple Event is used for here, as everywhere in this file.
+#[cfg(target_os = "macos")]
+fn protection_by(at: &Where, package: &Path, cells: &[&str]) -> Result<Vec<Protection>, Verdict> {
+    let asking: String = cells
+        .iter()
+        .map(|cell| {
+            format!(
+                "set r to range \"{cell}\" of worksheet 1 of active workbook\n\
+                 set said to said & \"{cell} \" & ((locked of r) as text) & \" \" & \
+                 ((formula hidden of r) as text) & linefeed\n"
+            )
+        })
+        .collect();
+    open_then(at, package, || {
+        let said = tell(&format!("set said to \"\"\n{asking}return said"))?;
+        protections(&said, cells)
+    })
 }
 
 /// The Windows backend: Excel through COM, and the verdict is whether a
@@ -222,15 +301,26 @@ pub fn opened_by(at: &Where, package: &Path) -> Verdict {
 /// constraint there and habit here.
 #[cfg(target_os = "windows")]
 pub fn opened_by(at: &Where, package: &Path) -> Verdict {
+    match said_by(at, package, "") {
+        Err(verdict) => verdict,
+        Ok(said) => read(said.trim()),
+    }
+}
+
+/// Run [`asking`]'s script over the control and `package`, with `then` run
+/// while the package is open, and give back everything it printed: the
+/// verdict's line first, and whatever `then` added after it.
+#[cfg(target_os = "windows")]
+fn said_by(at: &Where, package: &Path, then: &str) -> Result<String, Verdict> {
     // Before Excel is troubled at all. A package that cannot be read is a
     // fault in the harness rather than a verdict about a package, and it is
     // exactly the confusion the control exists to prevent — caught here more
     // cheaply and said more plainly.
     if let Err(err) = std::fs::File::open(package) {
-        return Verdict::Unavailable(format!(
+        return Err(Verdict::Unavailable(format!(
             "the package cannot be read, so there is nothing to ask Excel about: {} ({err})",
             package.display()
-        ));
+        )));
     }
     // The control is copied out of the fixtures rather than opened where it
     // lives: a fixture's bytes are the baseline every byte-preservation test
@@ -239,10 +329,77 @@ pub fn opened_by(at: &Where, package: &Path) -> Verdict {
     let workspace = super::workspace::Workspace::new("oracle-control");
     let control = workspace.copy_of(CONTROL);
 
-    match powershell(&asking(at, &control, package)) {
-        Err(why) => Verdict::Unavailable(format!("could not ask Excel: {why}")),
-        Ok(said) => read(said.trim()),
-    }
+    powershell(&asking(at, &control, package, then))
+        .map_err(|why| Verdict::Unavailable(format!("could not ask Excel: {why}")))
+}
+
+/// [`protection`] on Windows: the same script as [`opened_by`]'s, the control
+/// first, and once the package has opened the ranges asked about through
+/// COM, one line each after the verdict's. A range COM will not answer for
+/// says so on its line, which [`protections`] then refuses by the cell's name.
+#[cfg(target_os = "windows")]
+fn protection_by(at: &Where, package: &Path, cells: &[&str]) -> Result<Vec<Protection>, Verdict> {
+    let listed: Vec<String> = cells.iter().map(|cell| format!("'{cell}'")).collect();
+    let then = format!(
+        r#"
+            $sheet = $opened.Worksheets.Item(1)
+            foreach ($cell in @({listed})) {{
+                try {{
+                    $range = $sheet.Range($cell)
+                    $said += "`n$cell $($range.Locked) $($range.FormulaHidden)"
+                }} catch {{
+                    $said += "`n$cell unanswered $($_.Exception.Message)"
+                }}
+            }}"#,
+        listed = listed.join(", ")
+    );
+    let said = said_by(at, package, &then)?;
+    let (verdict, rest) = said.trim().split_once('\n').unwrap_or((said.trim(), ""));
+    answered_clean(read(verdict.trim()), || protections(rest, cells))
+}
+
+/// No backend, and the suites say so rather than answering.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn protection_by(
+    _at: &Where,
+    _package: &Path,
+    _cells: &[&str],
+) -> Result<Vec<Protection>, Verdict> {
+    Err(Verdict::Unavailable(
+        "there is no oracle backend for this platform".to_owned(),
+    ))
+}
+
+/// What a backend printed about protection, one line a cell, read into one
+/// answer for each of `cells` in the order they were asked about.
+///
+/// A line is the cell, then `Locked`, then `FormulaHidden`, each `true` or
+/// `false` in either case: AppleScript says `true`, PowerShell `True`. A
+/// cell no line is about, or a line that is not two booleans, is no answer,
+/// and what was said comes back with it.
+pub fn protections(said: &str, cells: &[&str]) -> Result<Vec<Protection>, String> {
+    let flag = |word: &str| match word.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("'{word}' is not true or false, in: {said}")),
+    };
+    cells
+        .iter()
+        .map(|cell| {
+            let line = said
+                .lines()
+                .map(str::trim)
+                .find(|line| line.split(' ').next() == Some(cell))
+                .ok_or_else(|| format!("nothing was said about {cell}, in: {said}"))?;
+            match line.split(' ').collect::<Vec<_>>()[..] {
+                [_, locked, hidden] => Ok(Protection {
+                    locked: flag(locked)?,
+                    hidden: flag(hidden)?,
+                }),
+                _ => Err(format!("'{line}' is not a cell and two answers")),
+            }
+        })
+        .collect()
 }
 
 /// No backend, and the suites say so rather than answering.
@@ -254,8 +411,12 @@ pub fn opened_by(_at: &Where, _package: &Path) -> Verdict {
 /// The script that opens the control and then the package, and prints the one
 /// line [`read`] turns into a verdict — the same line the Mac's watcher
 /// prints, so one parser serves both.
+///
+/// `then` is more PowerShell, run while the package is open: it may add lines
+/// to `$said` after the verdict's, which is how a question asked of the open
+/// workbook gets its answer out.
 #[cfg(target_os = "windows")]
-fn asking(at: &Where, control: &Path, package: &Path) -> String {
+fn asking(at: &Where, control: &Path, package: &Path, then: &str) -> String {
     format!(
         r#"$ErrorActionPreference = 'Stop'
 try {{
@@ -279,7 +440,7 @@ try {{
         $why = ''
         try {{ $opened = $excel.Workbooks.Open('{package}') }} catch {{ $why = $_.Exception.Message }}
         if ($opened) {{
-            $said = 'clean ' + $opened.Name
+            $said = 'clean ' + $opened.Name{then}
             $opened.Close($false)
         }} else {{
             $said = 'repair ' + $why
@@ -294,6 +455,7 @@ Write-Output $said
         program = at.as_str(),
         control = single_quoted(control),
         package = single_quoted(package),
+        then = then,
     )
 }
 
@@ -336,6 +498,19 @@ fn powershell(script: &str) -> Result<String, String> {
 /// quietly skipped is one nobody notices has stopped running.
 pub fn asked(package: &Path) -> Option<Verdict> {
     decided(opened(package), required())
+}
+
+/// Ask the oracle about the protection of `cells`, and say what a test should
+/// do about no answer: `None` to skip, as for [`asked`]. A package Excel would
+/// not open clean is an answer, and comes back as its verdict.
+pub fn asked_protection(
+    package: &Path,
+    cells: &[&str],
+) -> Option<Result<Vec<Protection>, Verdict>> {
+    match protection(package, cells) {
+        Ok(read) => Some(Ok(read)),
+        Err(verdict) => decided(verdict, required()).map(Err),
+    }
 }
 
 /// What a test does about an answer, apart from the asking so that both

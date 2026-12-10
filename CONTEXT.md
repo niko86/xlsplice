@@ -284,7 +284,8 @@ _Avoid_: status, return code, errorlevel
 ### Testing
 
 **Oracle**:
-A real Excel instance used by tests to say whether a package opens clean or demands repair.
+A real Excel instance used by tests to say whether a package opens clean or demands repair,
+and, of one that opens clean, what Excel itself makes of a cell.
 _Avoid_: validator, checker
 
 **Verdict**:

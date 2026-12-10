@@ -237,6 +237,86 @@ impl Workspace {
         )
     }
 
+    /// The package #61 puts in front of Excel: one sheet, Protection, whose
+    /// cells spell their protection each of the ways #61 lists, one cell to a
+    /// row of [`PROTECTION_SPELLINGS`].
+    ///
+    /// Column A unlocks and column B hides. Row 1 says so in the cell format
+    /// with `applyProtection="1"`; row 2 in the cell format with no
+    /// `applyProtection`; row 3 in the cell format with
+    /// `applyProtection="0"`; row 4 only in the cell style the format names
+    /// through `xfId`; row 5 only in the cell style, with the format's
+    /// `applyProtection="0"`. C1 carries no style index at all.
+    ///
+    /// Its styles part is as small as Excel will open without repair: one
+    /// font, the two fills Excel insists on, one border, and the cell styles
+    /// each `cellStyleXfs` entry belongs to. It is built here rather than
+    /// saved by Excel, so it carries no `docProps` and no one's name.
+    pub fn protection_spellings(&self, name: &str) -> PathBuf {
+        const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let xf = |style: u32, apply: &str, protection: &str| {
+            format!(
+                r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="{style}"{apply}>{protection}</xf>"#
+            )
+        };
+        let mut formats = vec![xf(0, "", "")];
+        for (style, inside) in [(1, r#"locked="0""#), (2, r#"hidden="1""#)] {
+            let element = format!("<protection {inside}/>");
+            formats.push(xf(0, r#" applyProtection="1""#, &element));
+            formats.push(xf(0, "", &element));
+            formats.push(xf(0, r#" applyProtection="0""#, &element));
+            formats.push(xf(style, "", ""));
+            formats.push(xf(style, r#" applyProtection="0""#, ""));
+        }
+        let styles = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="{NS}">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0"><protection locked="0"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="0"><protection hidden="1"/></xf></cellStyleXfs>
+  <cellXfs count="{count}">{formats}</cellXfs>
+  <cellStyles count="3"><cellStyle name="Normal" xfId="0" builtinId="0"/><cellStyle name="Unlocked" xfId="1"/><cellStyle name="Hidden" xfId="2"/></cellStyles>
+</styleSheet>"#,
+            count = formats.len(),
+            formats = formats.concat(),
+        );
+        let row = |r: u32| {
+            let cell =
+                |column: char, s: u32| format!(r#"<c r="{column}{r}" s="{s}"><v>{r}</v></c>"#);
+            let extra = match r {
+                1 => r#"<c r="C1"><v>0</v></c>"#.to_owned(),
+                _ => String::new(),
+            };
+            format!(
+                r#"<row r="{r}">{}{}{extra}</row>"#,
+                cell('A', r),
+                cell('B', r + 5)
+            )
+        };
+        let sheet = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="{NS}"><dimension ref="A1:C5"/><sheetData>{}</sheetData></worksheet>"#,
+            (1..=5).map(row).collect::<String>()
+        );
+        self.zip(
+            name,
+            &[
+                (CONTENT_TYPES, PROTECTION_CONTENT_TYPES_XML),
+                (ROOT_RELS, ROOT_RELS_XML),
+                (
+                    WORKBOOK,
+                    &workbook_xml(
+                        r#"<sheets><sheet name="Protection" sheetId="1" r:id="rId1"/></sheets>"#,
+                    ),
+                ),
+                (WORKBOOK_RELS, PROTECTION_WORKBOOK_RELS_XML),
+                (SHEET1, &sheet),
+                ("xl/styles.xml", &styles),
+            ],
+        )
+    }
+
     /// A writable copy of the committed fixture called `name`, so that a test
     /// may write to it without touching the baseline its bytes are.
     pub fn copy_of(&self, name: &str) -> PathBuf {
@@ -408,6 +488,69 @@ pub fn fixture(name: &str) -> PathBuf {
         .join("tests/fixtures")
         .join(name)
 }
+
+/// The cells of [`Workspace::protection_spellings`], each with the question
+/// about Excel's reading of protection it settles.
+pub const PROTECTION_SPELLINGS: [(&str, &str); 11] = [
+    (
+        "A1",
+        "unlocked in the cell format, applyProtection=\"1\": the control",
+    ),
+    (
+        "A2",
+        "unlocked in the cell format, no applyProtection: does its absence matter",
+    ),
+    (
+        "A3",
+        "unlocked in the cell format, applyProtection=\"0\": does the attribute switch the element off",
+    ),
+    (
+        "A4",
+        "unlocked only in the cell style: is protection inherited from the cell style",
+    ),
+    (
+        "A5",
+        "unlocked only in the cell style, applyProtection=\"0\": inherited when the attribute says so",
+    ),
+    (
+        "B1",
+        "hidden in the cell format, applyProtection=\"1\": the control",
+    ),
+    (
+        "B2",
+        "hidden in the cell format, no applyProtection: does its absence matter",
+    ),
+    (
+        "B3",
+        "hidden in the cell format, applyProtection=\"0\": does the attribute switch the element off",
+    ),
+    (
+        "B4",
+        "hidden only in the cell style: is protection inherited from the cell style",
+    ),
+    (
+        "B5",
+        "hidden only in the cell style, applyProtection=\"0\": inherited when the attribute says so",
+    ),
+    ("C1", "no style index: the defaults"),
+];
+
+/// What that package declares: its one sheet and its styles.
+const PROTECTION_CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+
+/// What that package's workbook reaches: its one sheet, and its styles.
+const PROTECTION_WORKBOOK_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"#;
 
 /// The content types of a [`Workspace::chained_package`]: the three parts it
 /// holds, and nothing that is not there.

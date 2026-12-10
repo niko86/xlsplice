@@ -90,7 +90,7 @@ pub struct Formulas {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// List the package's sheets with their state, in workbook order.
+    /// List the package's sheets with their state and kind, in workbook order.
     #[command(after_help = "Example:\n  xlsplice sheets book.xlsx")]
     Sheets {
         /// The package to read.

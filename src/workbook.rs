@@ -46,6 +46,69 @@ impl SheetState {
     }
 }
 
+/// What a sheet is: the kind of part its relationship says holds it.
+///
+/// The relationship is what says which part is a sheet's, so it is also what
+/// says what kind of sheet that is, without the part being opened. The type
+/// is matched on its last segment, because the transitional and the strict
+/// schema spell everything before it differently. A sheet reached by any
+/// other type, or by none, is a worksheet, and its part is left to say for
+/// itself whether it is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetKind {
+    /// A grid of cells.
+    Worksheet,
+    /// A chart filling a sheet of its own. It holds no cells.
+    Chartsheet,
+    /// An Excel 5 dialog. It holds no cells.
+    Dialogsheet,
+    /// An Excel 4 macro sheet, in either its own or its international
+    /// spelling. It holds cells, but not ones xlsplice reads.
+    Macrosheet,
+}
+
+impl SheetKind {
+    /// The kind of sheet a relationship of type `relationship_type` reaches.
+    pub fn of_relationship(relationship_type: &str) -> Self {
+        match relationship_type.rsplit('/').next() {
+            Some("chartsheet") => SheetKind::Chartsheet,
+            Some("dialogsheet") => SheetKind::Dialogsheet,
+            Some("xlMacrosheet" | "xlIntlMacrosheet") => SheetKind::Macrosheet,
+            _ => SheetKind::Worksheet,
+        }
+    }
+
+    /// The kind of `sheet`, as the workbook's relationships `rels` say.
+    pub fn of(sheet: &Sheet, rels: &Relationships) -> Self {
+        sheet
+            .rel_id
+            .as_deref()
+            .and_then(|id| rels.kind_of_id(id))
+            .map_or(SheetKind::Worksheet, SheetKind::of_relationship)
+    }
+
+    /// The kind as xlsplice reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SheetKind::Worksheet => "worksheet",
+            SheetKind::Chartsheet => "chartsheet",
+            SheetKind::Dialogsheet => "dialogsheet",
+            SheetKind::Macrosheet => "macrosheet",
+        }
+    }
+
+    /// Why no cell of a sheet of this kind is read, said as what the sheet
+    /// holds; nothing for a worksheet, whose cells are. A macro sheet's is
+    /// said apart, because it does hold cells.
+    pub fn unread_because(self) -> Option<&'static str> {
+        match self {
+            SheetKind::Worksheet => None,
+            SheetKind::Chartsheet | SheetKind::Dialogsheet => Some("holds no cells"),
+            SheetKind::Macrosheet => Some("holds no cells xlsplice reads"),
+        }
+    }
+}
+
 /// One sheet of a workbook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sheet {
@@ -395,6 +458,39 @@ mod tests {
     use super::*;
     use crate::error::ErrorCode;
     use crate::reference::Cell;
+
+    #[test]
+    fn a_sheet_kind_is_known_by_its_relationship_in_either_schema() {
+        for (kind, said) in [
+            (
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet",
+                SheetKind::Chartsheet,
+            ),
+            (
+                "http://purl.oclc.org/ooxml/officeDocument/relationships/chartsheet",
+                SheetKind::Chartsheet,
+            ),
+            (
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/dialogsheet",
+                SheetKind::Dialogsheet,
+            ),
+            (
+                "http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet",
+                SheetKind::Macrosheet,
+            ),
+            (
+                "http://schemas.microsoft.com/office/2006/relationships/xlIntlMacrosheet",
+                SheetKind::Macrosheet,
+            ),
+            (
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+                SheetKind::Worksheet,
+            ),
+            ("", SheetKind::Worksheet),
+        ] {
+            assert_eq!(SheetKind::of_relationship(kind), said, "{kind}");
+        }
+    }
 
     /// A workbook part around `body`, with the namespace Excel declares.
     fn workbook_xml(body: &str) -> String {

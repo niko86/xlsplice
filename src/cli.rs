@@ -159,6 +159,28 @@ pub enum Command {
         sheets: Vec<String>,
     },
 
+    /// List the data validations of one or more sheets, as each sheet
+    /// declares them.
+    ///
+    /// Use it to learn what an input cell accepts before writing to it: a
+    /// list's choices, or a number's bounds. Each validation comes back with
+    /// its type, operator, formulas, the ranges it covers and whether a blank
+    /// passes, as the sheet spells them, and its source: `plain`, or `x14`
+    /// for the form Excel 2010 writes, which is where a list drawn from
+    /// another sheet goes. Plain ones come first, in the order the sheet
+    /// declares them. A formula is not worked out into the values it offers.
+    #[command(after_help = "Example:\n  xlsplice validations book.xlsx Inputs")]
+    Validations {
+        /// The package to read.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// The sheets to read, by name. One block of validations comes back
+        /// per sheet, in the order given.
+        #[arg(value_name = "SHEET", required = true)]
+        sheets: Vec<String>,
+    },
+
     /// Write a value into one cell, named by an address or a defined name.
     ///
     /// The cell must already be there, and must not hold a formula. Every

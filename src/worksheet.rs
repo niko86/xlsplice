@@ -398,7 +398,7 @@ pub fn parsed(xml: &str) -> Result<Document<'_>> {
 }
 
 /// The root element of a parsed worksheet part, which must be a worksheet.
-fn worksheet_root<'a, 'input>(document: &'a Document<'input>) -> Result<Node<'a, 'input>> {
+pub fn worksheet_root<'a, 'input>(document: &'a Document<'input>) -> Result<Node<'a, 'input>> {
     let root = document.root_element();
     match root.tag_name().name() {
         "worksheet" => Ok(root),

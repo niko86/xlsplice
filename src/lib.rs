@@ -13,9 +13,9 @@
 //! the two sit the reading layers: a [`package`] of parts joined by
 //! [`relationships`], the [`workbook`] model over one of them, the
 //! [`worksheet`] and [`strings`] parts a cell's content is spread across, and
-//! [`cells`] and [`merged`], where an operand becomes an answer. Both paths
-//! point at a cell through [`target`], which is where an operand becomes a
-//! part and a cell.
+//! [`cells`], [`merged`] and [`validations`], where an operand becomes an
+//! answer. Both paths point at a cell through [`target`], which is where an
+//! operand becomes a part and a cell.
 //! The write path runs the other way: a [`batch`] of operations answers with
 //! the edits it wants made to each part, and the package is rebuilt around
 //! them.
@@ -44,6 +44,7 @@ pub mod render;
 pub mod splice;
 pub mod strings;
 pub mod target;
+pub mod validations;
 pub mod verb;
 pub mod wanted;
 pub mod workbook;

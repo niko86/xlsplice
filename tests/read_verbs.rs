@@ -40,7 +40,7 @@ type Read = fn(&Path, &Trace) -> Result<Answer>;
 const BOTH: [(&str, Read); 2] = [("sheets", verb::sheets), ("names", verb::names)];
 
 #[test]
-fn sheets_reports_every_sheet_with_its_state_in_workbook_order() {
+fn sheets_reports_every_sheet_with_its_state_and_kind_in_workbook_order() {
     let package = feature_package("sheets-order");
 
     let out = in_text(verb::sheets(&package, &Trace::Off));
@@ -49,7 +49,7 @@ fn sheets_reports_every_sheet_with_its_state_in_workbook_order() {
     assert_eq!(out.stderr, "");
     assert_eq!(
         out.stdout,
-        "Inputs\tvisible\nNotes\thidden\nParameters\tveryHidden\n"
+        "Inputs\tvisible\tworksheet\nNotes\thidden\tworksheet\nParameters\tveryHidden\tworksheet\n"
     );
 }
 
@@ -67,9 +67,9 @@ fn sheets_json_carries_the_same_sheets_in_the_envelope() {
     assert_eq!(
         body["sheets"],
         json!([
-            {"name": "Inputs", "state": "visible"},
-            {"name": "Notes", "state": "hidden"},
-            {"name": "Parameters", "state": "veryHidden"},
+            {"name": "Inputs", "state": "visible", "kind": "worksheet"},
+            {"name": "Notes", "state": "hidden", "kind": "worksheet"},
+            {"name": "Parameters", "state": "veryHidden", "kind": "worksheet"},
         ])
     );
 }
@@ -216,7 +216,7 @@ fn a_package_whose_root_relationships_are_missing_is_read_from_the_usual_place()
     let out = in_text(verb::sheets(&package, &Trace::Off));
 
     assert_eq!(out.exit, 0);
-    assert_eq!(out.stdout, "Only\tvisible\n");
+    assert_eq!(out.stdout, "Only\tvisible\tworksheet\n");
 }
 
 #[test]
@@ -312,7 +312,7 @@ fn the_double_dash_still_hands_the_path_over_as_an_operand() {
     let expected = [
         (
             "sheets",
-            "Inputs\tvisible\nNotes\thidden\nParameters\tveryHidden\n",
+            "Inputs\tvisible\tworksheet\nNotes\thidden\tworksheet\nParameters\tveryHidden\tworksheet\n",
         ),
         (
             "names",

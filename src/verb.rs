@@ -25,6 +25,7 @@ use crate::error::Error;
 use crate::merged;
 use crate::package::{FromFile, Package};
 use crate::properties;
+use crate::relationships::Relationships;
 use crate::workbook::Workbook;
 
 /// The operand that means stdin rather than a path.
@@ -70,9 +71,13 @@ fn open(path: &Path, trace: &Trace) -> crate::Result<(Package<FromFile>, Workboo
 }
 
 /// `sheets`: the package's sheets, in the order the workbook holds them.
+///
+/// What kind each sheet is comes from the workbook's relationships, so no
+/// sheet's own part is read.
 pub fn sheets(path: &Path, trace: &Trace) -> crate::Result<Answer> {
-    let (_, workbook) = open(path, trace)?;
-    answer::sheets(&workbook)
+    let (mut package, workbook) = open(path, trace)?;
+    let rels = Relationships::read(&mut package, workbook.part())?;
+    answer::sheets(&workbook, &rels)
 }
 
 /// `names`: the package's defined names, with what each resolves to.

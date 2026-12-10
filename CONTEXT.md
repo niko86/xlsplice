@@ -101,6 +101,12 @@ Whether a sheet's tab is shown: `visible`, `hidden` or `veryHidden`, spelled
 as the package spells them. What is meant by a sheet's visibility.
 _Avoid_: hidden flag, tab state
 
+**Sheet kind**:
+What a sheet is, as the relationship reaching its part says: `worksheet`,
+`chartsheet`, `dialogsheet` or `macrosheet`. Only a worksheet's cells are
+read; a sheet whose relationship names no other kind is a worksheet.
+_Avoid_: sheet type
+
 **Stored type**:
 How a cell's value is stored, spelled as the cell's `t` attribute spells it:
 `n`, `s`, `str`, `inlineStr`, `b`, `e` or `d`. A cell that is absent, or

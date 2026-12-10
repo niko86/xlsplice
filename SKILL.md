@@ -52,6 +52,13 @@ xlsplice calc -- book.xlsx
 xlsplice diff -- book.xlsx other.xlsx
 ```
 
+`sheets` lists every sheet in workbook order, with its `state`, which is
+`visible`, `hidden` or `veryHidden`, and its `kind`, which is `worksheet`,
+`chartsheet`, `dialogsheet` or `macrosheet`. Under `--json` each sheet is
+`{"name", "state", "kind"}`; without it each is one row: the name, the state
+and the kind. Only a worksheet's cells are read or written: every verb that
+reaches a cell refuses a sheet of any other kind, with exit 4 `refused`.
+
 `get` reads cells by name: one row per target, in the order given. A cell
 the sheet does not hold reads as `empty` rather than as a failure. A target
 is one cell; `get` refuses a range.

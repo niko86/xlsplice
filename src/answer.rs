@@ -26,7 +26,8 @@ use crate::help::Topic;
 use crate::merged::MergedReport;
 use crate::properties::{self, Property};
 use crate::reference::Address;
-use crate::workbook::{DefinedName, Resolved, Scope, Sheet, Workbook};
+use crate::relationships::Relationships;
+use crate::workbook::{DefinedName, Resolved, Scope, Sheet, SheetKind, Workbook};
 use crate::worksheet::Formula;
 use crate::xml::number_text;
 
@@ -183,29 +184,38 @@ struct SheetEntry {
     name: String,
     /// `visible`, `hidden` or `veryHidden`.
     state: &'static str,
+    /// `worksheet`, `chartsheet`, `dialogsheet` or `macrosheet`, as the
+    /// sheet's relationship says.
+    kind: &'static str,
 }
 
 impl SheetEntry {
-    fn of(sheet: &Sheet) -> Self {
+    fn of(sheet: &Sheet, rels: &Relationships) -> Self {
         SheetEntry {
             name: sheet.name.clone(),
             state: sheet.state.as_str(),
+            kind: SheetKind::of(sheet, rels).as_str(),
         }
     }
 }
 
-impl Entry<2> for SheetEntry {
-    const HEADERS: [&'static str; 2] = ["NAME", "STATE"];
+impl Entry<3> for SheetEntry {
+    const HEADERS: [&'static str; 3] = ["NAME", "STATE", "KIND"];
 
-    fn row(&self) -> [String; 2] {
-        let SheetEntry { name, state } = self;
-        [name.clone(), (*state).to_owned()]
+    fn row(&self) -> [String; 3] {
+        let SheetEntry { name, state, kind } = self;
+        [name.clone(), (*state).to_owned(), (*kind).to_owned()]
     }
 }
 
-/// What `sheets` answers: the package's sheets, in workbook order.
-pub fn sheets(workbook: &Workbook) -> Result<Answer> {
-    let sheets: Vec<SheetEntry> = workbook.sheets().iter().map(SheetEntry::of).collect();
+/// What `sheets` answers: the package's sheets, in workbook order, each with
+/// the kind its relationship in `rels` gives it.
+pub fn sheets(workbook: &Workbook, rels: &Relationships) -> Result<Answer> {
+    let sheets: Vec<SheetEntry> = workbook
+        .sheets()
+        .iter()
+        .map(|sheet| SheetEntry::of(sheet, rels))
+        .collect();
     let rows = rows_of(&sheets);
     Answer::rows(Sheets { sheets }, &SheetEntry::HEADERS, rows)
 }

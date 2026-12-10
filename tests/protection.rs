@@ -341,9 +341,11 @@ fn every_spelling_of_protection_reads_as_the_cell_formats_own_element() {
     let mut wanted = expected.clone();
     wanted.sort();
     assert_eq!(sorted, wanted);
+    let mut asked: Vec<&str> = PROTECTION_SPELLINGS.iter().map(|(cell, _)| *cell).collect();
+    asked.sort_unstable();
+    let pinned: Vec<&str> = wanted.iter().map(|(cell, _, _)| cell.as_str()).collect();
     assert_eq!(
-        read.len(),
-        PROTECTION_SPELLINGS.len(),
-        "every cell the oracle asks about"
+        pinned, asked,
+        "every cell the oracle asks about, and no other"
     );
 }

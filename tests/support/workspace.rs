@@ -238,8 +238,8 @@ impl Workspace {
     }
 
     /// The package #61 puts in front of Excel: one sheet, Protection, whose
-    /// cells spell their protection each way the schema allows, one cell to
-    /// a row of [`PROTECTION_SPELLINGS`].
+    /// cells spell their protection each of the ways #61 lists, one cell to a
+    /// row of [`PROTECTION_SPELLINGS`].
     ///
     /// Column A unlocks and column B hides. Row 1 says so in the cell format
     /// with `applyProtection="1"`; row 2 in the cell format with no
@@ -489,8 +489,6 @@ pub fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The content types of a [`Workspace::chained_package`]: the three parts it
-/// holds, and nothing that is not there.
 /// The cells of [`Workspace::protection_spellings`], each with the question
 /// about Excel's reading of protection it settles.
 pub const PROTECTION_SPELLINGS: [(&str, &str); 11] = [
@@ -554,6 +552,8 @@ const PROTECTION_WORKBOOK_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>"#;
 
+/// The content types of a [`Workspace::chained_package`]: the three parts it
+/// holds, and nothing that is not there.
 const CHAINED_CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>

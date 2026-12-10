@@ -6,8 +6,10 @@
 //! has never seen is one it will open without complaint, so this is the one
 //! judge the tool does not supply.
 //!
-//! One operation, [`opened`], answers [`Verdict::Clean`], [`Verdict::Repair`]
-//! or [`Verdict::Unavailable`]. Unavailable is not a failure: a machine with
+//! [`opened`] answers [`Verdict::Clean`], [`Verdict::Repair`] or
+//! [`Verdict::Unavailable`]. [`protection`] opens a package the same way and,
+//! once Excel holds it open clean, asks what Excel makes of some of its cells
+//! (#61); short of a clean open it answers the verdict instead. Unavailable is not a failure: a machine with
 //! no Excel, or an operating system with no backend here, cannot answer, and a
 //! suite that cannot be run is not a suite that has failed. Setting
 //! [`REQUIRE`] to `require` turns that round, for the one machine where the
@@ -200,16 +202,28 @@ fn open_then<T>(
         return Err(Verdict::Unavailable(refusal));
     }
     launched(package).map_err(Verdict::Unavailable)?;
-    let outcome = match watched(package) {
+    let outcome = answered_clean(watched(package), ask);
+    tidied();
+    outcome
+}
+
+/// What a question asked of an open workbook comes to, given the verdict on
+/// opening it: `ask`'s answer where Excel opened it clean, and otherwise the
+/// verdict, since a workbook Excel did not open clean has nothing to say. A
+/// question Excel would not answer is no answer, and says so. Both backends
+/// come through here.
+fn answered_clean<T>(
+    verdict: Verdict,
+    ask: impl FnOnce() -> Result<T, String>,
+) -> Result<T, Verdict> {
+    match verdict {
         Verdict::Clean => ask().map_err(|why| {
             Verdict::Unavailable(format!(
                 "Excel opened the package clean and would not answer the question: {why}"
             ))
         }),
         other => Err(other),
-    };
-    tidied();
-    outcome
+    }
 }
 
 /// Ask Excel to open `package` and say, for each of `cells` on its first
@@ -287,15 +301,26 @@ fn protection_by(at: &Where, package: &Path, cells: &[&str]) -> Result<Vec<Prote
 /// constraint there and habit here.
 #[cfg(target_os = "windows")]
 pub fn opened_by(at: &Where, package: &Path) -> Verdict {
+    match said_by(at, package, "") {
+        Err(verdict) => verdict,
+        Ok(said) => read(said.trim()),
+    }
+}
+
+/// Run [`asking`]'s script over the control and `package`, with `then` run
+/// while the package is open, and give back everything it printed: the
+/// verdict's line first, and whatever `then` added after it.
+#[cfg(target_os = "windows")]
+fn said_by(at: &Where, package: &Path, then: &str) -> Result<String, Verdict> {
     // Before Excel is troubled at all. A package that cannot be read is a
     // fault in the harness rather than a verdict about a package, and it is
     // exactly the confusion the control exists to prevent — caught here more
     // cheaply and said more plainly.
     if let Err(err) = std::fs::File::open(package) {
-        return Verdict::Unavailable(format!(
+        return Err(Verdict::Unavailable(format!(
             "the package cannot be read, so there is nothing to ask Excel about: {} ({err})",
             package.display()
-        ));
+        )));
     }
     // The control is copied out of the fixtures rather than opened where it
     // lives: a fixture's bytes are the baseline every byte-preservation test
@@ -304,46 +329,33 @@ pub fn opened_by(at: &Where, package: &Path) -> Verdict {
     let workspace = super::workspace::Workspace::new("oracle-control");
     let control = workspace.copy_of(CONTROL);
 
-    match powershell(&asking(at, &control, package, "")) {
-        Err(why) => Verdict::Unavailable(format!("could not ask Excel: {why}")),
-        Ok(said) => read(said.trim()),
-    }
+    powershell(&asking(at, &control, package, then))
+        .map_err(|why| Verdict::Unavailable(format!("could not ask Excel: {why}")))
 }
 
 /// [`protection`] on Windows: the same script as [`opened_by`]'s, the control
 /// first, and once the package has opened the ranges asked about through
-/// COM, one line each after the verdict's.
+/// COM, one line each after the verdict's. A range COM will not answer for
+/// says so on its line, which [`protections`] then refuses by the cell's name.
 #[cfg(target_os = "windows")]
 fn protection_by(at: &Where, package: &Path, cells: &[&str]) -> Result<Vec<Protection>, Verdict> {
-    if let Err(err) = std::fs::File::open(package) {
-        return Err(Verdict::Unavailable(format!(
-            "the package cannot be read, so there is nothing to ask Excel about: {} ({err})",
-            package.display()
-        )));
-    }
-    let workspace = super::workspace::Workspace::new("oracle-control");
-    let control = workspace.copy_of(CONTROL);
     let listed: Vec<String> = cells.iter().map(|cell| format!("'{cell}'")).collect();
     let then = format!(
         r#"
             $sheet = $opened.Worksheets.Item(1)
             foreach ($cell in @({listed})) {{
-                $range = $sheet.Range($cell)
-                $said += "`n$cell $($range.Locked) $($range.FormulaHidden)"
+                try {{
+                    $range = $sheet.Range($cell)
+                    $said += "`n$cell $($range.Locked) $($range.FormulaHidden)"
+                }} catch {{
+                    $said += "`n$cell unanswered $($_.Exception.Message)"
+                }}
             }}"#,
         listed = listed.join(", ")
     );
-    let said = powershell(&asking(at, &control, package, &then))
-        .map_err(|why| Verdict::Unavailable(format!("could not ask Excel: {why}")))?;
+    let said = said_by(at, package, &then)?;
     let (verdict, rest) = said.trim().split_once('\n').unwrap_or((said.trim(), ""));
-    match read(verdict.trim()) {
-        Verdict::Clean => protections(rest, cells).map_err(|why| {
-            Verdict::Unavailable(format!(
-                "Excel opened the package clean and would not answer the question: {why}"
-            ))
-        }),
-        other => Err(other),
-    }
+    answered_clean(read(verdict.trim()), || protections(rest, cells))
 }
 
 /// No backend, and the suites say so rather than answering.

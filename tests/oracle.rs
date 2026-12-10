@@ -58,6 +58,11 @@
 //! the case that needs it, and each such case asks Excel about the package it
 //! starts from as well as the one xlsplice wrote, so that a repair is never
 //! ambiguous about which of the two Excel objected to.
+//!
+//! And one package that is not about writing at all (#61): cells spelling
+//! their protection each of the ways that issue lists, built in code, where
+//! Excel is asked not whether it opens the package but whether each cell is
+//! locked and its formula hidden, and `cells` is held to the same answer.
 
 mod support;
 
@@ -118,41 +123,43 @@ fn assert_verdict(package: &Path, wanted: Verdict, what: &str) -> bool {
 }
 
 /// Ask Excel whether each cell #61 asks about is locked and hidden, and
-/// assert that `get` says the same of every one; unless there is no oracle to
-/// ask. Answers whether there was.
+/// assert that `cells` says the same of every one; unless there is no oracle
+/// to ask. Answers whether there was.
 ///
 /// Every disagreement is gathered before anything fails, because what a
 /// disagreement means is which question it answers: one row wrong is one
 /// rule to correct, and a run that stopped at the first would hide the rest.
-/// Excel's whole answer is printed either way, for the record on #61.
+/// A cell `cells` did not answer for is a disagreement too, not a row left
+/// out. Excel's whole answer is printed either way, for the record on #61.
 fn assert_protection_as_excel_reads_it(package: &Path) -> bool {
-    let cells: Vec<&str> = PROTECTION_SPELLINGS.iter().map(|(cell, _)| *cell).collect();
-    let Some(answer) = asked_protection(package, &cells) else {
+    let asked: Vec<&str> = PROTECTION_SPELLINGS.iter().map(|(cell, _)| *cell).collect();
+    let Some(answer) = asked_protection(package, &asked) else {
         return false;
     };
     let excel = answer.unwrap_or_else(|verdict| {
         panic!("Excel must open the package clean before it can say anything: {verdict:?}")
     });
-    let targets: Vec<String> = cells
-        .iter()
-        .map(|cell| format!("Protection!{cell}"))
-        .collect();
-    let read = envelope(&under_json(verb::get(package, &targets, &Trace::Off)));
+    let read = envelope(&under_json(verb::cells(
+        package,
+        &["Protection".to_owned()],
+        &Trace::Off,
+    )));
+    let ours = |wanted: &str| {
+        read["sheets"][0]["cells"]
+            .as_array()
+            .expect("the sheet's cells")
+            .iter()
+            .find(|cell| cell["cell"] == wanted)
+            .map(|cell| Protection {
+                locked: cell["locked"].as_bool().expect("locked"),
+                hidden: cell["hidden"].as_bool().expect("hidden"),
+            })
+    };
     let mut disagreements = Vec::new();
-    for (((cell, question), said), ours) in PROTECTION_SPELLINGS
-        .iter()
-        .zip(&excel)
-        .zip(read["cells"].as_array().expect("one cell per target"))
-    {
-        let ours = Protection {
-            locked: ours["locked"].as_bool().expect("locked"),
-            hidden: ours["hidden"].as_bool().expect("hidden"),
-        };
-        eprintln!(
-            "{cell}: Excel says locked={} hidden={}; cells says locked={} hidden={} ({question})",
-            said.locked, said.hidden, ours.locked, ours.hidden
-        );
-        if ours != *said {
+    for ((cell, question), said) in PROTECTION_SPELLINGS.iter().zip(&excel) {
+        let ours = ours(cell);
+        eprintln!("{cell}: Excel says {said:?}; cells says {ours:?} ({question})");
+        if ours != Some(*said) {
             disagreements.push(format!(
                 "{cell} ({question}): Excel {said:?}, cells {ours:?}"
             ));
@@ -162,7 +169,7 @@ fn assert_protection_as_excel_reads_it(package: &Path) -> bool {
         disagreements.is_empty(),
         "Excel and cells disagree on {} of {} cells:\n{}",
         disagreements.len(),
-        cells.len(),
+        asked.len(),
         disagreements.join("\n")
     );
     true

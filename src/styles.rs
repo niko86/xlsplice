@@ -113,8 +113,9 @@ impl Styles {
 /// as it stands, missing attributes take their defaults, `applyProtection` is
 /// ignored, and the cell-style format the `xf` names through `xfId` (in
 /// `cellStyleXfs`) is not consulted. Checked against Excel 16.115.3 for Mac on
-/// 2026-12-10 (#61): asked about a package spelling a cell's protection each
-/// way the schema allows, Excel read all eleven cells this way, with
+/// 2026-12-10 (#61): asked about a package spelling a cell's protection with
+/// `applyProtection` set, unset and `"0"`, and only in the cell style, Excel
+/// read all eleven of its cells this way, with
 /// `applyProtection="0"` not switching the element off and nothing inherited
 /// from the cell style. The oracle case
 /// `excel_reads_every_spelling_of_protection_as_cells_does` asks again; this

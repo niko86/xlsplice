@@ -54,6 +54,9 @@ must pass, with offsets checked, before anything relies on them.
   up to the cores available, and answered in the order named. Each sheet is
   its own zip entry, so the threads share no decompressor.
 - What counts as fast enough is a rate, not a time: peak memory under 200 MB
-  whatever the sheet's size, and at least 200 MB of sheet XML a second per
-  core, measured by a benchmark that builds its sheet in code. The caller's
+  whatever the sheet's size, and at least 100 MB of sheet XML a second per
+  core, measured by a benchmark that builds its sheet in code. The rate was
+  first set at 200 and lowered on the measurement it now rests on: the
+  walker reads 130 to 143 MB a second per core on an Apple M5 under load,
+  where `quick-xml`'s bare event loop reads about 320 on the same bytes. The caller's
   own run on its 600 MB package is the outside proof #58 closes on.

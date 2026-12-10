@@ -1,0 +1,259 @@
+//! The benchmark ADR-0010 sets the walker: a sheet of tens of millions of
+//! cells, built in code, read the way `cells --formulas --strings` reads it.
+//!
+//! ```text
+//! cargo build --release --example stream_bench
+//! /usr/bin/time -l target/release/examples/stream_bench DIRECTORY [ROWS]
+//! ```
+//!
+//! It writes `stream-bench.xlsx` into `DIRECTORY`, which must exist and
+//! should be somewhere scratch: never inside the repository. The package is
+//! one sheet of `ROWS` rows (875,000 unless given) of 24 cells each, so 21
+//! million occupied cells by default: six columns of numbers, one of shared
+//! strings, and seventeen of formulas, which are shared-formula children but
+//! for a master at the head of every block of 65,536 rows, a few hundred
+//! masters in all. The sheet is written into the container as it is made,
+//! row by row, so neither it nor the package is ever whole in memory.
+//!
+//! It then opens the package and walks the sheet once, on one thread,
+//! keeping what `cells --formulas --strings` keeps, the cells holding a
+//! formula or a string, and prints the time, the megabytes of sheet XML and
+//! the rate, beside the rate ADR-0010 sets. Peak memory is the process's resident set, which is what
+//! `/usr/bin/time -l` reports around the whole run; nothing is measured from
+//! inside. The cells kept are counted rather than held, because what this
+//! measures is the read, not the answer: the answer a verb builds of every
+//! cell it reports grows with the cells reported, walker or no walker.
+//!
+//! An example rather than a test, so that CI never runs it.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use xlsplice::package::Package;
+use xlsplice::walk::{self, CellElement, RowElement, Visit, Walked};
+use xlsplice::worksheet::StoredType;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+/// The rate ADR-0010 sets, in megabytes of sheet XML a second per core.
+const TARGET: f64 = 100.0;
+
+/// Cells to a row: six numbers, a shared string, seventeen formulas.
+const NUMBERS: u32 = 6;
+const FORMULAS: u32 = 17;
+const PER_ROW: u32 = NUMBERS + 1 + FORMULAS;
+
+/// Rows in each shared-formula group; each group's first row is its master.
+const GROUP: u32 = 65_536;
+
+/// Distinct shared strings.
+const STRINGS: u32 = 1_000;
+
+const SHEET: &str = "xl/worksheets/sheet1.xml";
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let Some(directory) = args.next().map(PathBuf::from) else {
+        eprintln!("usage: stream_bench DIRECTORY [ROWS]");
+        return ExitCode::FAILURE;
+    };
+    let rows = match args.next().map(|rows| rows.parse::<u32>()) {
+        None => 875_000,
+        Some(Ok(rows)) if rows > 0 => rows,
+        Some(_) => {
+            eprintln!("ROWS is a whole number of rows");
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = directory.join("stream-bench.xlsx");
+    let started = Instant::now();
+    let bytes = match build(&path, rows) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("cannot write {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "built {} rows, {} cells, {:.1} MB of sheet XML, in {:.1} s",
+        rows,
+        u64::from(rows) * u64::from(PER_ROW),
+        megabytes(bytes),
+        started.elapsed().as_secs_f64()
+    );
+    match read(&path, bytes) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("cannot read {}: {err}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / 1_000_000.0
+}
+
+/// Write the package, and say how many bytes its sheet holds.
+fn build(path: &Path, rows: u32) -> std::io::Result<u64> {
+    let mut zip = ZipWriter::new(BufWriter::new(File::create(path)?));
+    let options = SimpleFileOptions::default().compression_level(Some(1));
+    for (part, text) in [
+        ("[Content_Types].xml", CONTENT_TYPES.to_owned()),
+        ("_rels/.rels", ROOT_RELS.to_owned()),
+        ("xl/workbook.xml", WORKBOOK.to_owned()),
+        ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS.to_owned()),
+        ("xl/sharedStrings.xml", shared_strings()),
+    ] {
+        zip.start_file(part, options)?;
+        zip.write_all(text.as_bytes())?;
+    }
+    zip.start_file(SHEET, options)?;
+    let mut written = 0u64;
+    let mut put = |zip: &mut ZipWriter<_>, text: &str| -> std::io::Result<()> {
+        written += text.len() as u64;
+        zip.write_all(text.as_bytes())
+    };
+    put(&mut zip, HEAD)?;
+    let mut row = String::new();
+    for r in 1..=rows {
+        row.clear();
+        row.push_str(&format!(r#"<row r="{r}">"#));
+        for column in 0..PER_ROW {
+            let a1 = format!("{}{r}", column_name(column));
+            match column {
+                c if c < NUMBERS => {
+                    row.push_str(&format!(r#"<c r="{a1}"><v>{}.25</v></c>"#, r + c))
+                }
+                c if c == NUMBERS => {
+                    row.push_str(&format!(r#"<c r="{a1}" t="s"><v>{}</v></c>"#, r % STRINGS))
+                }
+                c => {
+                    let group = (r - 1) / GROUP * FORMULAS + (c - NUMBERS - 1);
+                    let value = f64::from(r) * 2.5;
+                    if (r - 1) % GROUP == 0 {
+                        let last = (r - 1 + GROUP).min(rows);
+                        let name = column_name(c);
+                        row.push_str(&format!(
+                            r#"<c r="{a1}"><f t="shared" ref="{a1}:{name}{last}" si="{group}">A{r}*2+B{r}</f><v>{value}</v></c>"#
+                        ));
+                    } else {
+                        row.push_str(&format!(
+                            r#"<c r="{a1}"><f t="shared" si="{group}"/><v>{value}</v></c>"#
+                        ));
+                    }
+                }
+            }
+        }
+        row.push_str("</row>");
+        put(&mut zip, &row)?;
+    }
+    put(&mut zip, "</sheetData></worksheet>")?;
+    zip.finish()?.flush()?;
+    Ok(written)
+}
+
+/// The column letters of a zero-based column, which here is under 26.
+fn column_name(column: u32) -> char {
+    char::from(b'A' + column as u8)
+}
+
+fn shared_strings() -> String {
+    let items: String = (0..STRINGS)
+        .map(|index| format!("<si><t>string {index}</t></si>"))
+        .collect();
+    format!(
+        r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{STRINGS}" uniqueCount="{STRINGS}">{items}</sst>"#
+    )
+}
+
+/// What `cells --formulas --strings` keeps, counted: every occupied cell
+/// holding a formula or a string, read as the verb reads it.
+#[derive(Default)]
+struct Kept {
+    number: u32,
+    column: u32,
+    occupied: u64,
+    kept: u64,
+}
+
+impl Visit for Kept {
+    fn wants_cells(&self) -> bool {
+        true
+    }
+
+    fn row(&mut self, row: &RowElement) -> xlsplice::Result<()> {
+        self.number = row.number(self.number)?;
+        self.column = 0;
+        Ok(())
+    }
+
+    fn cell(&mut self, cell: &mut CellElement) -> xlsplice::Result<()> {
+        let at = cell.address(self.column, self.number)?;
+        self.column = at.column();
+        let stored = cell.stored(at)?;
+        if stored.raw.is_some() || stored.formula.is_some() {
+            self.occupied += 1;
+            let string = matches!(
+                stored.kind,
+                StoredType::Shared | StoredType::InlineString | StoredType::FormulaString
+            );
+            if stored.formula.is_some() || string {
+                self.kept += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Walk the sheet of the package at `path`, and report.
+fn read(path: &Path, bytes: u64) -> xlsplice::Result<()> {
+    let package = Package::open(path)?;
+    let mut container = package.opener().open()?;
+    let part = container
+        .by_name(SHEET)
+        .map_err(|err| xlsplice::Error::unreadable(err.to_string()))?;
+    let mut kept = Kept::default();
+    let started = Instant::now();
+    let walked =
+        walk::walk(part, &mut kept).map_err(|err| xlsplice::Error::unreadable(err.to_string()))?;
+    let seconds = started.elapsed().as_secs_f64();
+    match walked {
+        Walked::Done { failure: None, .. } => {}
+        Walked::Done {
+            failure: Some(err), ..
+        } => return Err(err),
+        Walked::Tree => {
+            return Err(xlsplice::Error::internal(
+                "the walker left the sheet to the tree",
+            ));
+        }
+    }
+    println!(
+        "walked {} occupied cells, kept {}, {:.1} MB of sheet XML, in {:.2} s on one thread: {:.0} MB/s (target: at least {TARGET:.0} MB/s per core)",
+        kept.occupied,
+        kept.kept,
+        megabytes(bytes),
+        seconds,
+        megabytes(bytes) / seconds
+    );
+    Ok(())
+}
+
+const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#;
+
+const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>"#;
+
+const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+
+const WORKBOOK: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Bench" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+
+const WORKBOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#;

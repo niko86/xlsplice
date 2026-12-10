@@ -12,7 +12,7 @@ mod support;
 
 use serde_json::json;
 use support::binary::{exit_code, run};
-use support::container::{SHARED_STRINGS, SHEET1};
+use support::container::{SHARED_STRINGS, SHEET1, SHEET2, SHEET3};
 use support::library::{envelope, in_text, targets, under_json};
 use support::workspace::{Copied, Workspace, built};
 use xlsplice::cells::Filter;
@@ -593,5 +593,59 @@ fn a_malformed_area_fails_usage_before_anything_is_read() {
         assert_eq!(body["error"]["code"], json!("usage"), "{areas:?}");
         let message = body["error"]["message"].as_str().expect("a message");
         assert!(message.contains("is not an area"), "{areas:?}: {message}");
+    }
+}
+
+/// Sheets named together are read at once, a thread each (ADR-0010), and
+/// answered in the order named, each as it is answered alone.
+#[test]
+fn several_sheets_read_at_once_answer_as_each_does_alone_in_the_order_named() {
+    let package = narrowed("several");
+    let named = ["Parameters", "Inputs", "Notes", "Inputs"];
+
+    let together = cells(&package, &named);
+
+    let alone: Vec<serde_json::Value> = named
+        .iter()
+        .map(|sheet| cells(&package, &[sheet])["sheets"][0].clone())
+        .collect();
+    assert_eq!(together["sheets"], json!(alone));
+}
+
+/// Of several sheets that cannot be read, the one named first is the one
+/// the failure is about, whichever thread got to it first.
+#[test]
+fn of_several_sheets_that_cannot_be_read_the_first_named_is_the_failure() {
+    let package = built("several-failing", |w| {
+        let base = w.feature_package("base.xlsx");
+        let sheet = |body: &str| {
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{body}</sheetData></worksheet>"#
+            )
+        };
+        w.like("failing.xlsx", &base)
+            .with_part(SHEET2, &sheet(r#"<row r="1"><c r="A"><v>1</v></c></row>"#))
+            .with_part(SHEET3, &sheet(r#"<row r="one"/>"#))
+            .written()
+    });
+
+    for (named, part, says) in [
+        (["Notes", "Parameters"], SHEET2, "a cell is addressed 'A'"),
+        (["Parameters", "Notes"], SHEET3, "a row is numbered 'one'"),
+    ] {
+        let out = under_json(verb::cells(
+            &package,
+            &targets(&["Inputs", named[0], named[1]]),
+            &Trace::Off,
+        ));
+        let body = envelope(&out);
+
+        assert_eq!(body["error"]["code"], json!("unreadable"), "{named:?}");
+        let message = body["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.starts_with(&format!("{part}: ")),
+            "{named:?}: {message}"
+        );
+        assert!(message.contains(says), "{named:?}: {message}");
     }
 }

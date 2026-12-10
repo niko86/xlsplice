@@ -9,11 +9,14 @@
 
 use std::io::{Read, Seek};
 
+use roxmltree::Document;
+
 use crate::error::Result;
 use crate::package::Package;
 use crate::reference::Area;
 use crate::relationships::Relationships;
 use crate::target::resolve_sheet;
+use crate::walk::{self, OfEnvelope};
 use crate::workbook::Workbook;
 use crate::worksheet;
 
@@ -45,16 +48,17 @@ pub fn read<R: Read + Seek>(
         .map(|sheet| resolve_sheet(package, &rels, workbook, sheet))
         .collect::<Result<_>>()?;
 
-    let mut held: Vec<(String, Vec<Area>)> = Vec::new();
+    let mut parts: Vec<(String, OfEnvelope<_>)> = Vec::new();
     for (sheet, part) in &resolved {
-        if held.iter().any(|(read, _)| read == part) {
-            continue;
+        if !parts.iter().any(|(read, _)| read == part) {
+            let reading =
+                OfEnvelope(move |document: &Document| worksheet::merged_areas(document, sheet));
+            parts.push((part.clone(), reading));
         }
-        let xml = package.read_part_text(part)?;
-        let document = worksheet::parsed(xml).map_err(|err| err.within(part))?;
-        let areas = worksheet::merged_areas(&document, sheet).map_err(|err| err.within(part))?;
-        held.push((part.clone(), areas));
     }
+    let names: Vec<String> = parts.iter().map(|(part, _)| part.clone()).collect();
+    let held: Vec<(String, Vec<Area>)> =
+        names.into_iter().zip(walk::read(package, parts)?).collect();
 
     Ok(resolved
         .into_iter()

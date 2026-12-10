@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::package::Package;
 use crate::relationships::Relationships;
 use crate::target::resolve_sheet;
+use crate::walk::{self, OfEnvelope};
 use crate::workbook::Workbook;
 use crate::worksheet;
 use crate::xml::{children, text_of};
@@ -96,16 +97,16 @@ pub fn read<R: Read + Seek>(
         .map(|sheet| resolve_sheet(package, &rels, workbook, sheet))
         .collect::<Result<_>>()?;
 
-    let mut held: Vec<(String, Vec<Validation>)> = Vec::new();
+    let mut parts: Vec<(String, OfEnvelope<_>)> = Vec::new();
     for (sheet, part) in &resolved {
-        if held.iter().any(|(read, _)| read == part) {
-            continue;
+        if !parts.iter().any(|(read, _)| read == part) {
+            let reading = OfEnvelope(move |document: &Document| declared(document, sheet));
+            parts.push((part.clone(), reading));
         }
-        let xml = package.read_part_text(part)?;
-        let document = worksheet::parsed(xml).map_err(|err| err.within(part))?;
-        let validations = declared(&document, sheet).map_err(|err| err.within(part))?;
-        held.push((part.clone(), validations));
     }
+    let names: Vec<String> = parts.iter().map(|(part, _)| part.clone()).collect();
+    let held: Vec<(String, Vec<Validation>)> =
+        names.into_iter().zip(walk::read(package, parts)?).collect();
 
     Ok(resolved
         .into_iter()
@@ -128,7 +129,7 @@ pub fn read<R: Read + Seek>(
 /// known by local name alone, as every reader here knows them; an
 /// extension's are known by namespace too, because an extension list may
 /// hold any vendor's elements and only the namespace says whose they are.
-fn declared(document: &Document, sheet: &str) -> Result<Vec<Validation>> {
+pub(crate) fn declared(document: &Document, sheet: &str) -> Result<Vec<Validation>> {
     let (mut plain, mut x14) = (Vec::new(), Vec::new());
     for child in worksheet::worksheet_root(document)?.children() {
         match child.tag_name().name() {

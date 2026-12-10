@@ -26,8 +26,11 @@
 //! to be well-formed further down is read by the tree after all, which
 //! reports that instead, as it always did.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Seek};
+use std::num::NonZero;
 use std::ops::Range;
+use std::sync::Mutex;
 
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesRef, BytesStart, Event};
@@ -36,7 +39,7 @@ use roxmltree::Document;
 use zip::ZipArchive;
 
 use crate::error::{Error, Result};
-use crate::package::{Package, Source};
+use crate::package::{Opener, Package, Source};
 use crate::reference::Cell;
 use crate::worksheet::{self, Formula, Stored};
 
@@ -780,9 +783,9 @@ fn referenced(reference: &BytesRef) -> Option<char> {
 /// reports to, what it answers once the walk is done, and the same reading
 /// done over the part's whole tree, which is what a part the walker sends
 /// back is read by.
-pub trait Reading: Visit {
+pub trait Reading: Visit + Send {
     /// What the reading answers with.
-    type Out;
+    type Out: Send;
 
     /// The answer, from the walk and from the envelope it kept.
     fn finish(self, envelope: &Document) -> Result<Self::Out>;
@@ -798,7 +801,7 @@ pub struct OfEnvelope<F>(pub F);
 
 impl<F> Visit for OfEnvelope<F> {}
 
-impl<T, F: Fn(&Document) -> Result<T>> Reading for OfEnvelope<F> {
+impl<T: Send, F: Fn(&Document) -> Result<T> + Send> Reading for OfEnvelope<F> {
     type Out = T;
 
     fn finish(self, envelope: &Document) -> Result<T> {
@@ -819,18 +822,18 @@ enum Outcome<V: Reading> {
 /// Read each of `parts`, a worksheet part's path and the reading to do of
 /// it, and answer in the order given.
 ///
-/// Each part is walked through a container of its own, which memoises
-/// nothing. A part the walker sends back is then read whole, through the
-/// package and its memo, by the tree. The first part given that fails is
-/// the failure, with the part's path in front of it as it always had.
+/// The parts are walked at once, a thread each up to the cores there are,
+/// each thread through a container of its own; none is memoised. A part the
+/// walker sends back is then read whole here, through the package and its
+/// memo, by the tree. The first part given that fails is the failure, with
+/// the part's path in front of it as it always had.
 pub fn read<R: Read + Seek, V: Reading>(
     package: &mut Package<R>,
     parts: Vec<(String, V)>,
 ) -> Result<Vec<V::Out>> {
-    let mut container = package.opener().open().ok();
     let mut answers = Vec::with_capacity(parts.len());
-    for (part, reading) in parts {
-        answers.push(match walked_one(container.as_mut(), &part, reading) {
+    for (part, outcome) in walked(&package.opener(), parts) {
+        answers.push(match outcome {
             Outcome::Read(answer) => answer.map_err(|err| err.within(&part))?,
             Outcome::Tree(reading) => {
                 let xml = package.read_part_text(&part)?;
@@ -840,6 +843,56 @@ pub fn read<R: Read + Seek, V: Reading>(
         });
     }
     Ok(answers)
+}
+
+/// Walk every part, in parallel where there is more than one, and give back
+/// what each came to in the order given.
+fn walked<V: Reading>(opener: &Opener, parts: Vec<(String, V)>) -> Vec<(String, Outcome<V>)> {
+    let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let threads = cores.min(parts.len());
+    if threads <= 1 {
+        let mut container = opener.open().ok();
+        return parts
+            .into_iter()
+            .map(|(part, reading)| {
+                let outcome = walked_one(container.as_mut(), &part, reading);
+                (part, outcome)
+            })
+            .collect();
+    }
+    let queue = Mutex::new(parts.into_iter().enumerate().collect::<VecDeque<_>>());
+    let mut done: Vec<(usize, String, Outcome<V>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut container = opener.open().ok();
+                    let mut done = Vec::new();
+                    loop {
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .pop_front();
+                        let Some((index, (part, reading))) = next else {
+                            return done;
+                        };
+                        let outcome = walked_one(container.as_mut(), &part, reading);
+                        done.push((index, part, outcome));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| match worker.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    done.sort_by_key(|(index, _, _)| *index);
+    done.into_iter()
+        .map(|(_, part, outcome)| (part, outcome))
+        .collect()
 }
 
 /// Walk one part through `container`. A container that would not open, or
@@ -1121,6 +1174,8 @@ pub(crate) mod tests {
             found.map(|areas| areas.into_iter().map(Area::a1).collect::<Vec<_>>())
         };
         let protected = || OfEnvelope(worksheet::sheet_protected);
+        let validations =
+            || OfEnvelope(|document: &Document| crate::validations::declared(document, "S"));
         let styles = || {
             OfEnvelope(|document: &Document| {
                 let sheet = Worksheet::of(document)?;
@@ -1140,6 +1195,10 @@ pub(crate) mod tests {
             assert_eq!(
                 walked(xml, protected()).expect("walked"),
                 treed(xml, protected())
+            );
+            assert_eq!(
+                walked(xml, validations()).expect("walked"),
+                treed(xml, validations())
             );
             assert_eq!(walked(xml, styles()).expect("walked"), treed(xml, styles()));
         }

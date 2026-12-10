@@ -98,7 +98,7 @@ pub fn get(path: &Path, targets: &[String], trace: &Trace) -> crate::Result<Answ
 pub fn get_in(path: &Path, targets: &[String], r1c1: bool, trace: &Trace) -> crate::Result<Answer> {
     let (mut package, workbook) = open(path, trace)?;
     trace.say(&format!("reading {} target(s)", targets.len()));
-    answer::cells(&cells::read(&mut package, &workbook, targets, r1c1)?, r1c1)
+    answer::cells(cells::read(&mut package, &workbook, targets, r1c1)?, r1c1)
 }
 
 /// `cells`: every occupied cell of the sheets named.
@@ -129,7 +129,7 @@ pub fn cells_in(
     let (mut package, workbook) = open(path, trace)?;
     trace.say(&format!("reading {} sheet(s)", sheets.len()));
     answer::sheet_cells(
-        &cells::read_sheets(&mut package, &workbook, sheets, filter, r1c1)?,
+        cells::read_sheets(&mut package, &workbook, sheets, filter, r1c1)?,
         r1c1,
     )
 }

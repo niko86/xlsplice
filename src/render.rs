@@ -10,6 +10,8 @@
 //! What is left to the process is the process: probing whether stdout is a
 //! terminal, writing the two strings, and exiting.
 
+use std::io::{self, Write};
+
 use crate::answer::{Answer, Shape};
 use crate::envelope::{Envelope, JsonStyle};
 use crate::error::{Error, Result};
@@ -85,29 +87,54 @@ pub struct Rendered {
 /// A failure exits with its code from the frozen table; a success exits with
 /// the one its answer carries, which is 0 for every verb but `diff` under
 /// `--exit-code`.
+///
+/// This is [`render_to`] into memory, for a caller that wants the bytes to
+/// look at; the binary writes them straight to its streams instead.
 pub fn render(outcome: Result<Answer>, mode: OutputMode) -> Rendered {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let exit = render_to(outcome, mode, &mut stdout, &mut stderr).expect("memory takes every byte");
+    Rendered {
+        stdout: String::from_utf8(stdout).expect("everything rendered is UTF-8"),
+        stderr: String::from_utf8(stderr).expect("everything rendered is UTF-8"),
+        exit,
+    }
+}
+
+/// Write what a verb came back with to the two streams, as [`render`] spells
+/// it, and give back the code to exit with.
+///
+/// The answer is complete before anything is written: it is the verb's
+/// whole result, and an error anywhere in the verb came back instead of it.
+/// Only the shape `mode` asks for is made, and it is written as it is made
+/// rather than built whole first, so a large answer costs its facts and not
+/// its text as well (#77). What can fail here is the writing.
+pub fn render_to(
+    outcome: Result<Answer>,
+    mode: OutputMode,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> io::Result<u8> {
     match outcome {
-        Ok(answer) => Rendered {
-            stdout: match mode {
+        Ok(answer) => {
+            match mode {
                 OutputMode::Json(style) => {
-                    terminated(&Envelope::success(answer.payload()).render(style))
+                    answer.envelope(style, stdout)?;
+                    stdout.write_all(b"\n")?;
                 }
-                OutputMode::Text(style) => terminated(&lay_out(style, answer.shape())),
-            },
-            stderr: String::new(),
-            exit: answer.success_code(),
-        },
-        Err(error) => Rendered {
-            stdout: match mode {
-                OutputMode::Json(style) => terminated(&Envelope::failure(&error).render(style)),
-                OutputMode::Text(_) => String::new(),
-            },
-            stderr: match mode {
-                OutputMode::Json(_) => String::new(),
-                OutputMode::Text(_) => diagnostic(&error),
-            },
-            exit: error.exit_code(),
-        },
+                OutputMode::Text(style) => lay_out(style, answer.shape(), stdout)?,
+            }
+            Ok(answer.success_code())
+        }
+        Err(error) => {
+            match mode {
+                OutputMode::Json(style) => {
+                    Envelope::failure(&error).write(style, stdout)?;
+                    stdout.write_all(b"\n")?;
+                }
+                OutputMode::Text(_) => stderr.write_all(diagnostic(&error).as_bytes())?,
+            }
+            Ok(error.exit_code())
+        }
     }
 }
 
@@ -147,31 +174,36 @@ fn diagnostic(error: &Error) -> String {
     format!("error: {error}\n")
 }
 
-/// What a stream carries for `text`: the text and its terminator, or nothing
-/// at all. Nothing to say is said with nothing: a verb that found no rows must
-/// not put a blank line down the pipe.
-fn terminated(text: &str) -> String {
-    match text.is_empty() {
-        true => String::new(),
-        false => format!("{text}\n"),
-    }
-}
-
-/// Lay an answer out for a person.
+/// Lay an answer out for a person, onto `out`.
+///
+/// Every line ends in a newline, and nothing to say is said with nothing: a
+/// verb that found no rows puts not even a blank line down the pipe.
 ///
 /// Widths are counted in characters. That is exact for the Latin names these
 /// tables carry and approximate for the rest, which costs nothing: alignment
-/// is decoration, and no consumer reads the aligned form.
-fn lay_out(style: TextStyle, shape: &Shape) -> String {
+/// is decoration, and no consumer reads the aligned form. An aligned table
+/// walks its rows twice, once for the widths and once to write them, so that
+/// no row is held for the other.
+fn lay_out(style: TextStyle, shape: Shape<'_>, out: &mut dyn Write) -> io::Result<()> {
     let (headers, rows) = match shape {
-        Shape::Line(line) => return line.clone(),
+        Shape::Line(line) => {
+            return match line.is_empty() {
+                true => Ok(()),
+                false => writeln!(out, "{line}"),
+            };
+        }
         Shape::Rows { headers, rows } => (headers, rows),
     };
-    let lines: Vec<String> = match style {
-        TextStyle::Tsv => rows.iter().map(|row| row.join("\t")).collect(),
+    match style {
+        TextStyle::Tsv => {
+            for row in rows.rows() {
+                debug_assert_eq!(row.len(), headers.len(), "a row as wide as its headers");
+                writeln!(out, "{}", row.join("\t"))?;
+            }
+        }
         TextStyle::Table => {
             let mut widths: Vec<usize> = headers.iter().map(|head| head.chars().count()).collect();
-            for row in rows {
+            for row in rows.rows() {
                 for (column, field) in row.iter().enumerate() {
                     let width = field.chars().count();
                     if let Some(current) = widths.get_mut(column)
@@ -182,13 +214,13 @@ fn lay_out(style: TextStyle, shape: &Shape) -> String {
                 }
             }
             let header: Vec<String> = headers.iter().map(|head| (*head).to_owned()).collect();
-            std::iter::once(&header)
-                .chain(rows.iter())
-                .map(|row| pad(row, &widths))
-                .collect()
+            writeln!(out, "{}", pad(&header, &widths))?;
+            for row in rows.rows() {
+                writeln!(out, "{}", pad(&row, &widths))?;
+            }
         }
-    };
-    lines.join("\n")
+    }
+    Ok(())
 }
 
 /// One line of a table: two spaces between columns, every field but the last
@@ -352,6 +384,65 @@ mod tests {
         assert_eq!(rendered.stderr, "", "success says nothing on stderr");
         assert_eq!(rendered.exit, 0);
         rendered.stdout
+    }
+
+    /// What the binary does with an outcome: the same bytes `render` would
+    /// hand back, written straight into the two streams, and the code to
+    /// exit with given back.
+    fn written(outcome: Result<Answer>, mode: OutputMode) -> (String, String, u8) {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let exit =
+            render_to(outcome, mode, &mut stdout, &mut stderr).expect("memory takes every byte");
+        (
+            String::from_utf8(stdout).expect("UTF-8"),
+            String::from_utf8(stderr).expect("UTF-8"),
+            exit,
+        )
+    }
+
+    #[test]
+    fn the_streams_are_written_with_what_render_says_and_the_exit_comes_back() {
+        assert_eq!(
+            written(
+                Ok(answer(&HEADERS, rows())),
+                OutputMode::Text(TextStyle::Tsv)
+            ),
+            (
+                "Data\tvisible\nParameters\tveryHidden\n".to_owned(),
+                String::new(),
+                0
+            )
+        );
+        assert_eq!(
+            written(
+                Ok(answer(&HEADERS, rows())),
+                OutputMode::Json(JsonStyle::Compact)
+            ),
+            (
+                "{\"ok\":true,\"schema_version\":1,\"tested\":true}\n".to_owned(),
+                String::new(),
+                0
+            )
+        );
+        assert_eq!(
+            written(
+                Err(Error::not_found("no sheet named 'Inputs'")),
+                OutputMode::Text(TextStyle::Table)
+            ),
+            (
+                String::new(),
+                "error: no sheet named 'Inputs'\n".to_owned(),
+                ErrorCode::NotFound.exit_code()
+            )
+        );
+        assert_eq!(
+            written(
+                Ok(answer(&HEADERS, Vec::new())),
+                OutputMode::Text(TextStyle::Tsv)
+            ),
+            (String::new(), String::new(), 0),
+            "nothing to say is still said with nothing"
+        );
     }
 
     #[test]

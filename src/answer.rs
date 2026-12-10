@@ -1,26 +1,38 @@
-//! What a verb answers with, in both shapes at once.
+//! What a verb answers with, in whichever shape it is asked for.
 //!
-//! An [`Answer`] carries what one verb found twice over: the payload the JSON
-//! envelope flattens, and the same facts as rows a person reads. Both are
-//! built here, side by side, so that what one says can be read against the
-//! other, and the constructor is where the shape of the rows is checked,
-//! once, for every verb.
+//! An [`Answer`] carries what one verb found, and can say it two ways: as
+//! the payload the JSON envelope flattens, and as rows a person reads. Only
+//! the shape asked for is ever made, and it is made from the answer's own
+//! types when it is written (#77): the payload is serialised straight from
+//! them, with no JSON tree in between, and the rows are taken from the same
+//! types. So a large answer costs what its facts cost, not that two or three
+//! times over.
 //!
 //! The JSON shape is the stable one and may only grow: a field is never
 //! removed or retyped, and a field that does not apply is `null` rather than
-//! absent, so every member of a list has the same keys.
+//! absent, so every member of a list has the same keys. Every object's keys
+//! come out in alphabetical order, which is the order they have always come
+//! out in: until #77 the payload went through `serde_json::Value`, whose
+//! objects are sorted maps. So every payload type below declares its fields
+//! in that order, by the name each is serialised under, and the few written
+//! by hand write them in that order.
 //!
 //! A verb that answers about a list of things builds one [`Entry`] per thing
 //! and takes the row from it, so the two shapes are worked out in one place
 //! and cannot drift apart. Where the two spell a value differently — a large
-//! non-integral number is one — the entry carries both spellings side by
-//! side, worked out from the one value.
+//! non-integral number is one — the entry works both spellings out from the
+//! one value.
+
+use std::io::{self, Write};
+use std::sync::Arc;
 
 use serde::Serialize;
+use serde::ser::{SerializeStruct, Serializer};
 
 use crate::batch::{OperationReport, Report};
 use crate::cells::{CellReport, ReadCell, SheetReport, Value};
 use crate::diff::{Difference, PartStatus};
+use crate::envelope::{Envelope, JsonStyle};
 use crate::error::{EXIT_DIFFERENT, EXIT_SUCCESS, Error, Result};
 use crate::formulas::FormulasReport;
 use crate::help::Topic;
@@ -33,8 +45,8 @@ use crate::workbook::{DefinedName, Resolved, Scope, Sheet, SheetKind, Workbook};
 use crate::worksheet::Formula;
 use crate::xml::number_text;
 
-/// What one verb found: the payload for the envelope, the same facts in the
-/// shape human output takes, and the code a run that succeeded exits with.
+/// What one verb found, ready to be said in either shape, and the code a run
+/// that succeeded exits with.
 ///
 /// That last is 0 for every verb but one. `diff --exit-code` says in its exit
 /// code whether the two packages differ, which is diff(1)'s convention, and
@@ -43,37 +55,135 @@ use crate::xml::number_text;
 /// streams, so that [`render`](crate::render::render) decides every exit code
 /// there is. It is no part of the envelope: the JSON contract says nothing
 /// about it, and nothing serialises it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// What it found is shared rather than copied when the answer is cloned: an
+/// answer is said once, and a clone says the same thing.
+#[derive(Clone)]
 pub struct Answer {
-    payload: serde_json::Value,
-    shape: Shape,
+    body: Arc<dyn Body>,
     success: u8,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("success", &self.success)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an answer holds until it is written, and the two ways of saying it.
+trait Body {
+    /// The success envelope, the payload flattened into it, written to `out`
+    /// without its terminating newline.
+    fn envelope(&self, style: JsonStyle, out: &mut dyn Write) -> io::Result<()>;
+
+    /// The payload as a JSON value, for a caller that wants to look inside
+    /// one rather than write it.
+    fn payload(&self) -> serde_json::Value;
+
+    /// The human form.
+    fn shape(&self) -> Shape<'_>;
 }
 
 /// The human form of an answer. Most verbs answer with rows under headers;
 /// a verb whose answer is a sentence answers with one line, which is the same
 /// line in a terminal and in a pipe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Shape {
+pub(crate) enum Shape<'a> {
     /// One line, whatever the style: what a verb answering in a sentence
     /// says.
-    Line(String),
+    Line(&'a str),
     /// One row per thing answered, under the columns they are fields of.
     Rows {
         headers: &'static [&'static str],
-        rows: Vec<Vec<String>>,
+        rows: &'a dyn Tabulated,
     },
+}
+
+/// Rows, each made when it is reached and as wide as the headers it goes
+/// under.
+pub(crate) type Rows<'a> = Box<dyn Iterator<Item = Vec<String>> + 'a>;
+
+/// What a table's rows come from. They can be walked more than once: an
+/// aligned table walks them once for the widths of its columns and again to
+/// write them.
+pub(crate) trait Tabulated {
+    fn rows(&self) -> Rows<'_>;
+}
+
+/// A payload and the rows taken from it.
+struct Table<P> {
+    payload: P,
+    headers: &'static [&'static str],
+    rows: for<'a> fn(&'a P) -> Rows<'a>,
+}
+
+impl<P: Serialize> Body for Table<P> {
+    fn envelope(&self, style: JsonStyle, out: &mut dyn Write) -> io::Result<()> {
+        Envelope::success(&self.payload).write(style, out)
+    }
+
+    fn payload(&self) -> serde_json::Value {
+        serde_json::to_value(&self.payload).expect("a payload serialises")
+    }
+
+    fn shape(&self) -> Shape<'_> {
+        Shape::Rows {
+            headers: self.headers,
+            rows: self,
+        }
+    }
+}
+
+impl<P> Tabulated for Table<P> {
+    fn rows(&self) -> Rows<'_> {
+        (self.rows)(&self.payload)
+    }
+}
+
+/// A payload and the one line that says it.
+struct Sentence<P> {
+    payload: P,
+    line: String,
+}
+
+impl<P: Serialize> Body for Sentence<P> {
+    fn envelope(&self, style: JsonStyle, out: &mut dyn Write) -> io::Result<()> {
+        Envelope::success(&self.payload).write(style, out)
+    }
+
+    fn payload(&self) -> serde_json::Value {
+        serde_json::to_value(&self.payload).expect("a payload serialises")
+    }
+
+    fn shape(&self) -> Shape<'_> {
+        Shape::Line(&self.line)
+    }
+}
+
+/// A payload given whole, as a JSON value, with its rows given whole beside
+/// it: what [`Answer::rows`] takes from a caller outside this module.
+struct Given {
+    payload: serde_json::Value,
+    rows: Vec<Vec<String>>,
+}
+
+impl Serialize for Given {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.payload.serialize(serializer)
+    }
 }
 
 impl Answer {
     /// An answer whose human form is a table: one row per thing answered,
-    /// under `headers`.
+    /// under `headers`, given whole.
     ///
-    /// This is the one place the arity invariant lives. A row that is not as
-    /// wide as the headers would put a field under the wrong column, and to a
-    /// caller reading the tab-separated form a field is always the same field;
-    /// so a verb that builds one is refused here, once, rather than by a
-    /// hand-written test per verb.
+    /// The verbs in this module answer through [`Answer::table`], whose rows
+    /// are as wide as their headers by type. This takes rows from anywhere,
+    /// so this is where the arity invariant is checked for them. A row that
+    /// is not as wide as the headers would put a field under the wrong
+    /// column, and to a caller reading the tab-separated form a field is
+    /// always the same field.
     pub fn rows(
         payload: impl Serialize,
         headers: &'static [&'static str],
@@ -88,20 +198,44 @@ impl Answer {
                 )));
             }
         }
-        Ok(Answer {
-            payload: object(payload)?,
-            shape: Shape::Rows { headers, rows },
-            success: EXIT_SUCCESS,
-        })
+        Ok(Answer::table(
+            Given {
+                payload: object(payload)?,
+                rows,
+            },
+            headers,
+            |given| Box::new(given.rows.iter().cloned()),
+        ))
     }
 
     /// An answer whose human form is one line.
     pub fn line(payload: impl Serialize, line: impl Into<String>) -> Result<Self> {
-        Ok(Answer {
-            payload: object(payload)?,
-            shape: Shape::Line(line.into()),
+        Ok(Answer::sentence(object(payload)?, line.into()))
+    }
+
+    /// An answer that is a table of `payload`'s rows, each made by `rows`
+    /// when it is written.
+    fn table<P: Serialize + 'static>(
+        payload: P,
+        headers: &'static [&'static str],
+        rows: for<'a> fn(&'a P) -> Rows<'a>,
+    ) -> Self {
+        Answer {
+            body: Arc::new(Table {
+                payload,
+                headers,
+                rows,
+            }),
             success: EXIT_SUCCESS,
-        })
+        }
+    }
+
+    /// An answer that is `payload`, said in one line.
+    fn sentence<P: Serialize + 'static>(payload: P, line: String) -> Self {
+        Answer {
+            body: Arc::new(Sentence { payload, line }),
+            success: EXIT_SUCCESS,
+        }
     }
 
     /// This answer, exiting `code` rather than 0 where the run succeeded.
@@ -121,23 +255,30 @@ impl Answer {
         self.success
     }
 
-    /// The payload, as the envelope flattens it.
-    pub fn payload(&self) -> &serde_json::Value {
-        &self.payload
+    /// The payload, as the envelope flattens it, made for a caller to look
+    /// inside. What is written is never made this way.
+    pub fn payload(&self) -> serde_json::Value {
+        self.body.payload()
+    }
+
+    /// Write the success envelope, without its terminating newline.
+    pub(crate) fn envelope(&self, style: JsonStyle, out: &mut dyn Write) -> io::Result<()> {
+        self.body.envelope(style, out)
     }
 
     /// The human form, for whatever is laying it out. Nothing outside the
     /// library needs it: a caller wanting text asks for text rendered.
-    pub(crate) fn shape(&self) -> &Shape {
-        &self.shape
+    pub(crate) fn shape(&self) -> Shape<'_> {
+        self.body.shape()
     }
 }
 
 /// A payload as the JSON object the envelope flattens it into.
 ///
 /// The envelope carries `ok` and `schema_version` beside the payload's own
-/// members, so a payload that is not an object has nowhere to go. No verb
-/// builds one; this is where that stops being something to remember.
+/// members, so a payload that is not an object has nowhere to go. Every verb
+/// here answers with a struct, which is an object by construction; this is
+/// for a payload from outside.
 fn object(payload: impl Serialize) -> Result<serde_json::Value> {
     let value = serde_json::to_value(payload)
         .map_err(|err| Error::internal(format!("a payload must serialise: {err}")))?;
@@ -146,6 +287,22 @@ fn object(payload: impl Serialize) -> Result<serde_json::Value> {
         false => Err(Error::internal(format!(
             "a payload must be a JSON object, not {value}"
         ))),
+    }
+}
+
+/// A list JSON writes as it is walked: each member is made by the iterator
+/// as it is reached and dropped once written, so a list of a million cells
+/// is never a million entries at once.
+struct Lazily<F>(F);
+
+impl<F, I> Serialize for Lazily<F>
+where
+    F: Fn() -> I,
+    I: IntoIterator,
+    I::Item: Serialize,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq((self.0)())
     }
 }
 
@@ -169,9 +326,9 @@ trait Entry<const N: usize> {
     fn row(&self) -> [String; N];
 }
 
-/// The rows of a list of entries, in the shape [`Answer::rows`] takes.
-fn rows_of<const N: usize, E: Entry<N>>(entries: &[E]) -> Vec<Vec<String>> {
-    entries.iter().map(|entry| entry.row().to_vec()).collect()
+/// The rows of a list of entries.
+fn rows_of<'a, const N: usize, E: Entry<N> + 'a>(entries: &'a [E]) -> Rows<'a> {
+    Box::new(entries.iter().map(|entry| entry.row().to_vec()))
 }
 
 /// The payload of `sheets --json`.
@@ -182,21 +339,21 @@ struct Sheets {
 
 #[derive(Serialize)]
 struct SheetEntry {
+    /// `worksheet`, `chartsheet`, `dialogsheet` or `macrosheet`, as the
+    /// sheet's relationship says.
+    kind: &'static str,
     /// The sheet's name, in the package's own spelling.
     name: String,
     /// `visible`, `hidden` or `veryHidden`.
     state: &'static str,
-    /// `worksheet`, `chartsheet`, `dialogsheet` or `macrosheet`, as the
-    /// sheet's relationship says.
-    kind: &'static str,
 }
 
 impl SheetEntry {
     fn of(sheet: &Sheet, rels: &Relationships) -> Self {
         SheetEntry {
+            kind: SheetKind::of(sheet, rels).as_str(),
             name: sheet.name.clone(),
             state: sheet.state.as_str(),
-            kind: SheetKind::of(sheet, rels).as_str(),
         }
     }
 }
@@ -205,7 +362,7 @@ impl Entry<3> for SheetEntry {
     const HEADERS: [&'static str; 3] = ["NAME", "STATE", "KIND"];
 
     fn row(&self) -> [String; 3] {
-        let SheetEntry { name, state, kind } = self;
+        let SheetEntry { kind, name, state } = self;
         [name.clone(), (*state).to_owned(), (*kind).to_owned()]
     }
 }
@@ -218,8 +375,11 @@ pub fn sheets(workbook: &Workbook, rels: &Relationships) -> Result<Answer> {
         .iter()
         .map(|sheet| SheetEntry::of(sheet, rels))
         .collect();
-    let rows = rows_of(&sheets);
-    Answer::rows(Sheets { sheets }, &SheetEntry::HEADERS, rows)
+    Ok(Answer::table(
+        Sheets { sheets },
+        &SheetEntry::HEADERS,
+        |payload| rows_of(&payload.sheets),
+    ))
 }
 
 /// The payload of `names --json`.
@@ -230,30 +390,30 @@ struct Names {
 
 #[derive(Serialize)]
 struct NameEntry {
+    /// The one cell the name stands for, or `null`.
+    anchor: Option<AnchorEntry>,
     /// The name as the package declares it.
     name: String,
+    /// Why there is no anchor, or `null` when there is one.
+    reason: Option<&'static str>,
+    /// The reference text exactly as the package holds it.
+    refers_to: String,
     /// `workbook` or `sheet`.
     scope: &'static str,
     /// The sheet a sheet-scoped name belongs to; `null` for a
     /// workbook-scoped one. Kept apart from `scope` so that a sheet called
     /// "workbook" is not mistaken for a scope.
     scope_sheet: Option<String>,
-    /// The reference text exactly as the package holds it.
-    refers_to: String,
-    /// The one cell the name stands for, or `null`.
-    anchor: Option<AnchorEntry>,
-    /// Why there is no anchor, or `null` when there is one.
-    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 struct AnchorEntry {
-    /// The sheet, in the package's own spelling.
-    sheet: String,
-    /// The cell in A1 form.
-    cell: String,
     /// Both together, quoted as a reference: what `get` would accept back.
     address: String,
+    /// The cell in A1 form.
+    cell: String,
+    /// The sheet, in the package's own spelling.
+    sheet: String,
 }
 
 impl NameEntry {
@@ -263,9 +423,9 @@ impl NameEntry {
         let (anchor, reason) = match &name.resolved {
             Resolved::Anchor(address) => (
                 Some(AnchorEntry {
-                    sheet: address.sheet.clone(),
-                    cell: address.cell.a1(),
                     address: address.to_string(),
+                    cell: address.cell.a1(),
+                    sheet: address.sheet.clone(),
                 }),
                 None,
             ),
@@ -276,12 +436,12 @@ impl NameEntry {
             Scope::Sheet(sheet) => ("sheet", Some(sheet.clone())),
         };
         NameEntry {
+            anchor,
             name: name.name.clone(),
+            reason,
+            refers_to: name.refers_to.clone(),
             scope,
             scope_sheet,
-            refers_to: name.refers_to.clone(),
-            anchor,
-            reason,
         }
     }
 }
@@ -295,12 +455,12 @@ impl Entry<5> for NameEntry {
     /// the sheet is the more telling of the two.
     fn row(&self) -> [String; 5] {
         let NameEntry {
+            anchor,
             name,
+            reason,
+            refers_to,
             scope,
             scope_sheet,
-            refers_to,
-            anchor,
-            reason,
         } = self;
         [
             name.clone(),
@@ -319,150 +479,161 @@ impl Entry<5> for NameEntry {
 /// them.
 pub fn names(workbook: &Workbook) -> Result<Answer> {
     let names: Vec<NameEntry> = workbook.defined_names().iter().map(NameEntry::of).collect();
-    let rows = rows_of(&names);
-    Answer::rows(Names { names }, &NameEntry::HEADERS, rows)
+    Ok(Answer::table(
+        Names { names },
+        &NameEntry::HEADERS,
+        |payload| rows_of(&payload.names),
+    ))
 }
 
-/// The payload of `get --json`.
-#[derive(Serialize)]
-struct Cells {
-    cells: Vec<CellEntry>,
+/// A cell's value as JSON writes it: a number, a string, a boolean, or
+/// `null` for a cell that stores no value.
+struct CellValue<'a>(&'a Value);
+
+impl Serialize for CellValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Number(number) => number_json(*number).serialize(serializer),
+            Value::Text(text) => serializer.serialize_str(text),
+            Value::Bool(yes) => serializer.serialize_bool(*yes),
+            Value::Empty => serializer.serialize_none(),
+        }
+    }
 }
 
-#[derive(Serialize)]
-struct CellEntry {
-    /// The operand exactly as it was given.
-    target: String,
-    /// The defined name the operand went through, in the package's own
-    /// spelling, or `null` when the operand was an address.
-    name: Option<String>,
-    /// The cell and what it holds, flattened beside the two: the same keys
-    /// `cells` answers each cell with.
-    #[serde(flatten)]
-    cell: ReadCellEntry,
-}
-
-/// One cell and what it holds, in both shapes: the whole of a `cells` row,
-/// and all of a `get` row but the target.
-#[derive(Serialize)]
-struct ReadCellEntry {
-    /// The sheet, in the package's own spelling.
-    sheet: String,
-    /// The cell in A1 form.
-    cell: String,
-    /// Both together, quoted as a reference: what `get` would accept back.
-    address: String,
-    /// The type the value is stored as: `n`, `s`, `str`, `inlineStr`, `b`,
-    /// `e`, `d`, or `empty` for a cell that stores no value.
-    #[serde(rename = "type")]
-    kind: &'static str,
-    /// The value, typed: a number, a string, a boolean, or `null` for a cell
-    /// that stores no value.
-    value: serde_json::Value,
+impl CellValue<'_> {
     /// The same value as the table spells it, which is not always how JSON
     /// spells it: `serde_json` writes 1e300 as `1e+300` where a double's own
     /// Display writes three hundred digits. A row derived from the payload's
     /// JSON would move those bytes, so the two spellings are worked out from
-    /// the one value and kept side by side.
-    #[serde(skip)]
-    value_text: String,
-    /// The exact stored text; for a shared-string cell, the string index.
-    /// `null` for a cell that stores no value.
-    raw: Option<String>,
+    /// the one value.
+    fn text(&self) -> String {
+        match self.0 {
+            Value::Number(number) => number.to_string(),
+            Value::Text(text) => text.clone(),
+            Value::Bool(yes) => yes.to_string(),
+            Value::Empty => String::new(),
+        }
+    }
+}
+
+/// One cell and what it holds, in both shapes: the whole of a `cells` row,
+/// and all of a `get` row but the target. Made from the cell as it is
+/// written, and dropped once it has been.
+#[derive(Serialize)]
+struct ReadCellEntry<'a> {
+    /// Both together, quoted as a reference: what `get` would accept back.
+    address: String,
+    /// The cell in A1 form.
+    cell: String,
     /// The cell's formula, or `null`.
-    formula: Option<FormulaEntry>,
-    /// The style index, or `null` for a cell the part does not hold.
-    style: Option<u32>,
+    formula: Option<FormulaEntry<'a>>,
+    /// Whether the cell's format hides its formula on a protected sheet.
+    hidden: bool,
     /// Whether the cell's format locks it on a protected sheet. A cell the
     /// part does not hold answers for the format it would show under.
     locked: bool,
-    /// Whether the cell's format hides its formula on a protected sheet.
-    hidden: bool,
+    /// The exact stored text; for a shared-string cell, the string index.
+    /// `null` for a cell that stores no value.
+    raw: Option<&'a str>,
+    /// The sheet, in the package's own spelling.
+    sheet: &'a str,
+    /// The style index, or `null` for a cell the part does not hold.
+    style: Option<u32>,
+    /// The type the value is stored as: `n`, `s`, `str`, `inlineStr`, `b`,
+    /// `e`, `d`, or `empty` for a cell that stores no value.
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// The value, typed.
+    value: CellValue<'a>,
 }
 
 #[derive(Serialize)]
-struct FormulaEntry {
-    /// The formula text as stored, without a leading `=`. A shared child
-    /// stores none of its own, and carries the empty string.
-    text: String,
+struct FormulaEntry<'a> {
+    /// The shared group a master or a child belongs to, else `null`.
+    group: Option<u32>,
     /// The formula's R1C1 form, or `null` where it could not be worked out.
     /// Only under `--r1c1`: without it there is no such key, so the payload
     /// is what it was before the flag existed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    r1c1: Option<Option<String>>,
-    /// `plain`, `shared_master`, `shared_child`, `array` or `data_table`.
-    role: &'static str,
+    r1c1: Option<Option<&'a str>>,
     /// The range a shared master or an array formula carries, as stored, else
     /// `null`. A master's range is advisory: it may name cells that are in no
     /// group, so what is in a shared formula is every cell carrying its
     /// `group`, never what this range spans.
-    range: Option<String>,
-    /// The shared group a master or a child belongs to, else `null`.
-    group: Option<u32>,
+    range: Option<&'a str>,
+    /// `plain`, `shared_master`, `shared_child`, `array` or `data_table`.
+    role: &'static str,
+    /// The formula text as stored, without a leading `=`. A shared child
+    /// stores none of its own, and carries the empty string.
+    text: &'a str,
 }
 
-impl FormulaEntry {
-    fn of(formula: &Formula, r1c1: bool) -> Self {
+impl<'a> FormulaEntry<'a> {
+    fn of(formula: &'a Formula, r1c1: bool) -> Self {
         FormulaEntry {
-            text: formula.text.clone(),
-            r1c1: r1c1.then(|| formula.r1c1.clone()),
-            role: formula.role.as_str(),
-            range: formula.range.clone(),
             group: formula.group,
+            r1c1: r1c1.then_some(formula.r1c1.as_deref()),
+            range: formula.range.as_deref(),
+            role: formula.role.as_str(),
+            text: &formula.text,
         }
     }
 
     /// The four columns a formula fills. A cell with none leaves all four
     /// empty, which is what [`Default`] gives. The R1C1 form's column is
-    /// there only under `--r1c1`, and [`with_r1c1`] puts it on the end.
+    /// there only under `--r1c1`, and [`ReadCellEntry::r1c1`] gives it.
     fn fields(&self) -> [String; 4] {
         let FormulaEntry {
-            text,
-            r1c1: _,
-            role,
-            range,
             group,
+            r1c1: _,
+            range,
+            role,
+            text,
         } = self;
         [
-            text.clone(),
+            (*text).to_owned(),
             (*role).to_owned(),
-            range.clone().unwrap_or_default(),
+            range.unwrap_or_default().to_owned(),
             group.map(|si| si.to_string()).unwrap_or_default(),
         ]
     }
 }
 
-impl ReadCellEntry {
+impl<'a> ReadCellEntry<'a> {
     /// What the cell holds is turned into both of its spellings here, and its
     /// formula unwrapped here, so neither is done twice. `r1c1` is whether
     /// the formula's R1C1 form was asked for.
-    fn of(read: &ReadCell, r1c1: bool) -> Self {
-        let (value, value_text) = match &read.value {
-            Value::Number(number) => (number_json(*number), number.to_string()),
-            Value::Text(text) => (serde_json::Value::String(text.clone()), text.clone()),
-            Value::Bool(yes) => (serde_json::Value::Bool(*yes), yes.to_string()),
-            Value::Empty => (serde_json::Value::Null, String::new()),
-        };
+    fn of(read: &'a ReadCell, r1c1: bool) -> Self {
         ReadCellEntry {
-            sheet: read.address.sheet.clone(),
-            cell: read.address.cell.a1(),
             address: read.address.to_string(),
-            kind: read.kind.as_str(),
-            value,
-            value_text,
-            raw: read.raw.clone(),
+            cell: read.address.cell.a1(),
             formula: read
                 .formula
                 .as_ref()
                 .map(|formula| FormulaEntry::of(formula, r1c1)),
-            style: read.style,
-            locked: read.locked,
             hidden: read.hidden,
+            locked: read.locked,
+            raw: read.raw.as_deref(),
+            sheet: &read.address.sheet,
+            style: read.style,
+            kind: read.kind.as_str(),
+            value: CellValue(&read.value),
         }
+    }
+
+    /// The R1C1 column: the form of the cell's formula, empty where the cell
+    /// has no formula or the formula no form.
+    fn r1c1(&self) -> String {
+        self.formula
+            .as_ref()
+            .and_then(|formula| formula.r1c1.flatten())
+            .unwrap_or_default()
+            .to_owned()
     }
 }
 
-impl Entry<11> for ReadCellEntry {
+impl Entry<11> for ReadCellEntry<'_> {
     const HEADERS: [&'static str; 11] = [
         "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE", "GROUP", "LOCKED",
         "HIDDEN",
@@ -476,17 +647,16 @@ impl Entry<11> for ReadCellEntry {
     /// column carries both.
     fn row(&self) -> [String; 11] {
         let ReadCellEntry {
-            sheet: _,
-            cell: _,
             address,
-            kind,
-            value: _,
-            value_text,
-            raw,
+            cell: _,
             formula,
-            style,
-            locked,
             hidden,
+            locked,
+            raw,
+            sheet: _,
+            style,
+            kind,
+            value,
         } = self;
         let [text, role, range, group] = formula
             .as_ref()
@@ -495,8 +665,8 @@ impl Entry<11> for ReadCellEntry {
         [
             address.clone(),
             (*kind).to_owned(),
-            value_text.clone(),
-            raw.clone().unwrap_or_default(),
+            value.text(),
+            raw.unwrap_or_default().to_owned(),
             style.map(|index| index.to_string()).unwrap_or_default(),
             text,
             role,
@@ -508,49 +678,61 @@ impl Entry<11> for ReadCellEntry {
     }
 }
 
-impl CellEntry {
-    fn of(report: &CellReport, r1c1: bool) -> Self {
+/// One `get` target and the cell it read.
+struct CellEntry<'a> {
+    /// The operand exactly as it was given.
+    target: &'a str,
+    /// The defined name the operand went through, in the package's own
+    /// spelling, or `null` when the operand was an address.
+    name: Option<&'a str>,
+    /// The cell and what it holds: the same keys `cells` answers each cell
+    /// with, beside the two.
+    cell: ReadCellEntry<'a>,
+}
+
+impl<'a> CellEntry<'a> {
+    fn of(report: &'a CellReport, r1c1: bool) -> Self {
         CellEntry {
-            target: report.target.clone(),
-            name: report.name.clone(),
+            target: &report.target,
+            name: report.name.as_deref(),
             cell: ReadCellEntry::of(&report.cell, r1c1),
         }
     }
 }
 
-/// `get`'s columns under `--r1c1`: its own, then the R1C1 form's, last so
-/// that no column moves for it.
-const GET_R1C1_HEADERS: [&str; 14] = [
-    "TARGET", "NAME", "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE",
-    "GROUP", "LOCKED", "HIDDEN", "R1C1",
-];
-
-/// `cells`'s columns under `--r1c1`, the same way.
-const CELLS_R1C1_HEADERS: [&str; 12] = [
-    "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE", "GROUP", "LOCKED",
-    "HIDDEN", "R1C1",
-];
-
-/// `rows`, each with the R1C1 form of its cell's formula on the end: empty
-/// where the cell has no formula, or the formula no form.
-fn with_r1c1<'a>(
-    rows: Vec<Vec<String>>,
-    cells: impl Iterator<Item = &'a ReadCellEntry>,
-) -> Vec<Vec<String>> {
-    rows.into_iter()
-        .zip(cells)
-        .map(|(mut row, cell)| {
-            let form = cell
-                .formula
-                .as_ref()
-                .and_then(|formula| formula.r1c1.clone());
-            row.push(form.flatten().unwrap_or_default());
-            row
-        })
-        .collect()
+/// The cell's keys and the two of the target's, all in the one order.
+impl Serialize for CellEntry<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let ReadCellEntry {
+            address,
+            cell,
+            formula,
+            hidden,
+            locked,
+            raw,
+            sheet,
+            style,
+            kind,
+            value,
+        } = &self.cell;
+        let mut out = serializer.serialize_struct("CellEntry", 12)?;
+        out.serialize_field("address", address)?;
+        out.serialize_field("cell", cell)?;
+        out.serialize_field("formula", formula)?;
+        out.serialize_field("hidden", hidden)?;
+        out.serialize_field("locked", locked)?;
+        out.serialize_field("name", &self.name)?;
+        out.serialize_field("raw", raw)?;
+        out.serialize_field("sheet", sheet)?;
+        out.serialize_field("style", style)?;
+        out.serialize_field("target", self.target)?;
+        out.serialize_field("type", kind)?;
+        out.serialize_field("value", value)?;
+        out.end()
+    }
 }
 
-impl Entry<13> for CellEntry {
+impl Entry<13> for CellEntry<'_> {
     const HEADERS: [&'static str; 13] = [
         "TARGET", "NAME", "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE",
         "GROUP", "LOCKED", "HIDDEN",
@@ -573,8 +755,8 @@ impl Entry<13> for CellEntry {
             hidden,
         ] = cell.row();
         [
-            target.clone(),
-            name.clone().unwrap_or_default(),
+            (*target).to_owned(),
+            name.unwrap_or_default().to_owned(),
             address,
             kind,
             value,
@@ -590,74 +772,145 @@ impl Entry<13> for CellEntry {
     }
 }
 
-/// What `get` answers: one cell per target, in the order the targets were
-/// given.
-/// Under `r1c1`, each formula carries its R1C1 form, and each row ends with it.
-pub fn cells(reports: &[CellReport], r1c1: bool) -> Result<Answer> {
-    let cells: Vec<CellEntry> = reports
-        .iter()
-        .map(|report| CellEntry::of(report, r1c1))
-        .collect();
-    let rows = rows_of(&cells);
-    match r1c1 {
-        false => Answer::rows(Cells { cells }, &CellEntry::HEADERS, rows),
-        true => {
-            let rows = with_r1c1(rows, cells.iter().map(|entry| &entry.cell));
-            Answer::rows(Cells { cells }, &GET_R1C1_HEADERS, rows)
-        }
+/// `get`'s columns under `--r1c1`: its own, then the R1C1 form's, last so
+/// that no column moves for it.
+const GET_R1C1_HEADERS: [&str; 14] = [
+    "TARGET", "NAME", "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE",
+    "GROUP", "LOCKED", "HIDDEN", "R1C1",
+];
+
+/// `cells`'s columns under `--r1c1`, the same way.
+const CELLS_R1C1_HEADERS: [&str; 12] = [
+    "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE", "GROUP", "LOCKED",
+    "HIDDEN", "R1C1",
+];
+
+/// The payload of `get --json`: the cells read, held as they were read, and
+/// whether each formula's R1C1 form was asked for.
+struct Cells {
+    reports: Vec<CellReport>,
+    r1c1: bool,
+}
+
+impl Serialize for Cells {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_struct("Cells", 1)?;
+        out.serialize_field(
+            "cells",
+            &Lazily(|| {
+                self.reports
+                    .iter()
+                    .map(|report| CellEntry::of(report, self.r1c1))
+            }),
+        )?;
+        out.end()
     }
 }
 
-/// The payload of `cells --json`.
-#[derive(Serialize)]
-struct SheetsOfCells {
-    sheets: Vec<SheetCellsEntry>,
+/// What `get` answers: one cell per target, in the order the targets were
+/// given.
+/// Under `r1c1`, each formula carries its R1C1 form, and each row ends with it.
+pub fn cells(reports: Vec<CellReport>, r1c1: bool) -> Result<Answer> {
+    let headers: &'static [&'static str] = match r1c1 {
+        false => &CellEntry::HEADERS,
+        true => &GET_R1C1_HEADERS,
+    };
+    Ok(Answer::table(Cells { reports, r1c1 }, headers, |payload| {
+        Box::new(payload.reports.iter().map(|report| {
+            let entry = CellEntry::of(report, payload.r1c1);
+            let mut row = entry.row().to_vec();
+            if payload.r1c1 {
+                row.push(entry.cell.r1c1());
+            }
+            row
+        }))
+    }))
 }
 
-#[derive(Serialize)]
-struct SheetCellsEntry {
-    /// The sheet, in the package's own spelling.
-    sheet: String,
-    /// The smallest rectangle covering every cell below, as `A1:AF44`, or
-    /// `B2` for one cell; `null` where the sheet holds no occupied cell.
-    extent: Option<String>,
-    /// Whether the sheet is protected, so that its locked cells cannot be
-    /// edited. Like the extent, it has no column in the rows.
-    protected: bool,
-    /// Every occupied cell, in the order the part holds them.
-    cells: Vec<ReadCellEntry>,
+/// The payload of `cells --json`: the sheets read, held as they were read,
+/// and whether each formula's R1C1 form was asked for.
+struct SheetsOfCells {
+    reports: Vec<SheetReport>,
+    r1c1: bool,
+}
+
+impl Serialize for SheetsOfCells {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_struct("SheetsOfCells", 1)?;
+        out.serialize_field(
+            "sheets",
+            &Lazily(|| {
+                self.reports.iter().map(|report| SheetCellsEntry {
+                    report,
+                    r1c1: self.r1c1,
+                })
+            }),
+        )?;
+        out.end()
+    }
+}
+
+/// One sheet's block of `cells --json`.
+struct SheetCellsEntry<'a> {
+    report: &'a SheetReport,
+    r1c1: bool,
+}
+
+/// `cells` is every occupied cell, in the order the part holds them;
+/// `extent` the smallest rectangle covering them, as `A1:AF44`, or `B2` for
+/// one cell, `null` where the sheet holds no occupied cell; `protected`
+/// whether the sheet is protected, so that its locked cells cannot be edited;
+/// and `sheet` the sheet, in the package's own spelling. Neither the extent
+/// nor the protection has a column in the rows.
+impl Serialize for SheetCellsEntry<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let SheetReport {
+            sheet,
+            extent,
+            protected,
+            cells,
+        } = self.report;
+        let mut out = serializer.serialize_struct("SheetCellsEntry", 4)?;
+        out.serialize_field(
+            "cells",
+            &Lazily(|| cells.iter().map(|cell| ReadCellEntry::of(cell, self.r1c1))),
+        )?;
+        out.serialize_field("extent", extent)?;
+        out.serialize_field("protected", protected)?;
+        out.serialize_field("sheet", sheet)?;
+        out.end()
+    }
 }
 
 /// What `cells` answers: one block per sheet named, in the order they were
 /// named. The rows are the cells alone, one after another: a sheet's extent
 /// has no row, because every row is as wide as the columns, and the address
 /// says which sheet a cell is on. Under `r1c1`, as for [`cells`].
-pub fn sheet_cells(reports: &[SheetReport], r1c1: bool) -> Result<Answer> {
-    let sheets: Vec<SheetCellsEntry> = reports
-        .iter()
-        .map(|report| SheetCellsEntry {
-            sheet: report.sheet.clone(),
-            extent: report.extent.clone(),
-            protected: report.protected,
-            cells: report
-                .cells
-                .iter()
-                .map(|cell| ReadCellEntry::of(cell, r1c1))
-                .collect(),
-        })
-        .collect();
-    let rows = sheets
-        .iter()
-        .flat_map(|sheet| rows_of(&sheet.cells))
-        .collect();
-    match r1c1 {
-        false => Answer::rows(SheetsOfCells { sheets }, &ReadCellEntry::HEADERS, rows),
-        true => {
-            let cells = sheets.iter().flat_map(|sheet| &sheet.cells);
-            let rows = with_r1c1(rows, cells);
-            Answer::rows(SheetsOfCells { sheets }, &CELLS_R1C1_HEADERS, rows)
-        }
-    }
+pub fn sheet_cells(reports: Vec<SheetReport>, r1c1: bool) -> Result<Answer> {
+    let headers: &'static [&'static str] = match r1c1 {
+        false => &ReadCellEntry::HEADERS,
+        true => &CELLS_R1C1_HEADERS,
+    };
+    Ok(Answer::table(
+        SheetsOfCells { reports, r1c1 },
+        headers,
+        |payload| {
+            Box::new(
+                payload
+                    .reports
+                    .iter()
+                    .flat_map(|report| &report.cells)
+                    .map(|cell| {
+                        let entry = ReadCellEntry::of(cell, payload.r1c1);
+                        let mut row = entry.row().to_vec();
+                        if payload.r1c1 {
+                            row.push(entry.r1c1());
+                        }
+                        row
+                    }),
+            )
+        },
+    ))
 }
 
 /// The payload of `merged --json`.
@@ -668,27 +921,27 @@ struct SheetsOfAreas {
 
 #[derive(Serialize)]
 struct SheetAreasEntry {
-    /// The sheet, in the package's own spelling.
-    sheet: String,
     /// Every merged area, in the order the part declares them; empty where
     /// it declares none.
     areas: Vec<AreaEntry>,
+    /// The sheet, in the package's own spelling.
+    sheet: String,
 }
 
 /// One merged area. An object rather than the bare range, so that a field
 /// can be added to it without retyping the list (ADR-0009).
 #[derive(Serialize)]
 struct AreaEntry {
+    /// The area's top-left cell, which holds what the area shows, quoted as
+    /// a reference: what `get` would accept back.
+    anchor: String,
+    /// The area as the part spells it, such as `B2:C3`, in upper case and
+    /// without `$`; one cell alone where the part gives one.
+    area: String,
     /// The sheet, which the envelope carries once on the block and a row
     /// has to say for itself.
     #[serde(skip)]
     sheet: String,
-    /// The area as the part spells it, such as `B2:C3`, in upper case and
-    /// without `$`; one cell alone where the part gives one.
-    area: String,
-    /// The area's top-left cell, which holds what the area shows, quoted as
-    /// a reference: what `get` would accept back.
-    anchor: String,
 }
 
 impl Entry<3> for AreaEntry {
@@ -696,9 +949,9 @@ impl Entry<3> for AreaEntry {
 
     fn row(&self) -> [String; 3] {
         let AreaEntry {
-            sheet,
-            area,
             anchor,
+            area,
+            sheet,
         } = self;
         [sheet.clone(), area.clone(), anchor.clone()]
     }
@@ -710,27 +963,34 @@ pub fn merged_areas(reports: &[MergedReport]) -> Result<Answer> {
     let sheets: Vec<SheetAreasEntry> = reports
         .iter()
         .map(|report| SheetAreasEntry {
-            sheet: report.sheet.clone(),
             areas: report
                 .areas
                 .iter()
                 .map(|area| AreaEntry {
-                    sheet: report.sheet.clone(),
-                    area: area.a1(),
                     anchor: Address {
                         sheet: report.sheet.clone(),
                         cell: area.anchor(),
                     }
                     .to_string(),
+                    area: area.a1(),
+                    sheet: report.sheet.clone(),
                 })
                 .collect(),
+            sheet: report.sheet.clone(),
         })
         .collect();
-    let rows = sheets
-        .iter()
-        .flat_map(|block| rows_of(&block.areas))
-        .collect();
-    Answer::rows(SheetsOfAreas { sheets }, &AreaEntry::HEADERS, rows)
+    Ok(Answer::table(
+        SheetsOfAreas { sheets },
+        &AreaEntry::HEADERS,
+        |payload| {
+            Box::new(
+                payload
+                    .sheets
+                    .iter()
+                    .flat_map(|block| rows_of(&block.areas)),
+            )
+        },
+    ))
 }
 
 /// The payload of `validations --json`.
@@ -751,40 +1011,40 @@ struct SheetValidationsEntry {
 /// One data validation, every fact as the part spells it.
 #[derive(Serialize)]
 struct ValidationEntry {
-    /// The sheet, which the envelope carries once on the block and a row
-    /// has to say for itself.
-    #[serde(skip)]
-    sheet: String,
-    /// `list`, `whole`, `decimal`, `date`, `time`, `textLength`, `custom`
-    /// or `none`, the last where the part spells no type.
-    #[serde(rename = "type")]
-    kind: String,
-    /// The operator as spelled, such as `between`, or `null` where the part
-    /// spells none.
-    operator: Option<String>,
+    /// Whether a blank cell passes; false where the part says nothing.
+    allow_blank: bool,
     /// The first formula's text, or `null` where there is none.
     formula1: Option<String>,
     /// The second formula's text, or `null` where there is none.
     formula2: Option<String>,
+    /// The operator as spelled, such as `between`, or `null` where the part
+    /// spells none.
+    operator: Option<String>,
     /// Each area the validation covers, as spelled and in the order spelled.
     ranges: Vec<String>,
-    /// Whether a blank cell passes; false where the part says nothing.
-    allow_blank: bool,
+    /// The sheet, which the envelope carries once on the block and a row
+    /// has to say for itself.
+    #[serde(skip)]
+    sheet: String,
     /// `plain` or `x14`: which of the part's two places declared it.
     source: &'static str,
+    /// `list`, `whole`, `decimal`, `date`, `time`, `textLength`, `custom`
+    /// or `none`, the last where the part spells no type.
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 impl ValidationEntry {
     fn of(sheet: &str, validation: &Validation) -> Self {
         ValidationEntry {
-            sheet: sheet.to_owned(),
-            kind: validation.kind.clone(),
-            operator: validation.operator.clone(),
+            allow_blank: validation.allow_blank,
             formula1: validation.formula1.clone(),
             formula2: validation.formula2.clone(),
+            operator: validation.operator.clone(),
             ranges: validation.ranges.clone(),
-            allow_blank: validation.allow_blank,
+            sheet: sheet.to_owned(),
             source: validation.source.as_str(),
+            kind: validation.kind.clone(),
         }
     }
 }
@@ -805,14 +1065,14 @@ impl Entry<8> for ValidationEntry {
     /// field, joined by a space as the part's own `sqref` joins them.
     fn row(&self) -> [String; 8] {
         let ValidationEntry {
-            sheet,
-            kind,
-            operator,
+            allow_blank,
             formula1,
             formula2,
+            operator,
             ranges,
-            allow_blank,
+            sheet,
             source,
+            kind,
         } = self;
         [
             sheet.clone(),
@@ -842,15 +1102,18 @@ pub fn sheet_validations(reports: &[ValidationsReport]) -> Result<Answer> {
                 .collect(),
         })
         .collect();
-    let rows = sheets
-        .iter()
-        .flat_map(|block| rows_of(&block.validations))
-        .collect();
-    Answer::rows(
+    Ok(Answer::table(
         SheetsOfValidations { sheets },
         &ValidationEntry::HEADERS,
-        rows,
-    )
+        |payload| {
+            Box::new(
+                payload
+                    .sheets
+                    .iter()
+                    .flat_map(|block| rows_of(&block.validations)),
+            )
+        },
+    ))
 }
 
 /// The payload of `formulas --json`.
@@ -861,31 +1124,31 @@ struct SheetsOfFormulas {
 
 #[derive(Serialize)]
 struct SheetFormulasEntry {
-    /// The sheet, in the package's own spelling.
-    sheet: String,
     /// Every distinct formula, in the order each was first met in part
     /// order; empty where the sheet holds no formula.
     formulas: Vec<DistinctFormulaEntry>,
+    /// The sheet, in the package's own spelling.
+    sheet: String,
 }
 
 /// One distinct formula of a sheet.
 #[derive(Serialize)]
 struct DistinctFormulaEntry {
+    /// How many cells of the sheet hold it.
+    count: u64,
+    /// The first cell holding the formula, in part order, quoted as a
+    /// reference: what `get` would accept back.
+    first: String,
+    /// The R1C1 form, or `null` for a formula with none, which is then
+    /// told apart by its text.
+    r1c1: Option<String>,
     /// The sheet, which the envelope carries once on the block and a row
     /// has to say for itself.
     #[serde(skip)]
     sheet: String,
-    /// The R1C1 form, or `null` for a formula with none, which is then
-    /// told apart by its text.
-    r1c1: Option<String>,
     /// The A1 text at `first`, without a leading `=`; a shared child's is
     /// its master's.
     text: String,
-    /// The first cell holding the formula, in part order, quoted as a
-    /// reference: what `get` would accept back.
-    first: String,
-    /// How many cells of the sheet hold it.
-    count: u64,
 }
 
 impl Entry<5> for DistinctFormulaEntry {
@@ -894,11 +1157,11 @@ impl Entry<5> for DistinctFormulaEntry {
     /// A form there is none of is an empty field.
     fn row(&self) -> [String; 5] {
         let DistinctFormulaEntry {
-            sheet,
-            r1c1,
-            text,
-            first,
             count,
+            first,
+            r1c1,
+            sheet,
+            text,
         } = self;
         [
             sheet.clone(),
@@ -917,75 +1180,78 @@ pub fn distinct_formulas(reports: &[FormulasReport]) -> Result<Answer> {
     let sheets: Vec<SheetFormulasEntry> = reports
         .iter()
         .map(|report| SheetFormulasEntry {
-            sheet: report.sheet.clone(),
             formulas: report
                 .formulas
                 .iter()
                 .map(|formula| DistinctFormulaEntry {
-                    sheet: report.sheet.clone(),
-                    r1c1: formula.r1c1.clone(),
-                    text: formula.text.clone(),
+                    count: formula.count,
                     first: Address {
                         sheet: report.sheet.clone(),
                         cell: formula.first,
                     }
                     .to_string(),
-                    count: formula.count,
+                    r1c1: formula.r1c1.clone(),
+                    sheet: report.sheet.clone(),
+                    text: formula.text.clone(),
                 })
                 .collect(),
+            sheet: report.sheet.clone(),
         })
         .collect();
-    let rows = sheets
-        .iter()
-        .flat_map(|block| rows_of(&block.formulas))
-        .collect();
-    Answer::rows(
+    Ok(Answer::table(
         SheetsOfFormulas { sheets },
         &DistinctFormulaEntry::HEADERS,
-        rows,
-    )
+        |payload| {
+            Box::new(
+                payload
+                    .sheets
+                    .iter()
+                    .flat_map(|block| rows_of(&block.formulas)),
+            )
+        },
+    ))
 }
 
 /// The payload of a writing verb under `--json`.
 #[derive(Serialize)]
 struct WriteReport {
-    /// One result per operation, in the order the operations were given.
-    operations: Vec<OperationEntry>,
-    /// Which parts of the package the batch changed, added and removed.
-    parts: PartsEntry,
-    /// Where the result was written, or would have been under a dry run.
-    output: String,
     /// Whether nothing was written because this was a dry run.
     dry_run: bool,
+    /// One result per operation, in the order the operations were given.
+    operations: Vec<OperationEntry>,
+    /// Where the result was written, or would have been under a dry run.
+    output: String,
+    /// Which parts of the package the batch changed, added and removed.
+    parts: PartsEntry,
 }
 
 #[derive(Serialize)]
 struct OperationEntry {
-    /// The operand exactly as it was given, or `null` for an operation that
-    /// names none: the calculation flag is the workbook's, not a cell's.
-    target: Option<String>,
+    /// Both together, quoted as a reference: what `get` would accept back.
+    /// `null` for an operation that names no cell.
+    address: Option<String>,
+    /// The cell in A1 form, or `null` for an operation that names no cell.
+    cell: Option<String>,
+    /// Whether the operation changed a byte. A write of the value already
+    /// there did not.
+    changed: bool,
     /// The defined name the operand went through, in the package's own
     /// spelling, or `null` when the operand was an address.
     name: Option<String>,
     /// The sheet, in the package's own spelling, or `null` for an operation
     /// that names no cell.
     sheet: Option<String>,
-    /// The cell in A1 form, or `null` for an operation that names no cell.
-    cell: Option<String>,
-    /// Both together, quoted as a reference: what `get` would accept back.
-    /// `null` for an operation that names no cell.
-    address: Option<String>,
-    /// Whether the operation changed a byte. A write of the value already
-    /// there did not.
-    changed: bool,
+    /// The operand exactly as it was given, or `null` for an operation that
+    /// names none: the calculation flag is the workbook's, not a cell's.
+    target: Option<String>,
 }
 
 #[derive(Serialize)]
 struct PartsEntry {
-    /// The parts whose bytes differ from the ones read, in path order.
-    changed: Vec<String>,
     /// The parts the batch created.
     added: Vec<String>,
+    /// The parts whose bytes differ from the ones read, in path order.
+    changed: Vec<String>,
     /// The parts the batch removed.
     removed: Vec<String>,
 }
@@ -997,12 +1263,12 @@ impl OperationEntry {
     fn of(operation: &OperationReport) -> Self {
         let at = operation.address.as_ref();
         OperationEntry {
-            target: operation.target.clone(),
+            address: at.map(ToString::to_string),
+            cell: at.map(|address| address.cell.a1()),
+            changed: operation.changed,
             name: operation.name.clone(),
             sheet: at.map(|address| address.sheet.clone()),
-            cell: at.map(|address| address.cell.a1()),
-            address: at.map(ToString::to_string),
-            changed: operation.changed,
+            target: operation.target.clone(),
         }
     }
 }
@@ -1016,12 +1282,12 @@ impl Entry<4> for OperationEntry {
     /// because the address column carries both.
     fn row(&self) -> [String; 4] {
         let OperationEntry {
-            target,
+            address,
+            cell: _,
+            changed,
             name,
             sheet: _,
-            cell: _,
-            address,
-            changed,
+            target,
         } = self;
         [
             target.clone().unwrap_or_default(),
@@ -1033,20 +1299,21 @@ impl Entry<4> for OperationEntry {
 }
 
 pub fn written(report: &Report) -> Result<Answer> {
-    let operations: Vec<OperationEntry> =
-        report.operations.iter().map(OperationEntry::of).collect();
-    let rows = rows_of(&operations);
     let payload = WriteReport {
-        operations,
+        dry_run: report.dry_run,
+        operations: report.operations.iter().map(OperationEntry::of).collect(),
+        output: report.output.display().to_string(),
         parts: PartsEntry {
-            changed: report.parts.changed.clone(),
             added: report.parts.added.clone(),
+            changed: report.parts.changed.clone(),
             removed: report.parts.removed.clone(),
         },
-        output: report.output.display().to_string(),
-        dry_run: report.dry_run,
     };
-    Answer::rows(payload, &OperationEntry::HEADERS, rows)
+    Ok(Answer::table(
+        payload,
+        &OperationEntry::HEADERS,
+        |payload| rows_of(&payload.operations),
+    ))
 }
 
 /// The columns of `calc` reading the flag.
@@ -1063,11 +1330,11 @@ struct Calculation {
 /// to recalculate fully on load. Setting the flag is a writing verb and
 /// answers as one.
 pub fn calculation(full_calc_on_load: bool) -> Result<Answer> {
-    Answer::rows(
+    Ok(Answer::table(
         Calculation { full_calc_on_load },
         &CALC_HEADERS,
-        vec![vec![full_calc_on_load.to_string()]],
-    )
+        |payload| Box::new(std::iter::once(vec![payload.full_calc_on_load.to_string()])),
+    ))
 }
 
 /// The payload of `props get --json`.
@@ -1087,32 +1354,44 @@ struct PropertyEntry {
     kind: String,
     /// The value, typed as far as the variant allows. A moment comes back as
     /// the text the package holds, because JSON has no moment.
-    value: serde_json::Value,
-    /// The same value as the table spells it, kept beside the JSON one for
-    /// the reason [`CellEntry::value_text`] is.
-    #[serde(skip)]
-    value_text: String,
+    value: PropertyValue,
+}
+
+/// A property's value as JSON writes it.
+struct PropertyValue(properties::Value);
+
+impl Serialize for PropertyValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match &self.0 {
+            properties::Value::Text(text) | properties::Value::Moment(text) => {
+                serializer.serialize_str(text)
+            }
+            properties::Value::Integer(number) => serializer.serialize_i64(*number),
+            properties::Value::Real(number) => number_json(*number).serialize(serializer),
+            properties::Value::Bool(yes) => serializer.serialize_bool(*yes),
+        }
+    }
+}
+
+impl PropertyValue {
+    /// The same value as the table spells it, worked out from the one value
+    /// for the reason [`CellValue::text`] is.
+    fn text(&self) -> String {
+        match &self.0 {
+            properties::Value::Text(text) | properties::Value::Moment(text) => text.clone(),
+            properties::Value::Integer(number) => number.to_string(),
+            properties::Value::Real(number) => number_text(*number),
+            properties::Value::Bool(yes) => yes.to_string(),
+        }
+    }
 }
 
 impl PropertyEntry {
-    /// The variant a property's value is is matched here and nowhere else,
-    /// into both of the spellings the two shapes want.
     fn of(property: &Property) -> Self {
-        let (value, value_text) = match &property.value {
-            properties::Value::Text(text) | properties::Value::Moment(text) => {
-                (serde_json::Value::String(text.clone()), text.clone())
-            }
-            properties::Value::Integer(number) => {
-                (serde_json::Value::from(*number), number.to_string())
-            }
-            properties::Value::Real(number) => (number_json(*number), number_text(*number)),
-            properties::Value::Bool(yes) => (serde_json::Value::Bool(*yes), yes.to_string()),
-        };
         PropertyEntry {
             name: property.name.clone(),
             kind: property.variant.clone(),
-            value,
-            value_text,
+            value: PropertyValue(property.value.clone()),
         }
     }
 }
@@ -1121,13 +1400,8 @@ impl Entry<3> for PropertyEntry {
     const HEADERS: [&'static str; 3] = ["NAME", "TYPE", "VALUE"];
 
     fn row(&self) -> [String; 3] {
-        let PropertyEntry {
-            name,
-            kind,
-            value: _,
-            value_text,
-        } = self;
-        [name.clone(), kind.clone(), value_text.clone()]
+        let PropertyEntry { name, kind, value } = self;
+        [name.clone(), kind.clone(), value.text()]
     }
 }
 
@@ -1135,8 +1409,11 @@ impl Entry<3> for PropertyEntry {
 /// package holds them.
 pub fn properties(found: &[Property]) -> Result<Answer> {
     let properties: Vec<PropertyEntry> = found.iter().map(PropertyEntry::of).collect();
-    let rows = rows_of(&properties);
-    Answer::rows(Properties { properties }, &PropertyEntry::HEADERS, rows)
+    Ok(Answer::table(
+        Properties { properties },
+        &PropertyEntry::HEADERS,
+        |payload| rows_of(&payload.properties),
+    ))
 }
 
 /// The payload of `diff --json`.
@@ -1186,16 +1463,14 @@ impl Entry<2> for DifferenceEntry {
 /// for the flag is reaching for. Without it the comparison is read from the
 /// answer and the run exits 0 either way.
 pub fn difference(found: &Difference, in_the_exit_code: bool) -> Result<Answer> {
-    let parts: Vec<DifferenceEntry> = found.parts.iter().map(DifferenceEntry::of).collect();
-    let rows = rows_of(&parts);
-    let answer = Answer::rows(
+    let answer = Answer::table(
         Comparison {
             identical: found.identical,
-            parts,
+            parts: found.parts.iter().map(DifferenceEntry::of).collect(),
         },
         &DifferenceEntry::HEADERS,
-        rows,
-    )?;
+        |payload| rows_of(&payload.parts),
+    );
     Ok(match in_the_exit_code && !found.identical {
         true => answer.exiting(EXIT_DIFFERENT),
         false => answer,
@@ -1205,23 +1480,24 @@ pub fn difference(found: &Difference, in_the_exit_code: bool) -> Result<Answer> 
 /// The payload of `help --json`.
 #[derive(Serialize)]
 struct HelpTopic {
-    /// The topic asked for, as it is asked for.
-    topic: &'static str,
     /// The whole of what it says, newlines and all.
     text: String,
+    /// The topic asked for, as it is asked for.
+    topic: &'static str,
 }
 
 /// What `help` answers: the topic's text, which is the same text in both
 /// shapes because a topic is prose rather than a list of things.
 pub fn topic(topic: Topic) -> Result<Answer> {
     let text = topic.text();
-    Answer::line(
+    let line = text.trim_end().to_owned();
+    Ok(Answer::sentence(
         HelpTopic {
+            text,
             topic: topic.as_str(),
-            text: text.clone(),
         },
-        text.trim_end(),
-    )
+        line,
+    ))
 }
 
 /// The payload of `version --json`.
@@ -1234,7 +1510,10 @@ struct Version {
 /// the crate the library is part of.
 pub fn version() -> Result<Answer> {
     let version = env!("CARGO_PKG_VERSION");
-    Answer::line(Version { version }, format!("xlsplice {version}"))
+    Ok(Answer::sentence(
+        Version { version },
+        format!("xlsplice {version}"),
+    ))
 }
 
 /// A number as JSON.

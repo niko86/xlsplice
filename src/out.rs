@@ -10,11 +10,11 @@
 //! would sit happily beside these, but it has to be reachable from outside
 //! this binary to be watched working, so it lives in [`xlsplice::crash`].
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use xlsplice::answer::Answer;
-use xlsplice::render::{OutputMode, Rendered, render};
+use xlsplice::render::{OutputMode, render_to};
 
 /// The output mode for this run, given whether `--json` was asked for.
 /// Whether stdout is a terminal is asked here, once, and not rediscovered at
@@ -77,7 +77,7 @@ impl Out {
     /// success exits with is the answer's, and `render` reads it, so nothing
     /// in this process decides one.
     pub fn emit(&self, outcome: xlsplice::Result<Answer>) -> ExitCode {
-        write(render(outcome, self.mode))
+        write(outcome, self.mode)
     }
 
     /// A trace of what the command is doing, on stderr, only when asked.
@@ -89,8 +89,17 @@ impl Out {
 }
 
 /// Put the two streams where they go and give back the exit code.
-fn write(rendered: Rendered) -> ExitCode {
-    print!("{}", rendered.stdout);
-    eprint!("{}", rendered.stderr);
-    ExitCode::from(rendered.exit)
+///
+/// The answer is written straight to stdout as it is rendered rather than
+/// rendered whole first, so a large answer is never held twice (#77); it is
+/// already complete, so nothing written is a part of an answer that failed.
+/// A stream that cannot be written to panics, as `print!` did when this was
+/// `print!`, and the panic hook takes it from there.
+fn write(outcome: xlsplice::Result<Answer>, mode: OutputMode) -> ExitCode {
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut stderr = std::io::stderr().lock();
+    let exit = render_to(outcome, mode, &mut stdout, &mut stderr)
+        .and_then(|exit| stdout.flush().map(|()| exit))
+        .unwrap_or_else(|err| panic!("failed writing the answer: {err}"));
+    ExitCode::from(exit)
 }

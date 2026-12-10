@@ -129,8 +129,27 @@ pub struct Formula {
 
 impl Formula {
     fn of(node: Node, at: Cell) -> Result<Self> {
-        let range = node.attribute("ref").map(str::to_owned);
-        let role = match node.attribute("t").unwrap_or("normal") {
+        Formula::spelled(
+            node.attribute("t"),
+            node.attribute("ref"),
+            node.attribute("si"),
+            text_of(node),
+            at,
+        )
+    }
+
+    /// The formula a formula element spells with these attributes and this
+    /// text, for the cell at `at`. Whether the element came out of a tree or
+    /// off the walker, what its attributes make of it is decided here, once.
+    pub(crate) fn spelled(
+        kind: Option<&str>,
+        range: Option<&str>,
+        group: Option<&str>,
+        text: String,
+        at: Cell,
+    ) -> Result<Self> {
+        let range = range.map(str::to_owned);
+        let role = match kind.unwrap_or("normal") {
             "normal" => FormulaRole::Plain,
             "array" => FormulaRole::Array,
             "dataTable" => FormulaRole::DataTable,
@@ -146,10 +165,10 @@ impl Formula {
             }
         };
         Ok(Formula {
-            text: text_of(node),
+            text,
             role,
             range,
-            group: match node.attribute("si") {
+            group: match group {
                 None => None,
                 Some(si) => Some(si.parse().map_err(|_| {
                     Error::unreadable(format!(
@@ -266,25 +285,10 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         };
         let mut number = 0;
         for row in children(data, "row") {
-            number = match row.attribute("r") {
-                None => number + 1,
-                Some(r) => r.parse().map_err(|_| {
-                    Error::unreadable(format!("a row is numbered '{r}', which is not a row"))
-                })?,
-            };
+            number = row_number(row.attribute("r"), number)?;
             let mut column = 0;
             for node in children(row, "c") {
-                let at = match node.attribute("r") {
-                    Some(r) => Cell::parse(r).ok_or_else(|| {
-                        Error::unreadable(format!("a cell is addressed '{r}', which is not a cell"))
-                    })?,
-                    None => Cell::new(column + 1, number).ok_or_else(|| {
-                        Error::unreadable(format!(
-                            "a cell in row {number} follows column {column}, and there is no \
-                             cell there for it to be"
-                        ))
-                    })?,
-                };
+                let at = cell_address(node.attribute("r"), column, number)?;
                 column = at.column();
                 let stored = stored(node, at)?;
                 if stored.raw.is_some() || stored.formula.is_some() {
@@ -459,13 +463,13 @@ pub fn merged_areas(document: &Document, sheet: &str) -> Result<Vec<Area>> {
 /// spells something that is not one. A part disagreeing with itself about a
 /// style index is not worth refusing a write over: the cell simply takes no
 /// style from it, which is what a cell carrying none takes anyway.
-fn number(attribute: Option<&str>) -> Option<u32> {
+pub(crate) fn number(attribute: Option<&str>) -> Option<u32> {
     attribute?.parse().ok()
 }
 
 /// Whether an attribute says yes, in the two spellings the schema's boolean
 /// allows.
-fn truthy(attribute: Option<&str>) -> bool {
+pub(crate) fn truthy(attribute: Option<&str>) -> bool {
     matches!(attribute, Some("1" | "true"))
 }
 
@@ -647,39 +651,102 @@ fn holds_text(declared: &str) -> bool {
 
 /// What one cell element stores.
 fn stored(node: Node, at: Cell) -> Result<Stored> {
-    let declared = node.attribute("t").unwrap_or("n");
+    let declared = node.attribute("t");
     // An inline string is held in the cell rather than in a value element,
     // so where the text comes from depends on the declared type.
-    let raw = match declared {
-        "inlineStr" => children(node, "is").next().map(string_item_text),
-        _ => children(node, "v").next().map(text_of),
+    let raw = match holds_inline(declared) {
+        true => children(node, "is").next().map(string_item_text),
+        false => children(node, "v").next().map(text_of),
     };
-    // A value element holding nothing means one thing or the other by the
-    // type the cell declares, and only the type tells the two apart. Excel
-    // writes `<v/>` on a `str` cell for a formula that calculated to the
-    // empty string, which is a value and the commonest shape in the corpus;
-    // openpyxl writes `<v></v>` untyped for a formula it never calculated,
-    // which is not. So empty text is a value where the declared type can
-    // hold one, and no value where it cannot: `""` is not a number, a
-    // boolean, an error code, a date or a shared-string index (ADR-0007).
-    let raw = raw.filter(|text| !text.is_empty() || holds_text(declared));
-    Ok(Stored {
-        // A cell with no value stores no type either, whatever it declares.
-        kind: match raw {
-            None => StoredType::Empty,
-            Some(_) => StoredType::declared(declared, at)?,
-        },
+    Stored::spelled(
+        declared,
         raw,
-        formula: formula_of(node, at)?,
-        style: match node.attribute("s") {
-            None => 0,
-            Some(index) => index.parse().map_err(|_| {
-                Error::unreadable(format!(
-                    "cell {at} has style '{index}', which is not a style index"
-                ))
-            })?,
-        },
-    })
+        || formula_of(node, at),
+        node.attribute("s"),
+        at,
+    )
+}
+
+/// Whether a cell declaring the type `declared` holds its text in an `<is>`
+/// rather than in a value element.
+pub(crate) fn holds_inline(declared: Option<&str>) -> bool {
+    declared == Some("inlineStr")
+}
+
+impl Stored {
+    /// What a cell element stores, from its declared type, the text it
+    /// holds, its formula and its style attribute: the one place a cell out
+    /// of a tree and a cell off the walker are made sense of, so that a
+    /// failure on either says the same thing in the same order. `raw` is the
+    /// text of the value element, or of the inline string where the cell
+    /// declares one.
+    pub(crate) fn spelled(
+        declared: Option<&str>,
+        raw: Option<String>,
+        formula: impl FnOnce() -> Result<Option<Formula>>,
+        style: Option<&str>,
+        at: Cell,
+    ) -> Result<Stored> {
+        let declared = declared.unwrap_or("n");
+        // A value element holding nothing means one thing or the other by the
+        // type the cell declares, and only the type tells the two apart. Excel
+        // writes `<v/>` on a `str` cell for a formula that calculated to the
+        // empty string, which is a value and the commonest shape in the corpus;
+        // openpyxl writes `<v></v>` untyped for a formula it never calculated,
+        // which is not. So empty text is a value where the declared type can
+        // hold one, and no value where it cannot: `""` is not a number, a
+        // boolean, an error code, a date or a shared-string index (ADR-0007).
+        let raw = raw.filter(|text| !text.is_empty() || holds_text(declared));
+        Ok(Stored {
+            // A cell with no value stores no type either, whatever it declares.
+            kind: match raw {
+                None => StoredType::Empty,
+                Some(_) => StoredType::declared(declared, at)?,
+            },
+            raw,
+            formula: formula()?,
+            style: match style {
+                None => 0,
+                Some(index) => index.parse().map_err(|_| {
+                    Error::unreadable(format!(
+                        "cell {at} has style '{index}', which is not a style index"
+                    ))
+                })?,
+            },
+        })
+    }
+}
+
+/// The number a row element declares, or, where it declares none, the one
+/// after the row before it: the rule the schema gives for an omitted index.
+pub(crate) fn row_number(declared: Option<&str>, previous: u32) -> Result<u32> {
+    match declared {
+        None => Ok(previous + 1),
+        Some(r) => r
+            .parse()
+            .map_err(|_| Error::unreadable(format!("a row is numbered '{r}', which is not a row"))),
+    }
+}
+
+/// The cell a cell element's `r` attribute says it is.
+pub(crate) fn addressed(r: &str) -> Result<Cell> {
+    Cell::parse(r)
+        .ok_or_else(|| Error::unreadable(format!("a cell is addressed '{r}', which is not a cell")))
+}
+
+/// Where a cell element in row `row` sits when every cell is read: where its
+/// `r` attribute says, or, where it declares none, in the column after
+/// `column`, the one the cell before it was in.
+pub(crate) fn cell_address(declared: Option<&str>, column: u32, row: u32) -> Result<Cell> {
+    match declared {
+        Some(r) => addressed(r),
+        None => Cell::new(column + 1, row).ok_or_else(|| {
+            Error::unreadable(format!(
+                "a cell in row {row} follows column {column}, and there is no cell there for it \
+                 to be"
+            ))
+        }),
+    }
 }
 
 /// A value on its way into a cell, in the form it will be stored in.

@@ -41,7 +41,8 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -69,8 +70,52 @@ const IN_MEMORY: &str = "<memory>";
 /// Where a package opened from a file reads its bytes.
 pub type FromFile = BufReader<File>;
 
-/// Where a package made from bytes in hand reads them.
-pub type FromBytes = Cursor<Vec<u8>>;
+/// Where a package made from bytes in hand reads them. The bytes are shared
+/// rather than owned, so that a second reader over them, for a part read on
+/// a thread of its own, costs no copy.
+pub type FromBytes = Cursor<Arc<[u8]>>;
+
+/// What a package was opened over, kept so that another reader can be opened
+/// over the same thing.
+#[derive(Debug, Clone)]
+enum Origin {
+    File(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+/// Anything a container can be read through, and sent to another thread.
+pub trait Source: Read + Seek + Send {}
+
+impl<T: Read + Seek + Send> Source for T {}
+
+/// A second way into a package's container, for a thread of its own.
+///
+/// A container is read by seeking, so two threads cannot share one reader;
+/// each opens its own, over the same file or the same bytes. What comes back
+/// is the bare container: nothing read through it is memoised, which is the
+/// point of it, because the parts read this way are the worksheet parts that
+/// are streamed rather than held (ADR-0010).
+#[derive(Debug, Clone)]
+pub struct Opener {
+    name: String,
+    origin: Origin,
+}
+
+impl Opener {
+    /// A container of its own over the package's file or bytes.
+    pub fn open(&self) -> Result<ZipArchive<Box<dyn Source>>> {
+        let source: Box<dyn Source> = match &self.origin {
+            Origin::File(path) => {
+                Box::new(BufReader::new(File::open(path).map_err(|err| {
+                    Error::unreadable(format!("cannot read {}: {err}", self.name))
+                })?))
+            }
+            Origin::Bytes(bytes) => Box::new(Cursor::new(Arc::clone(bytes))),
+        };
+        ZipArchive::new(source)
+            .map_err(|err| Error::unreadable(format!("{} is not a package: {err}", self.name)))
+    }
+}
 
 /// An open package: the zip container, the paths of its parts in the order
 /// the container lists them, and the text of every part read so far.
@@ -85,6 +130,7 @@ pub struct Package<R> {
     part_paths: Vec<String>,
     text: BTreeMap<String, String>,
     reads: usize,
+    origin: Origin,
 }
 
 impl Package<FromFile> {
@@ -99,7 +145,11 @@ impl Package<FromFile> {
                 path.display()
             ))
         })?;
-        Package::over(BufReader::new(file), path.display().to_string())
+        Package::over(
+            BufReader::new(file),
+            path.display().to_string(),
+            Origin::File(path.to_owned()),
+        )
     }
 }
 
@@ -111,13 +161,18 @@ impl Package<FromBytes> {
     /// rebuilt a package can read the result with this, and a test can build
     /// the package it means to exercise rather than write one out first.
     pub fn of(bytes: Vec<u8>) -> Result<Self> {
-        Package::over(Cursor::new(bytes), IN_MEMORY.to_owned())
+        let bytes: Arc<[u8]> = bytes.into();
+        Package::over(
+            Cursor::new(Arc::clone(&bytes)),
+            IN_MEMORY.to_owned(),
+            Origin::Bytes(bytes),
+        )
     }
 }
 
 impl<R: Read + Seek> Package<R> {
     /// A package over `source`, called `name` in whatever it has to say.
-    fn over(source: R, name: String) -> Result<Self> {
+    fn over(source: R, name: String, origin: Origin) -> Result<Self> {
         let archive = ZipArchive::new(source).map_err(|err| {
             Error::unreadable(format!(
                 "{name} is not a package: {err}. An .xlsx or .xlsm package is a zip container."
@@ -130,7 +185,17 @@ impl<R: Read + Seek> Package<R> {
             part_paths,
             text: BTreeMap::new(),
             reads: 0,
+            origin,
         })
+    }
+
+    /// Another way into this package's container, which a thread of its own
+    /// can open and stream parts through.
+    pub fn opener(&self) -> Opener {
+        Opener {
+            name: self.name.clone(),
+            origin: self.origin.clone(),
+        }
     }
 
     /// What to call the package in a message: the path it was opened from,

@@ -15,6 +15,9 @@
 //! once per read, whatever the number of cells, because every cell needs it.
 
 use std::io::{Read, Seek};
+use std::ops::Range;
+
+use roxmltree::Document;
 
 use crate::error::{Error, Result};
 use crate::package::Package;
@@ -23,6 +26,7 @@ use crate::relationships::Relationships;
 use crate::strings::SharedStrings;
 use crate::styles::Styles;
 use crate::target::{Resolution, parts_of, resolve, resolve_sheet};
+use crate::walk::{self, CellElement, Reading, RowElement, Visit};
 use crate::workbook::Workbook;
 use crate::worksheet::{self, Formula, Found, Stored, StoredType, Worksheet};
 
@@ -132,7 +136,7 @@ pub fn read<R: Read + Seek>(
 }
 
 /// What a resolved target turned up in its part.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Held {
     /// The cell element, and what it stores.
     Cell(Stored),
@@ -144,33 +148,217 @@ enum Held {
 /// The cell element behind each resolved target, or, where the part holds
 /// none, the style Excel would show the cell under.
 ///
-/// Each part is parsed once however many targets landed on it, so reading a
-/// column of cells costs one parse rather than one per cell.
+/// Each part is walked once however many targets landed on it, so reading a
+/// column of cells costs one walk rather than one per cell, and the walk of
+/// a part stops looking at cells once every target in it has been found.
 fn read_cells<R: Read + Seek>(
     package: &mut Package<R>,
     resolved: &[Resolution],
 ) -> Result<Vec<Held>> {
+    let parts = parts_of(resolved.iter());
+    let readings = parts
+        .iter()
+        .map(|part| {
+            let targets = resolved
+                .iter()
+                .filter(|at| at.part == *part)
+                .map(|at| (at.address.cell, Hunt::Rows))
+                .collect();
+            (part.clone(), Targets::new(targets))
+        })
+        .collect();
+    let mut found = walk::read(package, readings)?.into_iter();
     let mut stored = vec![Held::Absent(None); resolved.len()];
-    for part in parts_of(resolved.iter()) {
-        let xml = package.read_part_text(&part)?;
-        let document = worksheet::parsed(xml).map_err(|err| err.within(&part))?;
-        let sheet = Worksheet::of(&document).map_err(|err| err.within(&part))?;
+    for part in &parts {
+        let mut held = found.next().unwrap_or_default().into_iter();
         for (index, at) in resolved.iter().enumerate() {
-            if at.part != part {
-                continue;
+            if at.part == *part {
+                stored[index] = held.next().unwrap_or(Held::Absent(None));
             }
-            let cell = at.address.cell;
-            stored[index] = match sheet.cell(cell).map_err(|err| err.within(&part))? {
-                Found::Cell(stored) => Held::Cell(stored),
-                Found::Absent => Held::Absent(
-                    sheet
-                        .style_of_an_absent_cell(cell)
-                        .map_err(|err| err.within(&part))?,
-                ),
-            };
         }
     }
     Ok(stored)
+}
+
+/// How far the hunt for one target has got in the walk of its part.
+#[derive(Clone)]
+enum Hunt {
+    /// Its row has not turned up.
+    Rows,
+    /// Its row is the one being walked, which is the first row of its number.
+    InRow,
+    /// Its row came and went without it: the cell is absent, and the row's
+    /// style and custom format, if it had one, are what it would show under.
+    Absent(Option<(Option<String>, Option<String>)>),
+    /// The cell element, and what reading it came to.
+    Found(Result<Stored>),
+}
+
+/// What `get` looks for in one worksheet part: its targets' cells, each found
+/// the way [`Worksheet::cell`] finds one, by the first row of its number and
+/// the first cell in that row at its address, so that what is read and what
+/// fails is what the tree would have read and failed on.
+struct Targets {
+    targets: Vec<(Cell, Hunt)>,
+    /// The number of the row being walked, and the column of the last cell in
+    /// it, counted as [`Worksheet::cell`] counts them.
+    number: u32,
+    column: u32,
+    /// The style attributes of the row being walked.
+    row: Option<(Option<String>, Option<String>)>,
+    /// How many targets are still looking for their row, and how many are
+    /// looking in the row being walked, so that a row or a cell no target is
+    /// looking for costs nothing.
+    searching: usize,
+    in_row: usize,
+}
+
+impl Targets {
+    fn new(targets: Vec<(Cell, Hunt)>) -> Self {
+        Targets {
+            searching: targets.len(),
+            targets,
+            number: 0,
+            column: 0,
+            row: None,
+            in_row: 0,
+        }
+    }
+
+    /// Every target still looking in this row is answered with `outcome`.
+    fn settle_row(&mut self, outcome: impl Fn() -> Hunt) {
+        for (_, hunt) in &mut self.targets {
+            if matches!(hunt, Hunt::InRow) {
+                *hunt = outcome();
+            }
+        }
+        self.in_row = 0;
+    }
+}
+
+impl Visit for Targets {
+    fn wants_cells(&self) -> bool {
+        self.searching + self.in_row > 0
+    }
+
+    /// A row whose number does not read fails every target still looking
+    /// for its row, as the tree's row search would have failed it, and
+    /// leaves alone those that had found theirs.
+    fn row(&mut self, row: &RowElement) -> Result<()> {
+        if self.searching == 0 {
+            return Ok(());
+        }
+        let number = match row.number(self.number) {
+            Ok(number) => number,
+            Err(err) => {
+                for (_, hunt) in &mut self.targets {
+                    if matches!(hunt, Hunt::Rows) {
+                        *hunt = Hunt::Found(Err(err.clone()));
+                    }
+                }
+                self.searching = 0;
+                return Ok(());
+            }
+        };
+        self.number = number;
+        self.column = 0;
+        self.row = Some((row.s.clone(), row.custom_format.clone()));
+        for (cell, hunt) in &mut self.targets {
+            if matches!(hunt, Hunt::Rows) && cell.row() == number {
+                *hunt = Hunt::InRow;
+                self.searching -= 1;
+                self.in_row += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn cell(&mut self, element: &mut CellElement) -> Result<()> {
+        if self.in_row == 0 {
+            return Ok(());
+        }
+        let at = match element.r() {
+            Some(r) => match worksheet::addressed(r) {
+                Ok(at) => at,
+                Err(err) => {
+                    self.settle_row(|| Hunt::Found(Err(err.clone())));
+                    return Ok(());
+                }
+            },
+            // Past the last column of the grid there is no cell left to be
+            // one wanted, and none after it either.
+            None => match Cell::new(self.column + 1, self.number) {
+                Some(at) => at,
+                None => {
+                    let row = self.row.clone();
+                    self.settle_row(|| Hunt::Absent(row.clone()));
+                    return Ok(());
+                }
+            },
+        };
+        self.column = at.column();
+        if self
+            .targets
+            .iter()
+            .any(|(cell, hunt)| *cell == at && matches!(hunt, Hunt::InRow))
+        {
+            let stored = element.stored(at);
+            for (cell, hunt) in &mut self.targets {
+                if *cell == at && matches!(hunt, Hunt::InRow) {
+                    *hunt = Hunt::Found(stored.clone());
+                    self.in_row -= 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn row_end(&mut self, _range: Range<u64>) -> Result<()> {
+        let row = self.row.take();
+        self.settle_row(|| Hunt::Absent(row.clone()));
+        Ok(())
+    }
+}
+
+impl Reading for Targets {
+    type Out = Vec<Held>;
+
+    fn finish(self, envelope: &Document) -> Result<Vec<Held>> {
+        let sheet = Worksheet::of(envelope)?;
+        self.targets
+            .into_iter()
+            .map(|(cell, hunt)| {
+                Ok(match hunt {
+                    Hunt::Found(stored) => Held::Cell(stored?),
+                    // A row declaring a custom format gives its style to
+                    // every cell in it; failing that, the columns say, and
+                    // the envelope holds those.
+                    Hunt::Absent(Some((style, custom)))
+                        if worksheet::truthy(custom.as_deref())
+                            && worksheet::number(style.as_deref()).is_some() =>
+                    {
+                        Held::Absent(worksheet::number(style.as_deref()))
+                    }
+                    Hunt::Rows | Hunt::InRow | Hunt::Absent(_) => {
+                        Held::Absent(sheet.style_of_an_absent_cell(cell)?)
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn tree(&self, document: &Document) -> Result<Vec<Held>> {
+        let sheet = Worksheet::of(document)?;
+        self.targets
+            .iter()
+            .map(|(cell, _)| {
+                Ok(match sheet.cell(*cell)? {
+                    Found::Cell(stored) => Held::Cell(stored),
+                    Found::Absent => Held::Absent(sheet.style_of_an_absent_cell(*cell)?),
+                })
+            })
+            .collect()
+    }
 }
 
 fn report(
@@ -280,33 +468,27 @@ pub fn read_sheets<R: Read + Seek>(
         .map(|sheet| resolve_sheet(package, &rels, workbook, sheet))
         .collect::<Result<_>>()?;
 
-    let mut held: Vec<ReadPart> = Vec::new();
+    let mut distinct: Vec<String> = Vec::new();
     for (_, part) in &resolved {
-        if held.iter().any(|read| read.part == *part) {
-            continue;
+        if !distinct.contains(part) {
+            distinct.push(part.clone());
         }
-        let xml = package.read_part_text(part)?;
-        let document = worksheet::parsed(xml).map_err(|err| err.within(part))?;
-        let mut kept = Vec::new();
-        let mut extent = Extent::default();
-        Worksheet::of(&document)
-            .and_then(|sheet| {
-                sheet.occupied(|cell, stored| {
-                    extent.cover(cell);
-                    if filter.keeps(cell, &stored) {
-                        kept.push((cell, stored));
-                    }
-                })
-            })
-            .map_err(|err| err.within(part))?;
-        let protected = worksheet::sheet_protected(&document).map_err(|err| err.within(part))?;
-        held.push(ReadPart {
+    }
+    let readings = distinct
+        .iter()
+        .map(|part| (part.clone(), Occupied::new(filter)))
+        .collect();
+    let read = walk::read(package, readings)?;
+    let held: Vec<ReadPart> = distinct
+        .into_iter()
+        .zip(read)
+        .map(|(part, (kept, extent, protected))| ReadPart {
             part: part.clone(),
             kept,
-            extent: extent.spelled(),
+            extent,
             protected,
-        });
-    }
+        })
+        .collect();
 
     let wanted = held
         .iter()
@@ -352,6 +534,78 @@ struct ReadPart {
     kept: Vec<(Cell, Stored)>,
     extent: Option<String>,
     protected: bool,
+}
+
+/// What `cells` keeps of one worksheet part as it is walked: the occupied
+/// cells the filter keeps, and the extent of all of them. The rows and
+/// cells are counted as [`Worksheet::occupied`] counts them, and fail where
+/// it fails.
+struct Occupied<'f> {
+    filter: &'f Filter,
+    number: u32,
+    column: u32,
+    kept: Vec<(Cell, Stored)>,
+    extent: Extent,
+}
+
+impl<'f> Occupied<'f> {
+    fn new(filter: &'f Filter) -> Self {
+        Occupied {
+            filter,
+            number: 0,
+            column: 0,
+            kept: Vec::new(),
+            extent: Extent::default(),
+        }
+    }
+
+    /// Take in one occupied cell: it grows the extent whether or not the
+    /// filter keeps it.
+    fn take(&mut self, cell: Cell, stored: Stored) {
+        self.extent.cover(cell);
+        if self.filter.keeps(cell, &stored) {
+            self.kept.push((cell, stored));
+        }
+    }
+}
+
+impl Visit for Occupied<'_> {
+    fn wants_cells(&self) -> bool {
+        true
+    }
+
+    fn row(&mut self, row: &RowElement) -> Result<()> {
+        self.number = row.number(self.number)?;
+        self.column = 0;
+        Ok(())
+    }
+
+    fn cell(&mut self, element: &mut CellElement) -> Result<()> {
+        let at = element.address(self.column, self.number)?;
+        self.column = at.column();
+        let stored = element.stored(at)?;
+        if stored.raw.is_some() || stored.formula.is_some() {
+            self.take(at, stored);
+        }
+        Ok(())
+    }
+}
+
+impl Reading for Occupied<'_> {
+    /// The kept cells, the extent, and whether the sheet is protected.
+    type Out = (Vec<(Cell, Stored)>, Option<String>, bool);
+
+    fn finish(self, envelope: &Document) -> Result<Self::Out> {
+        let protected = worksheet::sheet_protected(envelope)?;
+        Ok((self.kept, self.extent.spelled(), protected))
+    }
+
+    fn tree(&self, document: &Document) -> Result<Self::Out> {
+        let mut read = Occupied::new(self.filter);
+        Worksheet::of(document)?.occupied(|cell, stored| read.take(cell, stored))?;
+        let protected = worksheet::sheet_protected(document)?;
+        Ok((read.kept, read.extent.spelled(), protected))
+    }
 }
 
 /// The smallest rectangle covering every cell it has been shown, grown one
@@ -456,6 +710,87 @@ fn value_of(stored: &Stored, at: &Address, strings: &SharedStrings) -> Result<Va
 mod tests {
     use super::*;
     use crate::error::ErrorCode;
+    use crate::walk::tests::{sheet, treed, walked};
+
+    /// What `get` finds for `targets` in the part `xml` through the walker,
+    /// which must read the part itself, and what it found off the tree.
+    fn hunted(xml: &str, targets: &[&str]) -> (Result<Vec<Held>>, Result<Vec<Held>>) {
+        let targets = || {
+            let cells = targets.iter().map(|a1| {
+                let cell = Cell::parse(a1).expect("the test asks for cells");
+                (cell, Hunt::Rows)
+            });
+            Targets::new(cells.collect())
+        };
+        let walked = walked(xml.as_bytes(), targets()).expect("the walker reads the part");
+        (walked, treed(xml.as_bytes(), targets()))
+    }
+
+    /// Each target is found, or not, and failed, or not, as the tree's search
+    /// found and failed it: by the first row of its number and the first
+    /// cell of its address there, failing on what the search passed before
+    /// it got there and on nothing after.
+    #[test]
+    fn get_finds_and_fails_on_what_the_trees_search_found_and_failed_on() {
+        let cases: [(&str, &[&str]); 9] = [
+            (
+                r#"<row r="1"><c r="A1"><v>1</v></c><c r="C1" s="2"/></row><row r="3" s="4" customFormat="1"><c r="B3"><v>2</v></c></row>"#,
+                &["A1", "B1", "C1", "A3", "B3", "A9", "A1"],
+            ),
+            (
+                r#"<row><c><v>1</v></c><c><v>2</v></c></row><row><c><v>3</v></c></row>"#,
+                &["B1", "A2", "B2"],
+            ),
+            (
+                r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="x"/>"#,
+                &["A1"],
+            ),
+            (
+                r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="x"/>"#,
+                &["A1", "A5"],
+            ),
+            (
+                r#"<row r="1"><c r="A1"><v>1</v></c><c r="B"/></row>"#,
+                &["A1", "C1"],
+            ),
+            (
+                r#"<row r="1"><c r="XFD1"/><c><v>2</v></c></row>"#,
+                &["A2", "B1"],
+            ),
+            (
+                r#"<row r="2"><c r="A2"><v>1</v></c></row><row r="2"><c r="B2"><v>2</v></c></row>"#,
+                &["B2", "A2"],
+            ),
+            (
+                r#"<row r="1"><c r="B5"><v>1</v></c><c><v>2</v></c></row><row r="5"/>"#,
+                &["B5", "C1"],
+            ),
+            (
+                r#"<row r="1"><c r="A1" t="picture"><v>1</v></c><c r="B1"><v>2</v></c></row>"#,
+                &["B1", "A1"],
+            ),
+        ];
+        for (body, targets) in cases {
+            let xml = sheet(body);
+            let (walked, tree) = hunted(&xml, targets);
+            assert_eq!(walked, tree, "{body} {targets:?}");
+        }
+        let styled = format!(
+            r#"<worksheet xmlns="{}"><cols><col min="1" max="2" style="7"/></cols><sheetData><row r="1" s="4"><c r="C1"><v>1</v></c></row><row r="2" s="5" customFormat="true"/></sheetData></worksheet>"#,
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        );
+        let (walked, tree) = hunted(&styled, &["A1", "D1", "A2", "B9"]);
+        assert_eq!(
+            walked,
+            Ok(vec![
+                Held::Absent(Some(7)),
+                Held::Absent(None),
+                Held::Absent(Some(5)),
+                Held::Absent(Some(7)),
+            ])
+        );
+        assert_eq!(walked, tree);
+    }
 
     fn at() -> Address {
         Address {

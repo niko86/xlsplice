@@ -12,8 +12,9 @@
 //! exit with, so the whole contract can be observed without a process. Between
 //! the two sit the reading layers: a [`package`] of parts joined by
 //! [`relationships`], the [`workbook`] model over one of them, the
-//! [`worksheet`] and [`strings`] parts a cell's content is spread across, and
-//! [`cells`], [`merged`] and [`validations`], where an operand becomes an
+//! [`worksheet`] and [`strings`] parts a cell's content is spread across, the
+//! [`walk`] that streams a worksheet part for the verbs that only read one,
+//! and [`cells`], [`merged`] and [`validations`], where an operand becomes an
 //! answer. Both paths point at a cell through [`target`], which is where an
 //! operand becomes a part and a cell.
 //! The write path runs the other way: a [`batch`] of operations answers with
@@ -47,6 +48,7 @@ pub mod styles;
 pub mod target;
 pub mod validations;
 pub mod verb;
+pub mod walk;
 pub mod wanted;
 pub mod workbook;
 pub mod worksheet;

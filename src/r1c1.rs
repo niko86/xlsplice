@@ -417,7 +417,7 @@ mod tests {
             "Sheet2!RC[-1]+Sheet2!R1C1:R[-1]C[-1]",
         ),
         ("'My Sheet'!A1", "C3", "'My Sheet'!R[-2]C[-2]"),
-        ("'Bob''s'!$C$3", "C3", "'Bob''s'!R3C3"),
+        ("'Year''s'!$C$3", "C3", "'Year''s'!R3C3"),
         ("SUM(Sheet1:Sheet3!B3)", "C3", "SUM(Sheet1:Sheet3!RC[-1])"),
         // A defined name, and functions spelled like cells.
         ("Rate*A1", "C3", "Rate*R[-2]C[-2]"),

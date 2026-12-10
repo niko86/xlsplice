@@ -32,6 +32,10 @@ serde_json = "1.0.151"
 zip = { version = "8.6.0", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
-# The locator: reads walk the tree, and writes will take node byte ranges from
-# the same tree. See ADR-0002.
+# The locator: writes take node byte ranges from the tree, and every part but
+# the worksheet parts the read verbs stream is read through it. See ADR-0002.
 roxmltree = "0.21.1"
+# The walker's parser: the read verbs pull a worksheet part through it from
+# the container, so no read holds a sheet whole. No feature is needed, since
+# every part is UTF-8. See ADR-0010.
+quick-xml = { version = "0.42.0", default-features = false }

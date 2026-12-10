@@ -108,6 +108,7 @@ pub(crate) type Rows<'a> = Box<dyn Iterator<Item = Vec<String>> + 'a>;
 /// aligned table walks them once for the widths of its columns and again to
 /// write them.
 pub(crate) trait Tabulated {
+    /// The rows from the first, made afresh each time this is called.
     fn rows(&self) -> Rows<'_>;
 }
 
@@ -703,6 +704,7 @@ impl<'a> CellEntry<'a> {
 /// The cell's keys and the two of the target's, all in the one order.
 impl Serialize for CellEntry<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let CellEntry { target, name, cell } = self;
         let ReadCellEntry {
             address,
             cell,
@@ -714,18 +716,18 @@ impl Serialize for CellEntry<'_> {
             style,
             kind,
             value,
-        } = &self.cell;
+        } = cell;
         let mut out = serializer.serialize_struct("CellEntry", 12)?;
         out.serialize_field("address", address)?;
         out.serialize_field("cell", cell)?;
         out.serialize_field("formula", formula)?;
         out.serialize_field("hidden", hidden)?;
         out.serialize_field("locked", locked)?;
-        out.serialize_field("name", &self.name)?;
+        out.serialize_field("name", name)?;
         out.serialize_field("raw", raw)?;
         out.serialize_field("sheet", sheet)?;
         out.serialize_field("style", style)?;
-        out.serialize_field("target", self.target)?;
+        out.serialize_field("target", target)?;
         out.serialize_field("type", kind)?;
         out.serialize_field("value", value)?;
         out.end()
@@ -772,6 +774,33 @@ impl Entry<13> for CellEntry<'_> {
     }
 }
 
+/// An entry's row, with the R1C1 column on the end where `r1c1` asked for
+/// it, and the columns that row goes under: the one place the column and its
+/// header are added together.
+fn with_r1c1<const N: usize, E: Entry<N>>(
+    entry: &E,
+    r1c1: Option<&ReadCellEntry<'_>>,
+) -> Vec<String> {
+    let mut row = entry.row().to_vec();
+    if let Some(cell) = r1c1 {
+        row.push(cell.r1c1());
+    }
+    row
+}
+
+/// The headers of `E`'s rows, with the R1C1 column's last where `r1c1`
+/// asked for it.
+fn headers_with_r1c1<const N: usize, E: Entry<N>>(
+    r1c1: bool,
+    with: &'static [&'static str],
+) -> &'static [&'static str] {
+    debug_assert_eq!(with.len(), N + 1, "one column more than the entry's");
+    match r1c1 {
+        false => &E::HEADERS,
+        true => with,
+    }
+}
+
 /// `get`'s columns under `--r1c1`: its own, then the R1C1 form's, last so
 /// that no column moves for it.
 const GET_R1C1_HEADERS: [&str; 14] = [
@@ -811,18 +840,11 @@ impl Serialize for Cells {
 /// given.
 /// Under `r1c1`, each formula carries its R1C1 form, and each row ends with it.
 pub fn cells(reports: Vec<CellReport>, r1c1: bool) -> Result<Answer> {
-    let headers: &'static [&'static str] = match r1c1 {
-        false => &CellEntry::HEADERS,
-        true => &GET_R1C1_HEADERS,
-    };
+    let headers = headers_with_r1c1::<13, CellEntry>(r1c1, &GET_R1C1_HEADERS);
     Ok(Answer::table(Cells { reports, r1c1 }, headers, |payload| {
         Box::new(payload.reports.iter().map(|report| {
             let entry = CellEntry::of(report, payload.r1c1);
-            let mut row = entry.row().to_vec();
-            if payload.r1c1 {
-                row.push(entry.cell.r1c1());
-            }
-            row
+            with_r1c1(&entry, payload.r1c1.then_some(&entry.cell))
         }))
     }))
 }
@@ -887,10 +909,7 @@ impl Serialize for SheetCellsEntry<'_> {
 /// has no row, because every row is as wide as the columns, and the address
 /// says which sheet a cell is on. Under `r1c1`, as for [`cells`].
 pub fn sheet_cells(reports: Vec<SheetReport>, r1c1: bool) -> Result<Answer> {
-    let headers: &'static [&'static str] = match r1c1 {
-        false => &ReadCellEntry::HEADERS,
-        true => &CELLS_R1C1_HEADERS,
-    };
+    let headers = headers_with_r1c1::<11, ReadCellEntry>(r1c1, &CELLS_R1C1_HEADERS);
     Ok(Answer::table(
         SheetsOfCells { reports, r1c1 },
         headers,
@@ -902,11 +921,7 @@ pub fn sheet_cells(reports: Vec<SheetReport>, r1c1: bool) -> Result<Answer> {
                     .flat_map(|report| &report.cells)
                     .map(|cell| {
                         let entry = ReadCellEntry::of(cell, payload.r1c1);
-                        let mut row = entry.row().to_vec();
-                        if payload.r1c1 {
-                            row.push(entry.r1c1());
-                        }
-                        row
+                        with_r1c1(&entry, payload.r1c1.then_some(&entry))
                     }),
             )
         },
@@ -1661,6 +1676,40 @@ mod tests {
                 hidden: false,
             },
         }
+    }
+
+    /// The keys of a `get` cell, the two of the target's among the cell's
+    /// own, in the order the envelope has always written them: alphabetical,
+    /// which is what `serde_json::Value`'s sorted maps gave before #77 and
+    /// what this module now writes by hand. The R1C1 form sits inside the
+    /// formula, between its group and its range.
+    #[test]
+    fn a_cells_keys_come_out_in_the_order_they_always_have() {
+        let mut report = holding(Value::Number(2.5));
+        report.name = Some("Rate".to_owned());
+        report.cell.raw = Some("2.5".to_owned());
+        report.cell.formula = Some(Formula {
+            text: "A1*2".to_owned(),
+            role: crate::worksheet::FormulaRole::Plain,
+            range: None,
+            group: None,
+            r1c1: Some("RC[-1]*2".to_owned()),
+        });
+        let mut written = Vec::new();
+
+        cells(vec![report], true)
+            .expect("a cell answers")
+            .envelope(JsonStyle::Compact, &mut written)
+            .expect("memory takes every byte");
+
+        assert_eq!(
+            String::from_utf8(written).expect("UTF-8"),
+            r#"{"ok":true,"schema_version":1,"cells":[{"address":"Sheet1!A1","cell":"A1","#
+                .to_owned()
+                + r#""formula":{"group":null,"r1c1":"RC[-1]*2","range":null,"role":"plain","text":"A1*2"},"#
+                + r#""hidden":false,"locked":true,"name":"Rate","raw":"2.5","sheet":"Sheet1","#
+                + r#""style":null,"target":"Sheet1!A1","type":"n","value":2.5}]}"#
+        );
     }
 
     /// The value column of a cell's row.

@@ -95,8 +95,8 @@ fn main() -> ExitCode {
         None => (true, true, None),
         Some("cells") => (true, false, None),
         Some("formulas") => (false, true, None),
-        Some("answer") => (false, false, Some(true)),
-        Some("answer-text") => (false, false, Some(false)),
+        Some("answer") => (false, false, Some(OutputMode::new(true, false))),
+        Some("answer-text") => (false, false, Some(OutputMode::new(false, false))),
         Some(_) => {
             eprintln!("RUN is `cells`, `formulas`, `answer` or `answer-text`");
             return ExitCode::FAILURE;
@@ -127,7 +127,7 @@ fn main() -> ExitCode {
         false => cells,
     };
     let answered = match answered {
-        Some(json) => formulas.and_then(|()| answer(&path, rows, json)),
+        Some(mode) => formulas.and_then(|()| answer(&path, rows, mode)),
         None => formulas,
     };
     match answered {
@@ -335,10 +335,9 @@ impl Write for Counted {
     }
 }
 
-/// Answer `cells --formulas --strings` over the sheet as the binary does,
-/// as `--json` down a pipe writes it where `json`, else as tab-separated
-/// rows, and report.
-fn answer(path: &Path, rows: u32, json: bool) -> xlsplice::Result<()> {
+/// Answer `cells --formulas --strings` over the sheet as the binary does
+/// down a pipe in `mode`, and report.
+fn answer(path: &Path, rows: u32, mode: OutputMode) -> xlsplice::Result<()> {
     let started = Instant::now();
     let filter = Filter {
         formulas: true,
@@ -347,7 +346,6 @@ fn answer(path: &Path, rows: u32, json: bool) -> xlsplice::Result<()> {
     };
     let answer = verb::cells_in(path, &["Bench".to_owned()], &filter, false, &Trace::Off);
     let (mut stdout, mut stderr) = (Counted::default(), Counted::default());
-    let mode = OutputMode::new(json, false);
     let exit = render_to(answer, mode, &mut stdout, &mut stderr)
         .map_err(|err| xlsplice::Error::internal(err.to_string()))?;
     let seconds = started.elapsed().as_secs_f64();
@@ -358,9 +356,9 @@ fn answer(path: &Path, rows: u32, json: bool) -> xlsplice::Result<()> {
     println!(
         "answered {cells} cells, {} bytes of {}, {:.1} bytes a cell, in {:.2} s: divide the maximum resident set size by {cells} for the bytes of peak memory per reported cell",
         stdout.0,
-        match json {
-            true => "JSON",
-            false => "rows",
+        match mode {
+            OutputMode::Json(_) => "JSON",
+            OutputMode::Text(_) => "rows",
         },
         stdout.0 as f64 / cells as f64,
         seconds

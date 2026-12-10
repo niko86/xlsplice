@@ -93,13 +93,14 @@ impl Out {
 /// The answer is written straight to stdout as it is rendered rather than
 /// rendered whole first, so a large answer is never held twice (#77); it is
 /// already complete, so nothing written is a part of an answer that failed.
-/// A stream that cannot be written to panics, as `print!` did when this was
-/// `print!`, and the panic hook takes it from there.
+/// A stream that cannot be written to panics with the words `print!` panicked
+/// with when this was `print!`, though from here rather than from inside the
+/// standard library, and the panic hook takes it from there.
 fn write(outcome: xlsplice::Result<Answer>, mode: OutputMode) -> ExitCode {
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     let mut stderr = std::io::stderr().lock();
     let exit = render_to(outcome, mode, &mut stdout, &mut stderr)
         .and_then(|exit| stdout.flush().map(|()| exit))
-        .unwrap_or_else(|err| panic!("failed writing the answer: {err}"));
+        .unwrap_or_else(|err| panic!("failed printing to stdout: {err}"));
     ExitCode::from(exit)
 }

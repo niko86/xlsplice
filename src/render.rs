@@ -8,7 +8,7 @@
 //! observe.
 //!
 //! What is left to the process is the process: probing whether stdout is a
-//! terminal, writing the two strings, and exiting.
+//! terminal, handing [`render_to`] its two streams, and exiting.
 
 use std::io::{self, Write};
 
@@ -194,16 +194,20 @@ fn lay_out(style: TextStyle, shape: Shape<'_>, out: &mut dyn Write) -> io::Resul
         }
         Shape::Rows { headers, rows } => (headers, rows),
     };
+    let rows = || {
+        rows.rows().inspect(move |row| {
+            debug_assert_eq!(row.len(), headers.len(), "a row as wide as its headers")
+        })
+    };
     match style {
         TextStyle::Tsv => {
-            for row in rows.rows() {
-                debug_assert_eq!(row.len(), headers.len(), "a row as wide as its headers");
+            for row in rows() {
                 writeln!(out, "{}", row.join("\t"))?;
             }
         }
         TextStyle::Table => {
             let mut widths: Vec<usize> = headers.iter().map(|head| head.chars().count()).collect();
-            for row in rows.rows() {
+            for row in rows() {
                 for (column, field) in row.iter().enumerate() {
                     let width = field.chars().count();
                     if let Some(current) = widths.get_mut(column)
@@ -215,7 +219,7 @@ fn lay_out(style: TextStyle, shape: Shape<'_>, out: &mut dyn Write) -> io::Resul
             }
             let header: Vec<String> = headers.iter().map(|head| (*head).to_owned()).collect();
             writeln!(out, "{}", pad(&header, &widths))?;
-            for row in rows.rows() {
+            for row in rows() {
                 writeln!(out, "{}", pad(&row, &widths))?;
             }
         }

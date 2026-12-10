@@ -266,8 +266,7 @@ _Avoid_: delta, changeset, comparison
 **Answer**:
 What a verb comes back with: one result that can be said in either of two
 shapes, the payload the JSON envelope carries or the same facts as rows under
-column headers, and is said only in the shape asked for. Every row is as wide
-as the headers. Rendering an answer, or the error in its place,
+column headers. Every row is as wide as the headers. Rendering an answer, or the error in its place,
 is what produces the two streams and the exit code.
 _Avoid_: response, output, result
 

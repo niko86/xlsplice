@@ -108,6 +108,15 @@ impl Area {
         }
     }
 
+    /// Whether `cell` lies inside the area, whichever way round its corners
+    /// were written.
+    pub fn contains(self, cell: Cell) -> bool {
+        let to = self.to.unwrap_or(self.from);
+        let columns = self.from.column.min(to.column)..=self.from.column.max(to.column);
+        let rows = self.from.row.min(to.row)..=self.from.row.max(to.row);
+        columns.contains(&cell.column) && rows.contains(&cell.row)
+    }
+
     /// The area in A1 form, without `$`: one cell, or two around a colon.
     pub fn a1(self) -> String {
         match self.to {
@@ -553,6 +562,23 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn an_area_contains_the_cells_between_its_corners_however_they_were_written() {
+        let cell = |text| Cell::parse(text).expect("the test names a cell");
+        for text in ["B2:C3", "C3:B2", "C2:B3", "B3:C2"] {
+            let area = Area::parse(text).expect("the test names an area");
+            for inside in ["B2", "C2", "B3", "C3"] {
+                assert!(area.contains(cell(inside)), "{text} holds {inside}");
+            }
+            for outside in ["A1", "A2", "B1", "D3", "C4", "D4"] {
+                assert!(!area.contains(cell(outside)), "{text} lacks {outside}");
+            }
+        }
+        let one = Area::parse("D4").expect("the test names an area");
+        assert!(one.contains(cell("D4")));
+        assert!(!one.contains(cell("D5")));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 //! It then opens the package and walks the sheet once, on one thread,
 //! keeping what `cells --formulas --strings` keeps, the cells holding a
 //! formula or a string, and prints the time, the megabytes of sheet XML and
-//! the rate. Peak memory is the process's resident set, which is what
+//! the rate, beside the rate ADR-0010 sets. Peak memory is the process's resident set, which is what
 //! `/usr/bin/time -l` reports around the whole run; nothing is measured from
 //! inside. The cells kept are counted rather than held, because what this
 //! measures is the read, not the answer: the answer a verb builds of every
@@ -37,6 +37,9 @@ use xlsplice::walk::{self, CellElement, RowElement, Visit, Walked};
 use xlsplice::worksheet::StoredType;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
+
+/// The rate ADR-0010 sets, in megabytes of sheet XML a second per core.
+const TARGET: f64 = 100.0;
 
 /// Cells to a row: six numbers, a shared string, seventeen formulas.
 const NUMBERS: u32 = 6;
@@ -230,7 +233,7 @@ fn read(path: &Path, bytes: u64) -> xlsplice::Result<()> {
         }
     }
     println!(
-        "walked {} occupied cells, kept {}, {:.1} MB of sheet XML, in {:.2} s on one thread: {:.0} MB/s",
+        "walked {} occupied cells, kept {}, {:.1} MB of sheet XML, in {:.2} s on one thread: {:.0} MB/s (target: at least {TARGET:.0} MB/s per core)",
         kept.occupied,
         kept.kept,
         megabytes(bytes),

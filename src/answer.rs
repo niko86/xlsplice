@@ -371,6 +371,11 @@ struct ReadCellEntry {
     formula: Option<FormulaEntry>,
     /// The style index, or `null` for a cell the part does not hold.
     style: Option<u32>,
+    /// Whether the cell's format locks it on a protected sheet. A cell the
+    /// part does not hold answers for the format it would show under.
+    locked: bool,
+    /// Whether the cell's format hides its formula on a protected sheet.
+    hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -437,20 +442,25 @@ impl ReadCellEntry {
             raw: read.raw.clone(),
             formula: read.formula.as_ref().map(FormulaEntry::of),
             style: read.style,
+            locked: read.locked,
+            hidden: read.hidden,
         }
     }
 }
 
-impl Entry<9> for ReadCellEntry {
-    const HEADERS: [&'static str; 9] = [
-        "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE", "GROUP",
+impl Entry<11> for ReadCellEntry {
+    const HEADERS: [&'static str; 11] = [
+        "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE", "GROUP", "LOCKED",
+        "HIDDEN",
     ];
 
-    /// Every row has all nine fields, whatever the cell holds, so a field is
-    /// always the same field to `cut`; the formula's four trail at the end
-    /// because most cells have none. The sheet and the cell have no column of
-    /// their own because the address column carries both.
-    fn row(&self) -> [String; 9] {
+    /// Every row has all eleven fields, whatever the cell holds, so a field
+    /// is always the same field to `cut`; the formula's four come after the
+    /// style because most cells have none, and the protection's two come
+    /// last because they came last, so no earlier field moved for them. The
+    /// sheet and the cell have no column of their own because the address
+    /// column carries both.
+    fn row(&self) -> [String; 11] {
         let ReadCellEntry {
             sheet: _,
             cell: _,
@@ -461,6 +471,8 @@ impl Entry<9> for ReadCellEntry {
             raw,
             formula,
             style,
+            locked,
+            hidden,
         } = self;
         let [text, role, range, group] = formula
             .as_ref()
@@ -476,6 +488,8 @@ impl Entry<9> for ReadCellEntry {
             role,
             range,
             group,
+            locked.to_string(),
+            hidden.to_string(),
         ]
     }
 }
@@ -490,16 +504,28 @@ impl CellEntry {
     }
 }
 
-impl Entry<11> for CellEntry {
-    const HEADERS: [&'static str; 11] = [
+impl Entry<13> for CellEntry {
+    const HEADERS: [&'static str; 13] = [
         "TARGET", "NAME", "ADDRESS", "TYPE", "VALUE", "RAW", "STYLE", "FORMULA", "ROLE", "RANGE",
-        "GROUP",
+        "GROUP", "LOCKED", "HIDDEN",
     ];
 
-    /// The target and the name, then the cell's nine.
-    fn row(&self) -> [String; 11] {
+    /// The target and the name, then the cell's eleven.
+    fn row(&self) -> [String; 13] {
         let CellEntry { target, name, cell } = self;
-        let [address, kind, value, raw, style, text, role, range, group] = cell.row();
+        let [
+            address,
+            kind,
+            value,
+            raw,
+            style,
+            text,
+            role,
+            range,
+            group,
+            locked,
+            hidden,
+        ] = cell.row();
         [
             target.clone(),
             name.clone().unwrap_or_default(),
@@ -512,6 +538,8 @@ impl Entry<11> for CellEntry {
             role,
             range,
             group,
+            locked,
+            hidden,
         ]
     }
 }
@@ -537,6 +565,9 @@ struct SheetCellsEntry {
     /// The smallest rectangle covering every cell below, as `A1:AF44`, or
     /// `B2` for one cell; `null` where the sheet holds no occupied cell.
     extent: Option<String>,
+    /// Whether the sheet is protected, so that its locked cells cannot be
+    /// edited. Like the extent, it has no column in the rows.
+    protected: bool,
     /// Every occupied cell, in the order the part holds them.
     cells: Vec<ReadCellEntry>,
 }
@@ -551,6 +582,7 @@ pub fn sheet_cells(reports: &[SheetReport]) -> Result<Answer> {
         .map(|report| SheetCellsEntry {
             sheet: report.sheet.clone(),
             extent: report.extent.clone(),
+            protected: report.protected,
             cells: report.cells.iter().map(ReadCellEntry::of).collect(),
         })
         .collect();
@@ -1066,6 +1098,8 @@ mod tests {
                 raw: None,
                 formula: None,
                 style: None,
+                locked: true,
+                hidden: false,
             },
         }
     }

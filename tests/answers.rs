@@ -106,6 +106,8 @@ fn every_member_of_a_list_carries_the_keys_the_others_carry() {
             "raw": null,
             "formula": null,
             "style": 5,
+            "locked": true,
+            "hidden": false,
         }),
         "a cell holding nothing still answers with every member"
     );

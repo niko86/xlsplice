@@ -47,6 +47,7 @@ xlsplice names -- book.xlsx
 xlsplice get -- book.xlsx Inputs!A1 MergedInput
 xlsplice cells -- book.xlsx Inputs
 xlsplice merged -- book.xlsx Inputs
+xlsplice validations -- book.xlsx Inputs
 xlsplice props get -- book.xlsx
 xlsplice calc -- book.xlsx
 xlsplice diff -- book.xlsx other.xlsx
@@ -80,6 +81,24 @@ declares them: `area` is an A1 range such as `B2:C3`, in upper case and
 without `$`, and `anchor` is its top-left cell as an address `get` accepts,
 such as `Inputs!B2`. A sheet with none has `"areas": []`. Without `--json`
 each area is one row: the sheet, the area and the anchor.
+
+`validations` reads the data validations of each sheet named: what each input
+cell accepts, such as a list's choices or a number's bounds. Read it before
+writing to a cell you do not know. Under `--json` each sheet is one block,
+`{"sheet", "validations"}`, and each validation is `{"type", "operator",
+"formula1", "formula2", "ranges", "allow_blank", "source"}`, every fact as
+the sheet spells it. `type` is `list`, `whole`, `decimal`, `date`, `time`,
+`textLength`, `custom`, or `none` where the sheet spells none. `operator`,
+`formula1` and `formula2` are `null` where the sheet has none; a list's
+`formula1` is its choices, such as `"\"yes,no\""`, or the range they come
+from, such as `"Lists!$A$1:$A$9"`, and is not worked out into values.
+`ranges` is a list of the areas covered, as spelled, such as `["B2",
+"D4:D9"]`. `allow_blank` is false where the sheet says nothing. `source` is
+`plain`, or `x14` for the form Excel 2010 writes, which is where a list drawn
+from another sheet goes; the plain ones come first, each form in the order
+the sheet declares it. A sheet with none has `"validations": []`. Without
+`--json` each validation is one row: the sheet, then the seven fields in that
+order, with the ranges joined by a space and a `null` left empty.
 
 `diff` compares two packages part by part and exits 0 whether or not they
 differ; `--exit-code` makes a difference exit 1, as diff(1) does.

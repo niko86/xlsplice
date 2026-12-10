@@ -27,6 +27,7 @@ use crate::merged::MergedReport;
 use crate::properties::{self, Property};
 use crate::reference::Address;
 use crate::relationships::Relationships;
+use crate::validations::{Validation, ValidationsReport};
 use crate::workbook::{DefinedName, Resolved, Scope, Sheet, SheetKind, Workbook};
 use crate::worksheet::Formula;
 use crate::xml::number_text;
@@ -632,6 +633,126 @@ pub fn merged_areas(reports: &[MergedReport]) -> Result<Answer> {
         .flat_map(|block| rows_of(&block.areas))
         .collect();
     Answer::rows(SheetsOfAreas { sheets }, &AreaEntry::HEADERS, rows)
+}
+
+/// The payload of `validations --json`.
+#[derive(Serialize)]
+struct SheetsOfValidations {
+    sheets: Vec<SheetValidationsEntry>,
+}
+
+#[derive(Serialize)]
+struct SheetValidationsEntry {
+    /// The sheet, in the package's own spelling.
+    sheet: String,
+    /// Every data validation, the plain ones in the order the part declares
+    /// them and then the x14 ones; empty where it declares none.
+    validations: Vec<ValidationEntry>,
+}
+
+/// One data validation, every fact as the part spells it.
+#[derive(Serialize)]
+struct ValidationEntry {
+    /// The sheet, which the envelope carries once on the block and a row
+    /// has to say for itself.
+    #[serde(skip)]
+    sheet: String,
+    /// `list`, `whole`, `decimal`, `date`, `time`, `textLength`, `custom`
+    /// or `none`, the last where the part spells no type.
+    #[serde(rename = "type")]
+    kind: String,
+    /// The operator as spelled, such as `between`, or `null` where the part
+    /// spells none.
+    operator: Option<String>,
+    /// The first formula's text, or `null` where there is none.
+    formula1: Option<String>,
+    /// The second formula's text, or `null` where there is none.
+    formula2: Option<String>,
+    /// Each area the validation covers, as spelled and in the order spelled.
+    ranges: Vec<String>,
+    /// Whether a blank cell passes; false where the part says nothing.
+    allow_blank: bool,
+    /// `plain` or `x14`: which of the part's two places declared it.
+    source: &'static str,
+}
+
+impl ValidationEntry {
+    fn of(sheet: &str, validation: &Validation) -> Self {
+        ValidationEntry {
+            sheet: sheet.to_owned(),
+            kind: validation.kind.clone(),
+            operator: validation.operator.clone(),
+            formula1: validation.formula1.clone(),
+            formula2: validation.formula2.clone(),
+            ranges: validation.ranges.clone(),
+            allow_blank: validation.allow_blank,
+            source: validation.source.as_str(),
+        }
+    }
+}
+
+impl Entry<8> for ValidationEntry {
+    const HEADERS: [&'static str; 8] = [
+        "SHEET",
+        "TYPE",
+        "OPERATOR",
+        "FORMULA1",
+        "FORMULA2",
+        "RANGES",
+        "ALLOW_BLANK",
+        "SOURCE",
+    ];
+
+    /// A field the payload has as `null` is empty, and the ranges are one
+    /// field, joined by a space as the part's own `sqref` joins them.
+    fn row(&self) -> [String; 8] {
+        let ValidationEntry {
+            sheet,
+            kind,
+            operator,
+            formula1,
+            formula2,
+            ranges,
+            allow_blank,
+            source,
+        } = self;
+        [
+            sheet.clone(),
+            kind.clone(),
+            operator.clone().unwrap_or_default(),
+            formula1.clone().unwrap_or_default(),
+            formula2.clone().unwrap_or_default(),
+            ranges.join(" "),
+            allow_blank.to_string(),
+            (*source).to_owned(),
+        ]
+    }
+}
+
+/// What `validations` answers: one block per sheet named, in the order they
+/// were named, and one row per validation, so a sheet without any has no
+/// row.
+pub fn sheet_validations(reports: &[ValidationsReport]) -> Result<Answer> {
+    let sheets: Vec<SheetValidationsEntry> = reports
+        .iter()
+        .map(|report| SheetValidationsEntry {
+            sheet: report.sheet.clone(),
+            validations: report
+                .validations
+                .iter()
+                .map(|validation| ValidationEntry::of(&report.sheet, validation))
+                .collect(),
+        })
+        .collect();
+    let rows = sheets
+        .iter()
+        .flat_map(|block| rows_of(&block.validations))
+        .collect();
+    Answer::rows(
+        SheetsOfValidations { sheets },
+        &ValidationEntry::HEADERS,
+        rows,
+    )
 }
 
 /// The payload of a writing verb under `--json`.

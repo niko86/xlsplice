@@ -26,6 +26,7 @@ use crate::merged;
 use crate::package::{FromFile, Package};
 use crate::properties;
 use crate::relationships::Relationships;
+use crate::validations;
 use crate::workbook::Workbook;
 
 /// The operand that means stdin rather than a path.
@@ -108,6 +109,16 @@ pub fn merged(path: &Path, sheets: &[String], trace: &Trace) -> crate::Result<An
         sheets.len()
     ));
     answer::merged_areas(&merged::read(&mut package, &workbook, sheets)?)
+}
+
+/// `validations`: the data validations of the sheets named.
+pub fn validations(path: &Path, sheets: &[String], trace: &Trace) -> crate::Result<Answer> {
+    let (mut package, workbook) = open(path, trace)?;
+    trace.say(&format!(
+        "reading the data validations of {} sheet(s)",
+        sheets.len()
+    ));
+    answer::sheet_validations(&validations::read(&mut package, &workbook, sheets)?)
 }
 
 /// `diff`: which parts differ between two packages.

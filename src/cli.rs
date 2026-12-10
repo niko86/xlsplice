@@ -107,8 +107,9 @@ pub enum Command {
         file: PathBuf,
     },
 
-    /// Read cells named by address or defined name. To read every cell a
-    /// sheet holds, use `cells`.
+    /// Read cells named by address or defined name, each with whether its
+    /// format locks it and hides its formula. To read every cell a sheet
+    /// holds, use `cells`.
     #[command(after_help = "Example:\n  xlsplice get book.xlsx Inputs!A1 MergedInput")]
     Get {
         /// The package to read.
@@ -123,8 +124,10 @@ pub enum Command {
     },
 
     /// List the occupied cells of one or more sheets: every cell holding a
-    /// value or a formula, in the order the sheet holds them. To read cells
-    /// by address or defined name, use `get`.
+    /// value or a formula, in the order the sheet holds them, each with
+    /// whether its format locks it and hides its formula, and each sheet with
+    /// whether it is protected. To read cells by address or defined name, use
+    /// `get`.
     #[command(after_help = "Example:\n  xlsplice cells book.xlsx Inputs")]
     Cells {
         /// The package to read.

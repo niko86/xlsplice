@@ -43,6 +43,7 @@ pub mod relationships;
 pub mod render;
 pub mod splice;
 pub mod strings;
+pub mod styles;
 pub mod target;
 pub mod validations;
 pub mod verb;

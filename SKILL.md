@@ -64,12 +64,23 @@ reaches a cell refuses a sheet of any other kind, with exit 4 `refused`.
 the sheet does not hold reads as `empty` rather than as a failure. A target
 is one cell; `get` refuses a range.
 
+Every cell `get` or `cells` reads carries `locked` and `hidden`, from the
+format its `style` names: `locked` is whether the cell can be edited once its
+sheet is protected, and `hidden` whether its formula is shown there. A
+template's input cells are the ones with `"locked": false`. A format saying
+nothing about protection gives `true` and `false`, as does a package with no
+styles part. A cell the sheet does not hold answers for the format it would
+show under, its row's or its column's, though its `style` is `null`. Without
+`--json` the two are the last two fields of a row, after the formula's.
+
 `cells` reads by sheet: every **occupied** cell of each sheet named, meaning
 every cell holding a value or a formula, in the order the sheet holds them.
 A cell carrying only formatting is left out. Under `--json` each sheet is one
-block, `{"sheet", "extent", "cells"}`, and each cell carries the fields `get`
-gives it apart from `target` and `name`. `extent` is the smallest range
-covering those cells, such as `A1:AF44`, or `null` for a sheet holding none.
+block, `{"sheet", "extent", "protected", "cells"}`, and each cell carries the
+fields `get` gives it apart from `target` and `name`. `extent` is the smallest
+range covering those cells, such as `A1:AF44`, or `null` for a sheet holding
+none. `protected` is whether the sheet is protected, so that its locked cells
+cannot be edited; it has no field in a row, as `extent` has none.
 Use `cells` to scan a sheet whose layout you do not know.
 
 `merged` reads the merged areas of each sheet named, as the sheet declares

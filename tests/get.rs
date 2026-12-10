@@ -455,9 +455,9 @@ fn one_target_is_one_tab_separated_line_with_every_field_in_its_place() {
     assert_eq!(
         out.stdout,
         concat!(
-            "MergedInput\tMergedInput\tInputs!B2\ts\tmerged\t2\t4\t\t\t\t\n",
-            "Inputs!E2\t\tInputs!E2\tn\t5\t5\t0\tA2*2\tshared_master\tE2:E3\t0\n",
-            "Inputs!Z1\t\tInputs!Z1\tempty\t\t\t\t\t\t\t\n",
+            "MergedInput\tMergedInput\tInputs!B2\ts\tmerged\t2\t4\t\t\t\t\ttrue\tfalse\n",
+            "Inputs!E2\t\tInputs!E2\tn\t5\t5\t0\tA2*2\tshared_master\tE2:E3\t0\ttrue\tfalse\n",
+            "Inputs!Z1\t\tInputs!Z1\tempty\t\t\t\t\t\t\t\ttrue\tfalse\n",
         )
     );
 }

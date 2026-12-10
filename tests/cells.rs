@@ -147,7 +147,7 @@ fn a_sheet_holding_no_occupied_cell_has_no_cells_and_no_extent() {
 
     assert_eq!(
         body["sheets"][0],
-        json!({"sheet": "Parameters", "extent": null, "cells": []})
+        json!({"sheet": "Parameters", "extent": null, "protected": false, "cells": []})
     );
 }
 
@@ -193,7 +193,10 @@ fn the_rows_are_the_cells_one_after_another_with_every_field_in_its_place() {
 
     assert_eq!(out.exit, 0);
     assert_eq!(out.stderr, "");
-    assert_eq!(out.stdout, "Notes!A5\tinlineStr\tnote\tnote\t0\t\t\t\t\n");
+    assert_eq!(
+        out.stdout,
+        "Notes!A5\tinlineStr\tnote\tnote\t0\t\t\t\t\ttrue\tfalse\n"
+    );
 }
 
 /// A sheet with no shared-string cell never needs the table, so a table that

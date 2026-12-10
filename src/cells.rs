@@ -3,14 +3,16 @@
 //!
 //! This is where the pieces meet. [`crate::target`] says which cell and part
 //! an operand names, [`crate::worksheet`] says what the cell element holds,
-//! and [`crate::strings`] turns a shared-string index into text. Nothing
-//! below this module knows a target was ever named.
+//! [`crate::strings`] turns a shared-string index into text, and
+//! [`crate::styles`] says what a style index locks and hides. Nothing below
+//! this module knows a target was ever named.
 //!
 //! Every target is resolved before any part is read, so one naming a sheet
 //! the package does not have fails before a single worksheet is parsed. A
 //! part is then read once however many targets land on it, and the shared
 //! string table, which may be the largest part in the package, is read only
-//! if some cell turns out to be a shared string.
+//! if some cell turns out to be a shared string. The styles part is read
+//! once per read, whatever the number of cells, because every cell needs it.
 
 use std::io::{Read, Seek};
 
@@ -19,6 +21,7 @@ use crate::package::Package;
 use crate::reference::{Address, Cell};
 use crate::relationships::Relationships;
 use crate::strings::SharedStrings;
+use crate::styles::Styles;
 use crate::target::{Resolution, parts_of, resolve, resolve_sheet};
 use crate::workbook::Workbook;
 use crate::worksheet::{self, Formula, Found, Stored, StoredType, Worksheet};
@@ -68,6 +71,14 @@ pub struct ReadCell {
     pub formula: Option<Formula>,
     /// The style index, or `None` for a cell the part does not hold.
     pub style: Option<u32>,
+    /// Whether the cell's format locks it against editing on a protected
+    /// sheet. A cell the part does not hold is reported under the format it
+    /// would show under, its row's or its column's, though it carries no
+    /// style of its own.
+    pub locked: bool,
+    /// Whether the cell's format hides its formula on a protected sheet,
+    /// read the same way.
+    pub hidden: bool,
 }
 
 /// One sheet a `cells` operand named, and every occupied cell it holds.
@@ -78,6 +89,9 @@ pub struct SheetReport {
     /// The extent of its occupied cells, as `A1:AF44`, or `B2` where there is
     /// one; `None` where there are none.
     pub extent: Option<String>,
+    /// Whether the sheet is protected, which is what makes a locked cell one
+    /// that cannot be edited.
+    pub protected: bool,
     /// Its occupied cells, in the order the part holds them.
     pub cells: Vec<ReadCell>,
 }
@@ -101,31 +115,42 @@ pub fn read<R: Read + Seek>(
     let stored = read_cells(package, &resolved)?;
     // The shared string table may be the largest part in the package, so it
     // is read once, and only if some cell turned out to be a shared string.
-    let wanted = stored
-        .iter()
-        .flatten()
-        .any(|cell| cell.kind == StoredType::Shared);
+    let wanted = stored.iter().any(|held| match held {
+        Held::Cell(cell) => cell.kind == StoredType::Shared,
+        Held::Absent(_) => false,
+    });
     let strings = match wanted {
         true => SharedStrings::read(package, &rels)?,
         false => SharedStrings::default(),
     };
+    let styles = Styles::read(package, &rels)?;
     resolved
         .into_iter()
         .zip(stored)
-        .map(|(at, stored)| report(&strings, at, stored))
+        .map(|(at, stored)| report(&strings, &styles, at, stored))
         .collect()
 }
 
-/// The cell element behind each resolved target, `None` where the row is
-/// there and the cell is not.
+/// What a resolved target turned up in its part.
+#[derive(Clone)]
+enum Held {
+    /// The cell element, and what it stores.
+    Cell(Stored),
+    /// No cell element, and the style the cell would show under: its row's
+    /// or its column's, or none.
+    Absent(Option<u32>),
+}
+
+/// The cell element behind each resolved target, or, where the part holds
+/// none, the style Excel would show the cell under.
 ///
 /// Each part is parsed once however many targets landed on it, so reading a
 /// column of cells costs one parse rather than one per cell.
 fn read_cells<R: Read + Seek>(
     package: &mut Package<R>,
     resolved: &[Resolution],
-) -> Result<Vec<Option<Stored>>> {
-    let mut stored: Vec<Option<Stored>> = vec![None; resolved.len()];
+) -> Result<Vec<Held>> {
+    let mut stored = vec![Held::Absent(None); resolved.len()];
     for part in parts_of(resolved.iter()) {
         let xml = package.read_part_text(&part)?;
         let document = worksheet::parsed(xml).map_err(|err| err.within(&part))?;
@@ -134,23 +159,30 @@ fn read_cells<R: Read + Seek>(
             if at.part != part {
                 continue;
             }
-            stored[index] = match sheet
-                .cell(at.address.cell)
-                .map_err(|err| err.within(&part))?
-            {
-                Found::Cell(cell) => Some(cell),
-                Found::Absent => None,
+            let cell = at.address.cell;
+            stored[index] = match sheet.cell(cell).map_err(|err| err.within(&part))? {
+                Found::Cell(stored) => Held::Cell(stored),
+                Found::Absent => Held::Absent(
+                    sheet
+                        .style_of_an_absent_cell(cell)
+                        .map_err(|err| err.within(&part))?,
+                ),
             };
         }
     }
     Ok(stored)
 }
 
-fn report(strings: &SharedStrings, at: Resolution, stored: Option<Stored>) -> Result<CellReport> {
+fn report(
+    strings: &SharedStrings,
+    styles: &Styles,
+    at: Resolution,
+    stored: Held,
+) -> Result<CellReport> {
     Ok(CellReport {
         target: at.target,
         name: at.name,
-        cell: read_cell(strings, at.address, stored)?,
+        cell: read_cell(strings, styles, at.address, stored)?,
     })
 }
 
@@ -158,20 +190,28 @@ fn report(strings: &SharedStrings, at: Resolution, stored: Option<Stored>) -> Re
 /// its absence where there is none.
 fn read_cell(
     strings: &SharedStrings,
+    styles: &Styles,
     address: Address,
-    stored: Option<Stored>,
+    stored: Held,
 ) -> Result<ReadCell> {
-    let Some(stored) = stored else {
-        return Ok(ReadCell {
-            address,
-            kind: StoredType::Empty,
-            value: Value::Empty,
-            raw: None,
-            formula: None,
-            style: None,
-        });
+    let stored = match stored {
+        Held::Cell(stored) => stored,
+        Held::Absent(shown_under) => {
+            let protection = styles.protection(shown_under.unwrap_or(0), &address)?;
+            return Ok(ReadCell {
+                address,
+                kind: StoredType::Empty,
+                value: Value::Empty,
+                raw: None,
+                formula: None,
+                style: None,
+                locked: protection.locked,
+                hidden: protection.hidden,
+            });
+        }
     };
     let value = value_of(&stored, &address, strings)?;
+    let protection = styles.protection(stored.style, &address)?;
     Ok(ReadCell {
         address,
         kind: stored.kind,
@@ -179,6 +219,8 @@ fn read_cell(
         raw: stored.raw,
         formula: stored.formula,
         style: Some(stored.style),
+        locked: protection.locked,
+        hidden: protection.hidden,
     })
 }
 
@@ -200,9 +242,9 @@ pub fn read_sheets<R: Read + Seek>(
         .map(|sheet| resolve_sheet(package, &rels, workbook, sheet))
         .collect::<Result<_>>()?;
 
-    let mut held: Vec<(String, Vec<(Cell, Stored)>)> = Vec::new();
+    let mut held: Vec<ReadPart> = Vec::new();
     for (_, part) in &resolved {
-        if held.iter().any(|(read, _)| read == part) {
+        if held.iter().any(|read| read.part == *part) {
             continue;
         }
         let xml = package.read_part_text(part)?;
@@ -210,24 +252,30 @@ pub fn read_sheets<R: Read + Seek>(
         let occupied = Worksheet::of(&document)
             .and_then(|sheet| sheet.occupied())
             .map_err(|err| err.within(part))?;
-        held.push((part.clone(), occupied));
+        let protected = worksheet::sheet_protected(&document).map_err(|err| err.within(part))?;
+        held.push(ReadPart {
+            part: part.clone(),
+            occupied,
+            protected,
+        });
     }
 
     let wanted = held
         .iter()
-        .flat_map(|(_, cells)| cells)
+        .flat_map(|read| &read.occupied)
         .any(|(_, cell)| cell.kind == StoredType::Shared);
     let strings = match wanted {
         true => SharedStrings::read(package, &rels)?,
         false => SharedStrings::default(),
     };
+    let styles = Styles::read(package, &rels)?;
     resolved
         .into_iter()
         .map(|(sheet, part)| {
-            let occupied = held
+            let (occupied, protected) = held
                 .iter()
-                .find(|(read, _)| *read == part)
-                .map(|(_, cells)| cells.as_slice())
+                .find(|read| read.part == part)
+                .map(|read| (read.occupied.as_slice(), read.protected))
                 .unwrap_or_default();
             let cells = occupied
                 .iter()
@@ -236,16 +284,25 @@ pub fn read_sheets<R: Read + Seek>(
                         sheet: sheet.clone(),
                         cell: *cell,
                     };
-                    read_cell(&strings, address, Some(stored.clone()))
+                    read_cell(&strings, &styles, address, Held::Cell(stored.clone()))
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(SheetReport {
                 extent: extent(occupied.iter().map(|(cell, _)| *cell)),
                 sheet,
                 cells,
+                protected,
             })
         })
         .collect()
+}
+
+/// One worksheet part `cells` has read: its occupied cells, and whether it
+/// protects its sheet.
+struct ReadPart {
+    part: String,
+    occupied: Vec<(Cell, Stored)>,
+    protected: bool,
 }
 
 /// The smallest rectangle covering `cells`, spelled as a reference, or

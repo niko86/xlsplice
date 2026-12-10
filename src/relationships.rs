@@ -25,6 +25,10 @@ pub const OFFICE_DOCUMENT: &str =
 pub const SHARED_STRINGS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 
+/// The relationship type of the styles part, which holds the cell formats.
+pub const STYLES: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+
 /// The relationships of the package root, which name the workbook.
 pub const ROOT_RELS: &str = "_rels/.rels";
 

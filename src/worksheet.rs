@@ -397,6 +397,19 @@ pub fn parsed(xml: &str) -> Result<Document<'_>> {
         .map_err(|err| Error::unreadable(format!("the worksheet part is not valid XML: {err}")))
 }
 
+/// Whether a parsed worksheet part protects its sheet, so that the cells its
+/// formats lock cannot be edited.
+///
+/// The envelope's `<sheetProtection>` protects the sheet only where its
+/// `sheet` attribute says so, and the attribute defaults to false: the
+/// element alone, carrying a password or the actions allowed, enforces
+/// nothing.
+pub fn sheet_protected(document: &Document) -> Result<bool> {
+    Ok(children(worksheet_root(document)?, "sheetProtection")
+        .next()
+        .is_some_and(|protection| truthy(protection.attribute("sheet"))))
+}
+
 /// The root element of a parsed worksheet part, which must be a worksheet.
 pub fn worksheet_root<'a, 'input>(document: &'a Document<'input>) -> Result<Node<'a, 'input>> {
     let root = document.root_element();

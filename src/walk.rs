@@ -164,6 +164,18 @@ impl CellElement {
         Stored::spelled(declared.get(), raw, formula, style.get(), at)
     }
 
+    /// The group and the text of the shared formula this cell is the master
+    /// of, where it is one, read without taking anything out of the element
+    /// or deciding anything about the rest of it.
+    pub fn shared_master(&self) -> Option<(u32, &str)> {
+        let [kind, range, group] = &self.formula.attributes;
+        let text = self.formula.text.get()?;
+        if kind.get() != Some("shared") || range.get().is_none() {
+            return None;
+        }
+        Some((group.get()?.parse().ok()?, text))
+    }
+
     /// Ready for the next cell element, keeping the buffers.
     fn clear(&mut self, range: Range<u64>) {
         for slot in &mut self.attributes {

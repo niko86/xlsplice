@@ -21,6 +21,7 @@ use roxmltree::Document;
 
 use crate::error::{Error, Result};
 use crate::package::Package;
+use crate::r1c1::Forms;
 use crate::reference::{Address, Area, Cell};
 use crate::relationships::Relationships;
 use crate::strings::SharedStrings;
@@ -28,7 +29,7 @@ use crate::styles::Styles;
 use crate::target::{Resolution, parts_of, resolve, resolve_sheet};
 use crate::walk::{self, CellElement, Reading, RowElement, Visit};
 use crate::workbook::Workbook;
-use crate::worksheet::{self, Formula, Found, Stored, StoredType, Worksheet};
+use crate::worksheet::{self, Formula, FormulaRole, Found, Stored, StoredType, Worksheet};
 
 /// A cell's value, typed by what the cell stores.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,11 +105,14 @@ pub struct SheetReport {
 ///
 /// Any target that cannot be resolved fails the whole read, because a caller
 /// asking for several cells is asking about one package and a partial answer
-/// would have to be told apart from a whole one.
+/// would have to be told apart from a whole one. Under `r1c1` each formula is
+/// given its R1C1 form, a shared child its master's, wherever in the sheet
+/// the master is.
 pub fn read<R: Read + Seek>(
     package: &mut Package<R>,
     workbook: &Workbook,
     targets: &[String],
+    r1c1: bool,
 ) -> Result<Vec<CellReport>> {
     let rels = Relationships::read(package, workbook.part())?;
     let resolved: Vec<Resolution> = targets
@@ -116,7 +120,7 @@ pub fn read<R: Read + Seek>(
         .map(|target| resolve(package, &rels, workbook, target))
         .collect::<Result<_>>()?;
 
-    let stored = read_cells(package, &resolved)?;
+    let stored = read_cells(package, &resolved, r1c1)?;
     // The shared string table may be the largest part in the package, so it
     // is read once, and only if some cell turned out to be a shared string.
     let wanted = stored.iter().any(|held| match held {
@@ -154,6 +158,7 @@ enum Held {
 fn read_cells<R: Read + Seek>(
     package: &mut Package<R>,
     resolved: &[Resolution],
+    r1c1: bool,
 ) -> Result<Vec<Held>> {
     let parts = parts_of(resolved.iter());
     let readings = parts
@@ -164,7 +169,7 @@ fn read_cells<R: Read + Seek>(
                 .filter(|at| at.part == *part)
                 .map(|at| (at.address.cell, Hunt::Rows))
                 .collect();
-            (part.clone(), Targets::new(targets))
+            (part.clone(), Targets::new(targets, r1c1))
         })
         .collect();
     let mut found = walk::read(package, readings)?.into_iter();
@@ -211,10 +216,14 @@ struct Targets {
     /// looking for costs nothing.
     searching: usize,
     in_row: usize,
+    /// The R1C1 forms of the shared formulas passed, where the read asked
+    /// for R1C1 forms. Every master is noted as the walk passes it, target
+    /// or not, because a target further down may be one of its children.
+    forms: Option<Forms>,
 }
 
 impl Targets {
-    fn new(targets: Vec<(Cell, Hunt)>) -> Self {
+    fn new(targets: Vec<(Cell, Hunt)>, r1c1: bool) -> Self {
         Targets {
             searching: targets.len(),
             targets,
@@ -222,6 +231,15 @@ impl Targets {
             column: 0,
             row: None,
             in_row: 0,
+            forms: r1c1.then(Forms::default),
+        }
+    }
+
+    /// Note `element`, at `at`, where it is a shared master and R1C1 forms
+    /// are wanted.
+    fn note(&mut self, element: &CellElement, at: Cell) {
+        if let (Some(forms), Some((group, text))) = (&mut self.forms, element.shared_master()) {
+            forms.note(group, text, at);
         }
     }
 
@@ -275,6 +293,19 @@ impl Visit for Targets {
 
     fn cell(&mut self, element: &mut CellElement) -> Result<()> {
         if self.in_row == 0 {
+            // A row no target is in is passed for its shared masters alone,
+            // and a cell that does not say plainly where it is is passed
+            // over, as the tree's search would never have read it.
+            if self.forms.is_some() {
+                let at = match element.r() {
+                    Some(r) => worksheet::addressed(r).ok(),
+                    None => Cell::new(self.column + 1, self.number),
+                };
+                if let Some(at) = at {
+                    self.column = at.column();
+                    self.note(element, at);
+                }
+            }
             return Ok(());
         }
         let at = match element.r() {
@@ -302,13 +333,25 @@ impl Visit for Targets {
             .iter()
             .any(|(cell, hunt)| *cell == at && matches!(hunt, Hunt::InRow))
         {
-            let stored = element.stored(at);
+            let mut stored = element.stored(at);
+            if let (
+                Some(forms),
+                Ok(Stored {
+                    formula: Some(formula),
+                    ..
+                }),
+            ) = (&mut self.forms, &mut stored)
+            {
+                formula.r1c1 = forms.of(formula, at);
+            }
             for (cell, hunt) in &mut self.targets {
                 if *cell == at && matches!(hunt, Hunt::InRow) {
                     *hunt = Hunt::Found(stored.clone());
                     self.in_row -= 1;
                 }
             }
+        } else {
+            self.note(element, at);
         }
         Ok(())
     }
@@ -353,12 +396,29 @@ impl Reading for Targets {
             .iter()
             .map(|(cell, _)| {
                 Ok(match sheet.cell(*cell)? {
-                    Found::Cell(stored) => Held::Cell(stored),
+                    Found::Cell(mut stored) => {
+                        if let (Some(_), Some(formula)) = (&self.forms, &mut stored.formula) {
+                            formula.r1c1 = form_off_the_tree(&sheet, formula, *cell);
+                        }
+                        Held::Cell(stored)
+                    }
                     Found::Absent => Held::Absent(sheet.style_of_an_absent_cell(*cell)?),
                 })
             })
             .collect()
     }
+}
+
+/// The R1C1 form of `formula`, held in `cell` of `sheet`: a shared child's
+/// from the master before it in the part, as the walk would have met it.
+fn form_off_the_tree(sheet: &Worksheet, formula: &Formula, cell: Cell) -> Option<String> {
+    let mut forms = Forms::default();
+    if let (FormulaRole::SharedChild, Some(group)) = (formula.role, formula.group)
+        && let Some((at, text)) = sheet.master_before(group, cell)
+    {
+        forms.note(group, &text, at);
+    }
+    forms.of(formula, cell)
 }
 
 fn report(
@@ -455,12 +515,15 @@ impl Filter {
 /// [`read`] gives. A sheet named twice is answered twice; its part is parsed
 /// once. The filter is applied as each part is walked, so a cell it drops is
 /// never read into a [`ReadCell`]; the extent is still that of every
-/// occupied cell, so a narrowed answer says how far the sheet goes.
+/// occupied cell, so a narrowed answer says how far the sheet goes. Under
+/// `r1c1` each formula kept is given its R1C1 form, a shared child its
+/// master's, whether or not the filter kept the master.
 pub fn read_sheets<R: Read + Seek>(
     package: &mut Package<R>,
     workbook: &Workbook,
     sheets: &[String],
     filter: &Filter,
+    r1c1: bool,
 ) -> Result<Vec<SheetReport>> {
     let rels = Relationships::read(package, workbook.part())?;
     let resolved: Vec<(String, String)> = sheets
@@ -476,7 +539,7 @@ pub fn read_sheets<R: Read + Seek>(
     }
     let readings = distinct
         .iter()
-        .map(|part| (part.clone(), Occupied::new(filter)))
+        .map(|part| (part.clone(), Occupied::new(filter, r1c1)))
         .collect();
     let read = walk::read(package, readings)?;
     let held: Vec<ReadPart> = distinct
@@ -546,24 +609,36 @@ struct Occupied<'f> {
     column: u32,
     kept: Vec<(Cell, Stored)>,
     extent: Extent,
+    /// The R1C1 forms of the shared formulas passed, where the read asked
+    /// for R1C1 forms.
+    forms: Option<Forms>,
 }
 
 impl<'f> Occupied<'f> {
-    fn new(filter: &'f Filter) -> Self {
+    fn new(filter: &'f Filter, r1c1: bool) -> Self {
         Occupied {
             filter,
             number: 0,
             column: 0,
             kept: Vec::new(),
             extent: Extent::default(),
+            forms: r1c1.then(Forms::default),
         }
     }
 
     /// Take in one occupied cell: it grows the extent whether or not the
-    /// filter keeps it.
-    fn take(&mut self, cell: Cell, stored: Stored) {
+    /// filter keeps it. A shared master is given its R1C1 form whether or
+    /// not the filter keeps it, because a child the filter keeps takes that
+    /// form; any other formula only if it is kept.
+    fn take(&mut self, cell: Cell, mut stored: Stored) {
         self.extent.cover(cell);
-        if self.filter.keeps(cell, &stored) {
+        let keeps = self.filter.keeps(cell, &stored);
+        if let (Some(forms), Some(formula)) = (&mut self.forms, &mut stored.formula)
+            && (keeps || formula.role == FormulaRole::SharedMaster)
+        {
+            formula.r1c1 = forms.of(formula, cell);
+        }
+        if keeps {
             self.kept.push((cell, stored));
         }
     }
@@ -601,7 +676,7 @@ impl Reading for Occupied<'_> {
     }
 
     fn tree(&self, document: &Document) -> Result<Self::Out> {
-        let mut read = Occupied::new(self.filter);
+        let mut read = Occupied::new(self.filter, self.forms.is_some());
         Worksheet::of(document)?.occupied(|cell, stored| read.take(cell, stored))?;
         let protected = worksheet::sheet_protected(document)?;
         Ok((read.kept, read.extent.spelled(), protected))
@@ -715,12 +790,21 @@ mod tests {
     /// What `get` finds for `targets` in the part `xml` through the walker,
     /// which must read the part itself, and what it found off the tree.
     fn hunted(xml: &str, targets: &[&str]) -> (Result<Vec<Held>>, Result<Vec<Held>>) {
+        hunted_in(xml, targets, false)
+    }
+
+    /// The same, giving each formula its R1C1 form where `r1c1` says to.
+    fn hunted_in(
+        xml: &str,
+        targets: &[&str],
+        r1c1: bool,
+    ) -> (Result<Vec<Held>>, Result<Vec<Held>>) {
         let targets = || {
             let cells = targets.iter().map(|a1| {
                 let cell = Cell::parse(a1).expect("the test asks for cells");
                 (cell, Hunt::Rows)
             });
-            Targets::new(cells.collect())
+            Targets::new(cells.collect(), r1c1)
         };
         let walked = walked(xml.as_bytes(), targets()).expect("the walker reads the part");
         (walked, treed(xml.as_bytes(), targets()))
@@ -790,6 +874,67 @@ mod tests {
             ])
         );
         assert_eq!(walked, tree);
+    }
+
+    /// A shared master at B1 filled down to B3, a plain formula at C2, and a
+    /// child at C3 of a group whose master the part does not hold.
+    const FILLED: &str = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" ref="B1:B3" si="0">$A1*A$1</f><v>1</v></c></row><row r="2"><c r="B2"><f t="shared" si="0"/><v>1</v></c><c r="C2"><f>B2+1</f><v>2</v></c></row><row r="3"><c r="B3"><f t="shared" si="0"/><v>1</v></c><c r="C3"><f t="shared" si="1"/><v>1</v></c></row>"#;
+
+    fn form_of(stored: &Stored) -> Option<&str> {
+        stored.formula.as_ref()?.r1c1.as_deref()
+    }
+
+    /// Where the walker leaves a part to the tree, the tree must give the
+    /// same R1C1 forms, so the translation cannot live in the walker alone.
+    /// The filter here drops the master, whose form its children still take.
+    #[test]
+    fn cells_gives_the_same_r1c1_forms_through_the_walker_and_off_the_tree() {
+        let xml = sheet(FILLED);
+        let filter = Filter {
+            areas: vec![Area::parse("B2:C3").expect("an area")],
+            ..Filter::default()
+        };
+        let read = || Occupied::new(&filter, true);
+        let walked = walked(xml.as_bytes(), read()).expect("the walker reads the part");
+        let (kept, _, _) = walked.clone().expect("the part reads");
+        let forms: Vec<(String, Option<&str>)> = kept
+            .iter()
+            .map(|(cell, stored)| (cell.a1(), form_of(stored)))
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                ("B2".to_owned(), Some("RC1*R1C[-1]")),
+                ("C2".to_owned(), Some("RC[-1]+1")),
+                ("B3".to_owned(), Some("RC1*R1C[-1]")),
+                ("C3".to_owned(), None),
+            ]
+        );
+        assert_eq!(walked, treed(xml.as_bytes(), read()));
+    }
+
+    /// `get` notes every master the walk passes, target or not, so a child
+    /// asked for alone has its master's form, and the tree agrees.
+    #[test]
+    fn get_gives_a_child_asked_for_alone_its_masters_form_off_the_tree_too() {
+        let xml = sheet(FILLED);
+        for (target, expected) in [
+            ("B3", Some("RC1*R1C[-1]")),
+            ("B1", Some("RC1*R1C[-1]")),
+            ("C2", Some("RC[-1]+1")),
+            ("C3", None),
+        ] {
+            let (walked, tree) = hunted_in(&xml, &[target], true);
+            let held = walked.clone().expect("the part reads");
+            let Held::Cell(stored) = &held[0] else {
+                panic!("{target} is in the part");
+            };
+            assert_eq!(form_of(stored), expected, "{target}");
+            assert_eq!(walked, tree, "{target}");
+        }
+        let (walked, _) = hunted_in(&xml, &["B3"], false);
+        let held = walked.expect("the part reads");
+        assert!(matches!(&held[0], Held::Cell(stored) if form_of(stored).is_none()));
     }
 
     fn at() -> Address {

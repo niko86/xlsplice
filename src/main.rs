@@ -81,14 +81,19 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
     out.emit(match command {
         Command::Sheets { file } => verb::sheets(&file, &trace),
         Command::Names { file } => verb::names(&file, &trace),
-        Command::Get { file, targets } => verb::get(&file, &targets, &trace),
+        Command::Get {
+            file,
+            targets,
+            r1c1,
+        } => verb::get_in(&file, &targets, r1c1.on, &trace),
         Command::Cells {
             file,
             sheets,
             formulas,
             strings,
             ranges,
-        } => verb::cells_filtered(
+            r1c1,
+        } => verb::cells_in(
             &file,
             &sheets,
             &Filter {
@@ -96,6 +101,7 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
                 strings,
                 areas: ranges,
             },
+            r1c1.on,
             &trace,
         ),
         Command::Merged { file, sheets } => verb::merged(&file, &sheets, &trace),

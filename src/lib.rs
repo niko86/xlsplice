@@ -15,7 +15,8 @@
 //! [`worksheet`] and [`strings`] parts a cell's content is spread across, the
 //! [`walk`] that streams a worksheet part for the verbs that only read one,
 //! and [`cells`], [`merged`] and [`validations`], where an operand becomes an
-//! answer. Both paths point at a cell through [`target`], which is where an
+//! answer, a formula's text put in R1C1 form by [`r1c1`] where it is asked
+//! for. Both paths point at a cell through [`target`], which is where an
 //! operand becomes a part and a cell.
 //! The write path runs the other way: a [`batch`] of operations answers with
 //! the edits it wants made to each part, and the package is rebuilt around
@@ -39,6 +40,7 @@ pub mod help;
 pub mod merged;
 pub mod package;
 pub mod properties;
+pub mod r1c1;
 pub mod reference;
 pub mod relationships;
 pub mod render;

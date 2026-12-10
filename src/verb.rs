@@ -89,9 +89,15 @@ pub fn names(path: &Path, trace: &Trace) -> crate::Result<Answer> {
 
 /// `get`: the cells `targets` name.
 pub fn get(path: &Path, targets: &[String], trace: &Trace) -> crate::Result<Answer> {
+    get_in(path, targets, false, trace)
+}
+
+/// `get`, with each formula's R1C1 form beside its text where `r1c1` is
+/// `--r1c1`.
+pub fn get_in(path: &Path, targets: &[String], r1c1: bool, trace: &Trace) -> crate::Result<Answer> {
     let (mut package, workbook) = open(path, trace)?;
     trace.say(&format!("reading {} target(s)", targets.len()));
-    answer::cells(&cells::read(&mut package, &workbook, targets)?)
+    answer::cells(&cells::read(&mut package, &workbook, targets, r1c1)?, r1c1)
 }
 
 /// `cells`: every occupied cell of the sheets named.
@@ -107,14 +113,24 @@ pub fn cells_filtered(
     filter: &Filter,
     trace: &Trace,
 ) -> crate::Result<Answer> {
+    cells_in(path, sheets, filter, false, trace)
+}
+
+/// `cells` as [`cells_filtered`] reads it, with each formula's R1C1 form
+/// beside its text where `r1c1` is `--r1c1`.
+pub fn cells_in(
+    path: &Path,
+    sheets: &[String],
+    filter: &Filter,
+    r1c1: bool,
+    trace: &Trace,
+) -> crate::Result<Answer> {
     let (mut package, workbook) = open(path, trace)?;
     trace.say(&format!("reading {} sheet(s)", sheets.len()));
-    answer::sheet_cells(&cells::read_sheets(
-        &mut package,
-        &workbook,
-        sheets,
-        filter,
-    )?)
+    answer::sheet_cells(
+        &cells::read_sheets(&mut package, &workbook, sheets, filter, r1c1)?,
+        r1c1,
+    )
 }
 
 /// `merged`: the merged areas of the sheets named.

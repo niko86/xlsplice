@@ -7,16 +7,17 @@
 //! in Excel and ask.
 //!
 //! They are ignored, all of them. Driving a GUI application needs a
-//! logged-in session, takes the screen from whoever is at the machine, and
-//! takes the better part of a minute for a cold Excel. Nothing here runs
+//! logged-in session, has Excel to itself while it runs, and takes the
+//! better part of a minute for a cold Excel. Nothing here runs
 //! unless it is asked for:
 //!
 //! ```text
 //! cargo test --test oracle -- --ignored --test-threads=1
 //! ```
 //!
-//! One at a time, because on the Mac there is one Excel, it takes the screen,
-//! and the cases have to take turns at it. Windows needs no such thing: Excel
+//! One at a time, because on the Mac there is one Excel, and the cases have
+//! to take turns at it. It opens each package behind whatever is in front,
+//! so the machine stays usable while it runs, for anything but Excel. Windows needs no such thing: Excel
 //! is invisible there and every case gets its own, and the lab machine ran the
 //! whole suite both ways on 2026-09-14 to the same verdicts. The flag stays in
 //! the line above because that line is the one that is right on both.

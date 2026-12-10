@@ -6,14 +6,19 @@
 #   scripts/oracle.sh CORPUS_DIR      and over the packages under CORPUS_DIR
 #   scripts/oracle.sh -- NAME         one case, by name
 #
+# The whole output, traced, is kept in target/oracle/last-run.log.
+#
 # Everything here is one thing: exporting what the suite reads, so that a
 # variable typed on a line of its own — which sets a shell variable the child
 # process never sees — cannot quietly turn `require` off and make a suite of
 # skips look like a suite of verdicts.
 #
-# It takes the screen for as long as it runs: Excel opens and quits once per
-# package, and the oracle refuses to start if Excel has a window that is not
-# its own. See ADR-0006.
+# It has Excel to itself for as long as it runs: Excel opens and quits once
+# per package, and the oracle refuses to start if Excel has a window that is
+# not its own. It does not take the screen: each package is opened behind
+# whatever is in front, nothing is typed, and dialogs are answered through
+# accessibility, so the machine stays usable for anything but Excel. See
+# ADR-0006.
 
 set -eu
 
@@ -64,7 +69,43 @@ end tell' >/dev/null 2>&1; then
 	exit 1
 fi
 
+# Every run keeps its whole output, with what Excel was seen to do, in one
+# file under target/. A run is minutes of someone's machine, and its output
+# is read through whatever filter the reader reached for: on 2026-12-10 a
+# filter dropped the one line that said why a case had no answer, and the
+# reason was gone. The file is overwritten by the next run.
+root=$(cd "$(dirname "$0")/.." && pwd)
+log="$root/target/oracle/last-run.log"
+mkdir -p "$root/target/oracle"
+XLSPLICE_ORACLE_TRACE=1
+export XLSPLICE_ORACLE_TRACE
+
+running() {
+	/usr/bin/pgrep -f 'MacOS/Microsoft Excel' >/dev/null 2>&1
+}
+running && before=yes || before=no
+
 # `--nocapture` because the counts the suite prints — how many packages Excel
 # actually saw — are the difference between a case that passed and a case that
-# ran, and libtest hides them otherwise.
-exec cargo test --test oracle -- --ignored --test-threads=1 --nocapture "$@"
+# ran, and libtest hides them otherwise. The exit status is carried out of the
+# pipe through a file, because a POSIX shell has no pipefail.
+status_file="$root/target/oracle/.status"
+{
+	cargo test --test oracle -- --ignored --test-threads=1 --nocapture "$@" 2>&1
+	echo $? >"$status_file"
+} | tee "$log"
+status=$(cat "$status_file")
+rm -f "$status_file"
+
+# Each case quits Excel when it is done with it, so an Excel still running
+# afterwards is one the run left behind: on 2026-12-10 a failed case left one
+# showing an empty Book1. Said rather than killed, because it may be someone's.
+if [ "$before" = no ] && running; then
+	echo >&2
+	echo "Excel is still running after the run, though it was not before. A case" >&2
+	echo "may have left it behind; quit it before the next run, or the oracle will" >&2
+	echo "refuse to start." >&2
+fi
+echo >&2
+echo "The whole run, with what Excel was seen to do, is in $log" >&2
+exit "$status"

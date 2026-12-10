@@ -13,7 +13,9 @@ mod support;
 use serde_json::json;
 use support::container::{CONTENT_TYPES, SHEET1, SHEET2, WORKBOOK_RELS};
 use support::library::{envelope, in_text, targets, under_json};
-use support::workspace::{Copied, FEATURE_CONTENT_TYPES_XML, WORKBOOK_RELS_XML, Workspace, built};
+use support::workspace::{
+    Copied, FEATURE_CONTENT_TYPES_XML, PROTECTION_SPELLINGS, WORKBOOK_RELS_XML, Workspace, built,
+};
 use xlsplice::verb::{self, Trace};
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -290,5 +292,58 @@ fn the_rows_carry_locked_and_hidden_after_the_columns_there_were() {
     assert_eq!(
         got.stdout,
         "Inputs!D1\t\tInputs!D1\tn\t4\t4\t3\t\t\t\t\ttrue\ttrue\n"
+    );
+}
+
+/// The package #61 puts in front of Excel spells a cell's protection every
+/// way the schema allows, and each cell reads as #55's rule says: from the
+/// cell format's own `<protection>` element, whatever its `applyProtection`
+/// says, never from the cell style it names, and locked but not hidden where
+/// nothing is said. Excel is the judge of whether that rule is right; this
+/// pins what the rule is, so that the oracle case compares Excel against it
+/// and a change to either is seen.
+#[test]
+fn every_spelling_of_protection_reads_as_the_cell_formats_own_element() {
+    let package = built("spellings", |w| w.protection_spellings("spellings.xlsx"));
+
+    let body = cells(&package, &["Protection"]);
+
+    let read: Vec<(String, bool, bool)> = body["sheets"][0]["cells"]
+        .as_array()
+        .expect("cells")
+        .iter()
+        .map(|cell| {
+            (
+                cell["cell"].as_str().expect("a cell").to_owned(),
+                cell["locked"].as_bool().expect("locked"),
+                cell["hidden"].as_bool().expect("hidden"),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, bool, bool)> = [
+        ("A1", false, false),
+        ("A2", false, false),
+        ("A3", false, false),
+        ("A4", true, false),
+        ("A5", true, false),
+        ("C1", true, false),
+        ("B1", true, true),
+        ("B2", true, true),
+        ("B3", true, true),
+        ("B4", true, false),
+        ("B5", true, false),
+    ]
+    .iter()
+    .map(|(cell, locked, hidden)| ((*cell).to_owned(), *locked, *hidden))
+    .collect();
+    let mut sorted = read.clone();
+    sorted.sort();
+    let mut wanted = expected.clone();
+    wanted.sort();
+    assert_eq!(sorted, wanted);
+    assert_eq!(
+        read.len(),
+        PROTECTION_SPELLINGS.len(),
+        "every cell the oracle asks about"
     );
 }

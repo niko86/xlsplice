@@ -109,12 +109,16 @@ impl Styles {
 
 /// The protection one cell format gives a cell.
 ///
-/// This is the whole rule, and it is not yet confirmed against Excel: the
-/// format's own `<protection>` element is taken as it stands, missing
-/// attributes take their defaults, `applyProtection` is ignored, and the
-/// cell-style format the `xf` names through `xfId` (in `cellStyleXfs`) is not
-/// consulted. The Excel oracle check of #61 settles whether that is what
-/// Excel does, and this is the one place it would change.
+/// This is the whole rule: the format's own `<protection>` element is taken
+/// as it stands, missing attributes take their defaults, `applyProtection` is
+/// ignored, and the cell-style format the `xf` names through `xfId` (in
+/// `cellStyleXfs`) is not consulted. Checked against Excel 16.115.3 for Mac on
+/// 2026-12-10 (#61): asked about a package spelling a cell's protection each
+/// way the schema allows, Excel read all eleven cells this way, with
+/// `applyProtection="0"` not switching the element off and nothing inherited
+/// from the cell style. The oracle case
+/// `excel_reads_every_spelling_of_protection_as_cells_does` asks again; this
+/// is the one place the rule would change.
 fn protection_of(xf: Node) -> std::result::Result<Protection, String> {
     let Some(element) = children(xf, "protection").next() else {
         return Ok(Protection::default());

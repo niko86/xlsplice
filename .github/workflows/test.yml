@@ -8,6 +8,10 @@
 # One job, two toolchains: the suite runs on stable, and the declared
 # `rust-version` is checked afterwards so that the floor is a thing CI holds
 # rather than a thing someone remembers to test. See #45.
+#
+# Format and lint are steps of the same job, ahead of the suite: until
+# 2026-12-10 they were held only by whoever remembered to run them, and an
+# agent that builds a ticket in a worktree is exactly the one that may not.
 name: test
 
 on:
@@ -30,8 +34,19 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      # Before anything is built, because it needs nothing built and is the
+      # cheapest thing here to fail.
+      - run: cargo fmt --check
+
+      # Every target, warnings as errors: the line the repository is held to
+      # by hand, now held here. A newer stable clippy can bring a lint the
+      # code has never met; that is a fix to make, not a step to loosen.
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
       - run: cargo test --locked
 

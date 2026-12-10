@@ -86,6 +86,20 @@ impl<T: Serialize> Envelope<T> {
         };
         rendered.expect("an envelope payload must serialise to a JSON object")
     }
+
+    /// Write the envelope to `out` as [`render`](Self::render) would spell
+    /// it, without building the string first: a large answer is written as
+    /// it is serialised.
+    ///
+    /// What fails is the writing, or a payload that is not a JSON object,
+    /// which no verb builds; either comes back as the I/O error it is.
+    pub fn write(&self, style: JsonStyle, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let written = match style {
+            JsonStyle::Compact => serde_json::to_writer(out, self),
+            JsonStyle::Pretty => serde_json::to_writer_pretty(out, self),
+        };
+        written.map_err(std::io::Error::from)
+    }
 }
 
 impl Envelope<NoPayload> {

@@ -27,9 +27,20 @@
 //!
 //! The `formulas` run is the verb itself, answer and all, rendered as the
 //! JSON it writes: its answer is one row per distinct formula, seventeen
-//! here, so it holds the two figures with the answer included. `RUN` is
-//! `cells` or `formulas` for one of the two alone, which is how to read the
-//! peak of one; both run when it is not given.
+//! here, so it holds the two figures with the answer included.
+//!
+//! The `answer` and `answer-text` runs are `cells --formulas --strings`
+//! itself, answer and all (#77): every kept cell is held and rendered, as
+//! the JSON a pipe gets or as the tab-separated rows, through the path the
+//! binary writes stdout by, into a sink that counts the bytes. They print
+//! the cells answered; the resident peak `/usr/bin/time -l` reports, divided
+//! by that, is the bytes of peak memory per reported cell. Neither runs
+//! unless asked for, since at the default size the answer is tens of
+//! millions of cells: pass `ROWS` with them, such as 50,000.
+//!
+//! `RUN` is `cells`, `formulas`, `answer` or `answer-text` for one alone,
+//! which is how to read the peak of one; `cells` and `formulas` both run
+//! when it is not given.
 //!
 //! An example rather than a test, so that CI never runs it.
 
@@ -39,7 +50,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use xlsplice::cells::Filter;
 use xlsplice::package::Package;
+use xlsplice::render::render_to;
 use xlsplice::verb::{self, Trace};
 use xlsplice::walk::{self, CellElement, RowElement, Visit, Walked};
 use xlsplice::worksheet::StoredType;
@@ -66,7 +79,7 @@ const SHEET: &str = "xl/worksheets/sheet1.xml";
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(directory) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: stream_bench DIRECTORY [ROWS] [cells|formulas]");
+        eprintln!("usage: stream_bench DIRECTORY [ROWS] [cells|formulas|answer|answer-text]");
         return ExitCode::FAILURE;
     };
     let rows = match args.next().map(|rows| rows.parse::<u32>()) {
@@ -78,12 +91,14 @@ fn main() -> ExitCode {
         }
     };
     let run = args.next();
-    let (cells, formulas) = match run.as_deref() {
-        None => (true, true),
-        Some("cells") => (true, false),
-        Some("formulas") => (false, true),
+    let (cells, formulas, answered) = match run.as_deref() {
+        None => (true, true, None),
+        Some("cells") => (true, false, None),
+        Some("formulas") => (false, true, None),
+        Some("answer") => (false, false, Some(OutputMode::new(true, false))),
+        Some("answer-text") => (false, false, Some(OutputMode::new(false, false))),
         Some(_) => {
-            eprintln!("RUN is `cells` or `formulas`");
+            eprintln!("RUN is `cells`, `formulas`, `answer` or `answer-text`");
             return ExitCode::FAILURE;
         }
     };
@@ -111,7 +126,11 @@ fn main() -> ExitCode {
         true => cells.and_then(|()| distinct(&path, bytes)),
         false => cells,
     };
-    match formulas {
+    let answered = match answered {
+        Some(mode) => formulas.and_then(|()| answer(&path, rows, mode)),
+        None => formulas,
+    };
+    match answered {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("cannot read {}: {err}", path.display());
@@ -297,6 +316,52 @@ fn distinct(path: &Path, bytes: u64) -> xlsplice::Result<()> {
         megabytes(bytes),
         seconds,
         megabytes(bytes) / seconds
+    );
+    Ok(())
+}
+
+/// A stream that keeps nothing and counts what it was given.
+#[derive(Default)]
+struct Counted(u64);
+
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Answer `cells --formulas --strings` over the sheet as the binary does
+/// down a pipe in `mode`, and report.
+fn answer(path: &Path, rows: u32, mode: OutputMode) -> xlsplice::Result<()> {
+    let started = Instant::now();
+    let filter = Filter {
+        formulas: true,
+        strings: true,
+        areas: Vec::new(),
+    };
+    let answer = verb::cells_in(path, &["Bench".to_owned()], &filter, false, &Trace::Off);
+    let (mut stdout, mut stderr) = (Counted::default(), Counted::default());
+    let exit = render_to(answer, mode, &mut stdout, &mut stderr)
+        .map_err(|err| xlsplice::Error::internal(err.to_string()))?;
+    let seconds = started.elapsed().as_secs_f64();
+    if exit != 0 || stderr.0 != 0 {
+        return Err(xlsplice::Error::internal("the answer failed"));
+    }
+    let cells = u64::from(rows) * u64::from(FORMULAS + 1);
+    println!(
+        "answered {cells} cells, {} bytes of {}, {:.1} bytes a cell, in {:.2} s: divide the maximum resident set size by {cells} for the bytes of peak memory per reported cell",
+        stdout.0,
+        match mode {
+            OutputMode::Json(_) => "JSON",
+            OutputMode::Text(_) => "rows",
+        },
+        stdout.0 as f64 / cells as f64,
+        seconds
     );
     Ok(())
 }

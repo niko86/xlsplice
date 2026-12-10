@@ -649,3 +649,46 @@ fn of_several_sheets_that_cannot_be_read_the_first_named_is_the_failure() {
         assert!(message.contains(says), "{named:?}: {message}");
     }
 }
+
+/// An answer is written once it is whole (#77). A run whose first sheet
+/// reads and whose second does not puts the error alone on stdout, and no
+/// row of the sheet that did read, in either shape: the real binary, because
+/// what it writes and when is the binary's.
+#[test]
+fn an_error_after_a_sheet_has_been_read_writes_the_error_alone() {
+    let package = built("whole-or-nothing", |w| {
+        let base = w.feature_package("base.xlsx");
+        w.like("failing.xlsx", &base)
+            .with_part(
+                SHEET3,
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="one"/></sheetData></worksheet>"#,
+            )
+            .written()
+    });
+    let file = package.to_str().expect("a UTF-8 path");
+
+    let enveloped = run(&["cells", "--json", file, "Inputs", "Parameters"]);
+    let texted = run(&["cells", file, "Inputs", "Parameters"]);
+
+    assert_eq!(exit_code(&enveloped), 5);
+    let out = String::from_utf8(enveloped.stdout).expect("UTF-8");
+    assert_eq!(
+        out.lines().count(),
+        1,
+        "one envelope and nothing else: {out}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&out).expect("one JSON document");
+    assert_eq!(body["ok"], json!(false));
+    assert_eq!(body["error"]["code"], json!("unreadable"));
+    assert_eq!(body.get("sheets"), None, "{out}");
+    assert!(
+        enveloped.stderr.is_empty(),
+        "the envelope is the whole response"
+    );
+
+    assert_eq!(exit_code(&texted), 5);
+    assert!(texted.stdout.is_empty(), "no row of the sheet that read");
+    let said = String::from_utf8(texted.stderr).expect("UTF-8");
+    assert!(said.starts_with("error: xl/worksheets/"), "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+}

@@ -106,6 +106,7 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
         ),
         Command::Merged { file, sheets } => verb::merged(&file, &sheets, &trace),
         Command::Validations { file, sheets } => verb::validations(&file, &sheets, &trace),
+        Command::Formulas { file, sheets } => verb::formulas(&file, &sheets, &trace),
         Command::Diff {
             file,
             other,

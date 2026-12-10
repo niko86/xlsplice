@@ -22,6 +22,7 @@ use crate::calculation;
 use crate::cells::{self, Filter};
 use crate::diff::{self, Difference};
 use crate::error::Error;
+use crate::formulas;
 use crate::merged;
 use crate::package::{FromFile, Package};
 use crate::properties;
@@ -151,6 +152,16 @@ pub fn validations(path: &Path, sheets: &[String], trace: &Trace) -> crate::Resu
         sheets.len()
     ));
     answer::sheet_validations(&validations::read(&mut package, &workbook, sheets)?)
+}
+
+/// `formulas`: the distinct formulas of the sheets named.
+pub fn formulas(path: &Path, sheets: &[String], trace: &Trace) -> crate::Result<Answer> {
+    let (mut package, workbook) = open(path, trace)?;
+    trace.say(&format!(
+        "reading the distinct formulas of {} sheet(s)",
+        sheets.len()
+    ));
+    answer::distinct_formulas(&formulas::read(&mut package, &workbook, sheets)?)
 }
 
 /// `diff`: which parts differ between two packages.

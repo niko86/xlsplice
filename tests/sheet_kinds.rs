@@ -186,6 +186,16 @@ fn merged_on_a_chartsheet_is_refused_rather_than_answered_with_no_areas() {
 }
 
 #[test]
+fn formulas_on_a_chartsheet_is_refused_rather_than_answered_with_no_formulas() {
+    let package = chartsheet("formulas-chartsheet");
+
+    let out = under_json(verb::formulas(&package, &targets(&["Extra"]), &Trace::Off));
+
+    assert_eq!(out.exit, 4, "{}", out.stdout);
+    assert_refused_as(&out, "chartsheet");
+}
+
+#[test]
 fn a_dialog_sheet_is_refused_the_same_way() {
     let package = with_extra_sheet(
         "dialogsheet",
@@ -266,10 +276,12 @@ fn every_read_on_a_macro_sheet_is_refused_and_names_what_the_sheet_is() {
         let get = under_json(verb::get(&package, &targets(&["Extra!A1"]), &Trace::Off));
         let cells = under_json(verb::cells(&package, &targets(&["Extra"]), &Trace::Off));
         let merged = under_json(verb::merged(&package, &targets(&["Extra"]), &Trace::Off));
+        let formulas = under_json(verb::formulas(&package, &targets(&["Extra"]), &Trace::Off));
 
         assert_refused_as_a_macro_sheet(&get);
         assert_refused_as_a_macro_sheet(&cells);
         assert_refused_as_a_macro_sheet(&merged);
+        assert_refused_as_a_macro_sheet(&formulas);
     }
 }
 

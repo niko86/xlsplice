@@ -22,6 +22,7 @@ use crate::batch::{OperationReport, Report};
 use crate::cells::{CellReport, ReadCell, SheetReport, Value};
 use crate::diff::{Difference, PartStatus};
 use crate::error::{EXIT_DIFFERENT, EXIT_SUCCESS, Error, Result};
+use crate::formulas::FormulasReport;
 use crate::help::Topic;
 use crate::merged::MergedReport;
 use crate::properties::{self, Property};
@@ -848,6 +849,99 @@ pub fn sheet_validations(reports: &[ValidationsReport]) -> Result<Answer> {
     Answer::rows(
         SheetsOfValidations { sheets },
         &ValidationEntry::HEADERS,
+        rows,
+    )
+}
+
+/// The payload of `formulas --json`.
+#[derive(Serialize)]
+struct SheetsOfFormulas {
+    sheets: Vec<SheetFormulasEntry>,
+}
+
+#[derive(Serialize)]
+struct SheetFormulasEntry {
+    /// The sheet, in the package's own spelling.
+    sheet: String,
+    /// Every distinct formula, in the order each was first met in part
+    /// order; empty where the sheet holds no formula.
+    formulas: Vec<DistinctFormulaEntry>,
+}
+
+/// One distinct formula of a sheet.
+#[derive(Serialize)]
+struct DistinctFormulaEntry {
+    /// The sheet, which the envelope carries once on the block and a row
+    /// has to say for itself.
+    #[serde(skip)]
+    sheet: String,
+    /// The R1C1 form, or `null` for a formula with none, which is then
+    /// told apart by its text.
+    r1c1: Option<String>,
+    /// The A1 text at `first`, without a leading `=`; a shared child's is
+    /// its master's.
+    text: String,
+    /// The first cell holding the formula, in part order, quoted as a
+    /// reference: what `get` would accept back.
+    first: String,
+    /// How many cells of the sheet hold it.
+    count: u64,
+}
+
+impl Entry<5> for DistinctFormulaEntry {
+    const HEADERS: [&'static str; 5] = ["SHEET", "R1C1", "TEXT", "FIRST", "COUNT"];
+
+    /// A form there is none of is an empty field.
+    fn row(&self) -> [String; 5] {
+        let DistinctFormulaEntry {
+            sheet,
+            r1c1,
+            text,
+            first,
+            count,
+        } = self;
+        [
+            sheet.clone(),
+            r1c1.clone().unwrap_or_default(),
+            text.clone(),
+            first.clone(),
+            count.to_string(),
+        ]
+    }
+}
+
+/// What `formulas` answers: one block per sheet named, in the order they
+/// were named, and one row per distinct formula, so a sheet without any has
+/// no row.
+pub fn distinct_formulas(reports: &[FormulasReport]) -> Result<Answer> {
+    let sheets: Vec<SheetFormulasEntry> = reports
+        .iter()
+        .map(|report| SheetFormulasEntry {
+            sheet: report.sheet.clone(),
+            formulas: report
+                .formulas
+                .iter()
+                .map(|formula| DistinctFormulaEntry {
+                    sheet: report.sheet.clone(),
+                    r1c1: formula.r1c1.clone(),
+                    text: formula.text.clone(),
+                    first: Address {
+                        sheet: report.sheet.clone(),
+                        cell: formula.first,
+                    }
+                    .to_string(),
+                    count: formula.count,
+                })
+                .collect(),
+        })
+        .collect();
+    let rows = sheets
+        .iter()
+        .flat_map(|block| rows_of(&block.formulas))
+        .collect();
+    Answer::rows(
+        SheetsOfFormulas { sheets },
+        &DistinctFormulaEntry::HEADERS,
         rows,
     )
 }

@@ -1,9 +1,10 @@
 //! The benchmark ADR-0010 sets the walker: a sheet of tens of millions of
-//! cells, built in code, read the way `cells --formulas --strings` reads it.
+//! cells, built in code, read the way `cells --formulas --strings` reads it,
+//! and then read by `formulas`.
 //!
 //! ```text
 //! cargo build --release --example stream_bench
-//! /usr/bin/time -l target/release/examples/stream_bench DIRECTORY [ROWS]
+//! /usr/bin/time -l target/release/examples/stream_bench DIRECTORY [ROWS] [RUN]
 //! ```
 //!
 //! It writes `stream-bench.xlsx` into `DIRECTORY`, which must exist and
@@ -24,6 +25,12 @@
 //! measures is the read, not the answer: the answer a verb builds of every
 //! cell it reports grows with the cells reported, walker or no walker.
 //!
+//! The `formulas` run is the verb itself, answer and all, rendered as the
+//! JSON it writes: its answer is one row per distinct formula, seventeen
+//! here, so it holds the two figures with the answer included. `RUN` is
+//! `cells` or `formulas` for one of the two alone, which is how to read the
+//! peak of one; both run when it is not given.
+//!
 //! An example rather than a test, so that CI never runs it.
 
 use std::fs::File;
@@ -33,8 +40,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use xlsplice::package::Package;
+use xlsplice::verb::{self, Trace};
 use xlsplice::walk::{self, CellElement, RowElement, Visit, Walked};
 use xlsplice::worksheet::StoredType;
+use xlsplice::{JsonStyle, OutputMode};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -57,7 +66,7 @@ const SHEET: &str = "xl/worksheets/sheet1.xml";
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(directory) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: stream_bench DIRECTORY [ROWS]");
+        eprintln!("usage: stream_bench DIRECTORY [ROWS] [cells|formulas]");
         return ExitCode::FAILURE;
     };
     let rows = match args.next().map(|rows| rows.parse::<u32>()) {
@@ -65,6 +74,16 @@ fn main() -> ExitCode {
         Some(Ok(rows)) if rows > 0 => rows,
         Some(_) => {
             eprintln!("ROWS is a whole number of rows");
+            return ExitCode::FAILURE;
+        }
+    };
+    let run = args.next();
+    let (cells, formulas) = match run.as_deref() {
+        None => (true, true),
+        Some("cells") => (true, false),
+        Some("formulas") => (false, true),
+        Some(_) => {
+            eprintln!("RUN is `cells` or `formulas`");
             return ExitCode::FAILURE;
         }
     };
@@ -84,7 +103,15 @@ fn main() -> ExitCode {
         megabytes(bytes),
         started.elapsed().as_secs_f64()
     );
-    match read(&path, bytes) {
+    let cells = match cells {
+        true => read(&path, bytes),
+        false => Ok(()),
+    };
+    let formulas = match formulas {
+        true => cells.and_then(|()| distinct(&path, bytes)),
+        false => cells,
+    };
+    match formulas {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("cannot read {}: {err}", path.display());
@@ -236,6 +263,37 @@ fn read(path: &Path, bytes: u64) -> xlsplice::Result<()> {
         "walked {} occupied cells, kept {}, {:.1} MB of sheet XML, in {:.2} s on one thread: {:.0} MB/s (target: at least {TARGET:.0} MB/s per core)",
         kept.occupied,
         kept.kept,
+        megabytes(bytes),
+        seconds,
+        megabytes(bytes) / seconds
+    );
+    Ok(())
+}
+
+/// Read the sheet's distinct formulas as `formulas --json` does, opening
+/// the package and rendering the answer, and report.
+fn distinct(path: &Path, bytes: u64) -> xlsplice::Result<()> {
+    let started = Instant::now();
+    let answer = verb::formulas(path, &["Bench".to_owned()], &Trace::Off);
+    let rendered = xlsplice::render(answer, OutputMode::Json(JsonStyle::Compact));
+    let seconds = started.elapsed().as_secs_f64();
+    if rendered.exit != 0 {
+        return Err(xlsplice::Error::internal(rendered.stderr));
+    }
+    let answer: serde_json::Value = serde_json::from_str(&rendered.stdout)
+        .map_err(|err| xlsplice::Error::internal(err.to_string()))?;
+    let rows = &answer["sheets"][0]["formulas"];
+    let counted: u64 = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["count"].as_u64())
+        .sum();
+    println!(
+        "formulas answered {} distinct formulas counting {} cells, {} bytes of JSON, {:.1} MB of sheet XML, in {:.2} s on one thread: {:.0} MB/s (target: at least {TARGET:.0} MB/s per core)",
+        rows.as_array().map_or(0, Vec::len),
+        counted,
+        rendered.stdout.len(),
         megabytes(bytes),
         seconds,
         megabytes(bytes) / seconds

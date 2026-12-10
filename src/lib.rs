@@ -14,8 +14,8 @@
 //! [`relationships`], the [`workbook`] model over one of them, the
 //! [`worksheet`] and [`strings`] parts a cell's content is spread across, the
 //! [`walk`] that streams a worksheet part for the verbs that only read one,
-//! and [`cells`], [`merged`] and [`validations`], where an operand becomes an
-//! answer, a formula's text put in R1C1 form by [`r1c1`] where it is asked
+//! and [`cells`], [`merged`], [`validations`] and [`formulas`], where an
+//! operand becomes an answer, a formula's text put in R1C1 form by [`r1c1`] where it is asked
 //! for. Both paths point at a cell through [`target`], which is where an
 //! operand becomes a part and a cell.
 //! The write path runs the other way: a [`batch`] of operations answers with
@@ -36,6 +36,7 @@ pub mod declared;
 pub mod diff;
 pub mod envelope;
 pub mod error;
+pub mod formulas;
 pub mod help;
 pub mod merged;
 pub mod package;

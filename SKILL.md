@@ -50,6 +50,7 @@ xlsplice cells --formulas --ranges A1:Z50,AB3 -- book.xlsx Inputs
 xlsplice cells --formulas --r1c1 -- book.xlsx Inputs
 xlsplice merged -- book.xlsx Inputs
 xlsplice validations -- book.xlsx Inputs
+xlsplice formulas -- book.xlsx Inputs
 xlsplice props get -- book.xlsx
 xlsplice calc -- book.xlsx
 xlsplice diff -- book.xlsx other.xlsx
@@ -136,6 +137,25 @@ from another sheet goes; the plain ones come first, each form in the order
 the sheet declares it. A sheet with none has `"validations": []`. Without
 `--json` each validation is one row: the sheet, then the seven fields in that
 order, with the ranges joined by a space and a `null` left empty.
+
+`formulas` reads the **distinct formulas** of each sheet named: one per
+**R1C1 form**, with the first cell holding it and how many cells do, so a
+column filled down a million rows is one. Use it to learn what a sheet
+calculates without reading every cell. Under `--json` each sheet is one
+block, `{"sheet", "formulas"}`, and each distinct formula is `{"r1c1",
+"text", "first", "count"}`, in the order each form is first met in the
+sheet. `r1c1` is the form, spelled as `--r1c1` spells it, so `=A1` in B1 and
+`=A2` in B2 are one formula with `"count": 2`. `text` is the A1 text at
+`first`, without the `=`; a shared formula's child is counted with its
+master and takes its master's text. `first` is an address `get` accepts,
+such as `Inputs!B1`. `count` is how many cells hold the formula, array and
+data-table formulas included, and the counts of a sheet add up to the cells
+`cells --formulas` reports. A formula with no R1C1 form (text that cannot be
+read through, a data table, a child met before its master) is one of its
+own, told apart by its text, with `"r1c1": null`. A sheet with none has
+`"formulas": []`. Without `--json` each distinct formula is one row: the
+sheet, the form (empty where there is none), the text, the first cell and
+the count.
 
 `diff` compares two packages part by part and exits 0 whether or not they
 differ; `--exit-code` makes a difference exit 1, as diff(1) does.

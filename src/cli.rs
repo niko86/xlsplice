@@ -239,6 +239,28 @@ pub enum Command {
         sheets: Vec<String>,
     },
 
+    /// List the distinct formulas of one or more sheets: one row per R1C1
+    /// form, with the first cell holding it and how many cells do.
+    ///
+    /// Use it to learn what a sheet calculates without reading every cell:
+    /// a column filled down a million rows is one row. Two cells whose A1
+    /// texts differ but whose R1C1 forms agree, such as `=A1` in B1 and
+    /// `=A2` in B2, are one distinct formula. A formula with no R1C1 form is
+    /// one of its own, told apart by its text. Rows come in the order each
+    /// form is first met in the sheet; a shared formula's child is counted
+    /// with its master, under its master's text.
+    #[command(after_help = "Example:\n  xlsplice formulas book.xlsx Inputs")]
+    Formulas {
+        /// The package to read.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+
+        /// The sheets to read, by name. One block of distinct formulas comes
+        /// back per sheet, in the order given.
+        #[arg(value_name = "SHEET", required = true)]
+        sheets: Vec<String>,
+    },
+
     /// Write a value into one cell, named by an address or a defined name.
     ///
     /// The cell must already be there, and must not hold a formula. Every

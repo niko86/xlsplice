@@ -152,6 +152,20 @@ under the rest of it hold nothing a user sees. Not the "merged" said of
 _part edits_, which is the ordinary word for several becoming one.
 _Avoid_: merged cell, merged range, merge
 
+**R1C1 form**:
+A formula spelled with each reference relative to the cell holding it, as
+Excel's R1C1 notation spells it: `R[-1]C[2]` for a relative reference, `R3C2`
+for an absolute one. Every cell of a _shared formula_ has the same R1C1 form;
+that sameness is what a fill-down is. The A1 text a cell carries is not its
+R1C1 form, and two cells with different A1 text can share one.
+_Avoid_: relative formula, normalised formula
+
+**Distinct formula**:
+One _R1C1 form_ as it occurs on one sheet: the first cell holding it, in part
+order, and how many cells do. What `formulas` answers with, so a sheet filled
+down a million rows answers with a handful.
+_Avoid_: unique formula, formula pattern, template formula
+
 ### Writing
 
 **Operation**:

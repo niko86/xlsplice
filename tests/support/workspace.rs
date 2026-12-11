@@ -374,10 +374,16 @@ pub struct Like<'a> {
 impl Like<'_> {
     /// With `part` holding `text` instead of what the base package put there,
     /// or on the end where the base package holds no such part.
-    pub fn with_part(mut self, part: &str, text: &str) -> Self {
+    pub fn with_part(self, part: &str, text: &str) -> Self {
+        self.with_bytes(part, text.as_bytes())
+    }
+
+    /// With `part` holding `bytes`, as [`with_part`](Self::with_part) does,
+    /// for a part that is not text.
+    pub fn with_bytes(mut self, part: &str, bytes: &[u8]) -> Self {
         match self.parts.iter_mut().find(|(held, _)| held == part) {
-            Some(held) => held.1 = text.as_bytes().to_vec(),
-            None => self.parts.push((part.to_owned(), text.as_bytes().to_vec())),
+            Some(held) => held.1 = bytes.to_vec(),
+            None => self.parts.push((part.to_owned(), bytes.to_vec())),
         }
         self
     }

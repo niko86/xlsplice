@@ -10,6 +10,9 @@
 //!   or `docProps/app.xml` a non-empty `Company` or `Manager`;
 //! - any part holds an e-mail-shaped string, or a path with a `\Users\` or
 //!   `/Users/` segment: Excel on Windows writes the first, on macOS the second.
+//!   The folder each system shares between its users, which is nobody's
+//!   home, is not refused: `\Users\Public\` on Windows, `/Users/Shared/` on
+//!   macOS.
 //!
 //! The packages are found by walking `tests/` on disk rather than by asking
 //! git, so a package added later is covered before it is ever committed, and
@@ -21,9 +24,6 @@
 //! MS-OVBA-compressed, and compression can split a string so that no run of
 //! its bytes is left whole. Reading the decompressed streams is not this
 //! check's job.
-//!
-//! One path is let through, in one part of one fixture, until #65 takes it
-//! out: see [`allowed`].
 
 mod support;
 
@@ -34,7 +34,7 @@ use support::container::{SHARED_STRINGS, WORKBOOK, parts};
 use support::workspace::{Workspace, fixture};
 
 /// What to do instead, said once at the end of every refusal.
-const INSTEAD: &str = "Build a fixture by hand, in code, as tests/support/workspace.rs does, \
+const INSTEAD: &str = "Build a package by hand, in code, as tests/support/workspace.rs does, \
                        and leave docProps out.";
 
 /// Every package under `tests/`, by walking the directory.
@@ -71,7 +71,7 @@ fn refusal(packages: &[PathBuf]) -> Option<String> {
     for package in packages {
         let shown = package.strip_prefix(root).unwrap_or(package).display();
         for part in parts(package) {
-            for what in refused(package, &part.path, &part.bytes) {
+            for what in identity_in(&part.path, &part.bytes) {
                 lines.push(format!("  {shown}: {}: {what}", part.path));
             }
         }
@@ -84,49 +84,8 @@ fn refusal(packages: &[PathBuf]) -> Option<String> {
     })
 }
 
-/// What in one part of `package` names somebody, less the one allowance.
-fn refused(package: &Path, part: &str, bytes: &[u8]) -> Vec<String> {
-    identity_in(part, bytes)
-        .into_iter()
-        .filter(|finding| !allowed(package, part, finding))
-        .map(|finding| finding.what)
-        .collect()
-}
-
-/// One thing in a part that names somebody.
-struct Finding {
-    /// What it is, as the refusal says it.
-    what: String,
-    /// When it is a path: the path, and the reading it was found in.
-    path: Option<(String, &'static str)>,
-}
-
-/// The one known exception, which #65 removes.
-///
-/// `macros.xlsm` was saved by Excel on a Mac, and its VBA project records
-/// where that Excel keeps the Microsoft Forms type library: a path under the
-/// saving user's home directory, in UTF-16LE. Taking it out is a part edit to
-/// a VBA project, and that is #65. Until it lands this one path is let
-/// through and nothing else: only in that package, only in that part, only in
-/// that reading, and only with a single directory between `/Users/` and the
-/// rest. That directory's name is not written here.
-fn allowed(package: &Path, part: &str, finding: &Finding) -> bool {
-    const FORMS: &str =
-        "/Library/Containers/com.microsoft.Excel/Data/Library/Preferences/MSForms.exd";
-    let Some((path, reading)) = &finding.path else {
-        return false;
-    };
-    let home = path
-        .strip_prefix("/Users/")
-        .and_then(|rest| rest.strip_suffix(FORMS));
-    package == fixture("macros.xlsm")
-        && part == "xl/vbaProject.bin"
-        && *reading == "as UTF-16LE"
-        && home.is_some_and(|home| !home.is_empty() && !home.contains('/'))
-}
-
 /// What in one part names somebody, one finding each.
-fn identity_in(part: &str, bytes: &[u8]) -> Vec<Finding> {
+fn identity_in(part: &str, bytes: &[u8]) -> Vec<String> {
     let mut found = Vec::new();
     let fields: &[&str] = match part {
         "docProps/core.xml" => &["creator", "lastModifiedBy"],
@@ -141,30 +100,29 @@ fn identity_in(part: &str, bytes: &[u8]) -> Vec<Finding> {
             let name = node.tag_name().name();
             let value = node.text().unwrap_or("").trim();
             if fields.contains(&name) && !value.is_empty() {
-                let what = format!("{name} is \"{value}\"");
-                found.push(Finding { what, path: None });
+                found.push(format!("{name} is \"{value}\""));
             }
         }
     }
     for (reading, text) in readings(bytes) {
         if let Some(address) = email_in(&text) {
-            let what = format!("an e-mail address, {address}, {reading}");
-            found.push(Finding { what, path: None });
+            found.push(format!("an e-mail address, {address}, {reading}"));
         }
         let folded = text.to_ascii_lowercase();
-        for segment in [r"\users\", "/users/"] {
-            for (at, _) in folded.match_indices(segment) {
+        for (separator, shared) in [('\\', "public"), ('/', "shared")] {
+            let segment = format!("{separator}users{separator}");
+            for (at, _) in folded.match_indices(&segment) {
                 // A VBA reference ends its path at `#`, and markup ends one
                 // at a quote or a bracket.
-                let path: String = text[at..]
-                    .chars()
-                    .take_while(|c| !"\0\"'<>#".contains(*c))
-                    .collect();
-                let what = format!("a path, {path}, {reading}");
-                found.push(Finding {
-                    what,
-                    path: Some((path, reading)),
-                });
+                let ends = |c: char| "\0\"'<>#".contains(c);
+                let home = folded[at + segment.len()..]
+                    .split(|c| ends(c) || c == separator)
+                    .next();
+                if home == Some(shared) {
+                    continue;
+                }
+                let path: String = text[at..].chars().take_while(|c| !ends(*c)).collect();
+                found.push(format!("a path, {path}, {reading}"));
             }
         }
     }
@@ -215,6 +173,14 @@ fn email_in(text: &str) -> Option<&str> {
         (start < at && tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
             .then(|| &text[start..at + 1 + host.len()])
     })
+}
+
+/// `text` as UTF-16LE, one byte to a `char`, for a part written as text.
+fn utf16(text: &str) -> String {
+    text.encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .map(char::from)
+        .collect()
 }
 
 /// The feature package with `part` holding `text`, built in `workspace`.
@@ -297,11 +263,7 @@ fn a_utf16_home_directory_in_a_binary_part_is_refused_by_package_and_part() {
     let workspace = Workspace::new("hygiene-utf16-path");
     // One byte ahead, so the path sits at an odd offset as a stream's
     // record can, and NULs either side, as a binary part has them.
-    let wide: String = "/Users/example-user/Library/"
-        .encode_utf16()
-        .flat_map(|unit| unit.to_le_bytes())
-        .map(char::from)
-        .collect();
+    let wide = utf16("/Users/example-user/Library/");
     let project = format!("\u{1}\0\0{wide}\0\0");
     let package = workspace
         .like("built.xlsm", &fixture("macros.xlsm"))
@@ -319,63 +281,28 @@ fn a_utf16_home_directory_in_a_binary_part_is_refused_by_package_and_part() {
     assert!(refusal.ends_with(INSTEAD));
 }
 
-/// `text` as UTF-16LE bytes.
-fn utf16(text: &str) -> Vec<u8> {
-    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
-}
-
 #[test]
-fn the_allowance_lets_through_the_forms_path_of_macros_xlsm_and_nothing_else() {
-    const FORMS: &str =
-        "/Library/Containers/com.microsoft.Excel/Data/Library/Preferences/MSForms.exd";
-    let here = fixture("macros.xlsm");
-    let project = support::container::part(&here, "xl/vbaProject.bin").bytes;
-    assert!(
-        !identity_in("xl/vbaProject.bin", &project).is_empty()
-            && refused(&here, "xl/vbaProject.bin", &project).is_empty(),
-        "the allowance must have the fixture's own path to let through, and let it; \
-         once #65 has taken that path out, remove the allowance"
+fn the_shared_folders_belong_to_no_one_and_are_not_refused() {
+    let workspace = Workspace::new("hygiene-shared-folders");
+    // macOS's shared folder in UTF-16LE, as a VBA project records a
+    // reference path, and Windows's in single-byte text; then a home whose
+    // name only starts like either, which is somebody's.
+    let wide = utf16("/Users/Shared/Library/");
+    let project = format!(
+        "\0\0{wide}\0\0C:\\Users\\Public\\Documents\\\0\
+         /Users/Sharedwork/\0C:\\Users\\Publicity\\\0"
     );
-
-    // Four more paths in the same part, each one step outside the allowance:
-    // another path, another depth, another alignment, another reading.
-    let mut grown = project;
-    grown.resize(grown.len().next_multiple_of(2) + 2, 0);
-    let other = "/Users/example-user/Documents/".to_owned();
-    let nested = format!("/Users/example-user/nested{FORMS}");
-    let forms = format!("/Users/example-user{FORMS}");
-    for text in [&other, &nested] {
-        grown.extend(utf16(text));
-        grown.extend([0, 0]);
-    }
-    grown.push(0);
-    grown.extend(utf16(&forms));
-    grown.extend([0, 0, 0]);
-    grown.extend(forms.bytes());
-    grown.push(0);
-
-    let refused = refused(&here, "xl/vbaProject.bin", &grown);
-    let expected = [
-        format!("a path, {other}, as UTF-16LE"),
-        format!("a path, {nested}, as UTF-16LE"),
-        format!("a path, {forms}, as UTF-16LE at an odd offset"),
-        format!("a path, {forms}, as single-byte text"),
-    ];
-    for line in &expected {
-        assert!(
-            refused.contains(line),
-            "{line} must still be refused: {refused:?}"
-        );
-    }
-    assert_eq!(refused.len(), expected.len(), "{refused:?}");
-}
-
-#[test]
-fn the_allowance_does_not_follow_the_forms_path_into_another_package() {
-    let workspace = Workspace::new("hygiene-allowance-elsewhere");
-    // The same name in another directory: the allowance is for one package.
-    let copy = workspace.copy_of("macros.xlsm");
-    let refusal = refusal(&[copy]).expect("the same path elsewhere must be refused");
-    assert!(refusal.contains("macros.xlsm: xl/vbaProject.bin: a path, /Users/"));
-    assert!(refusal.contains("/Preferences/MSForms.exd, as UTF-16LE\n"));
+    let package = workspace
+        .like("built.xlsm", &fixture("macros.xlsm"))
+        .with_part("xl/vbaProject.bin", &project)
+        .written();
+    let refusal = refusal(&[package]).expect("a home under /Users/ must still be refused");
+    assert!(refusal.contains(
+        "built.xlsm: xl/vbaProject.bin: a path, /Users/Sharedwork/, as single-byte text"
+    ));
+    assert!(refusal.contains(
+        r"built.xlsm: xl/vbaProject.bin: a path, \Users\Publicity\, as single-byte text"
+    ));
+    assert!(!refusal.contains("/Users/Shared/"), "{refusal}");
+    assert!(!refusal.contains(r"\Users\Public\"), "{refusal}");
 }

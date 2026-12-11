@@ -301,5 +301,5 @@ The real-world packages the test suites run over, kept outside the repository.
 _Avoid_: fixtures, samples
 
 **Fixture**:
-A small synthetic package committed to the repository for tests that run anywhere.
-_Avoid_: corpus, sample
+A small package Excel saved, committed to the repository for tests that run anywhere; never re-saved, and edited only to take identity out.
+_Avoid_: corpus, sample, built package

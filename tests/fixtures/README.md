@@ -24,7 +24,7 @@ against.
 Saved with Excel 16.x — the first three on 2026-09-11, and
 `dated-row.xlsx` on 2026-09-13.
 
-## The one edit
+## The edits
 
 Excel stamps the saving user into `docProps/core.xml` (`dc:creator`,
 `cp:lastModifiedBy`) and the absolute path it saved to into
@@ -40,6 +40,19 @@ re-save and does not move the baseline; a future fixture avoids the need
 for it by clearing the author fields before saving, as `save-fixtures.sh`
 says.
 
+Excel for Mac records where it keeps the Microsoft Forms type library, a
+path under the saving user's home directory, in a VBA project's reference
+to it. `macros.xlsm` holds that path in two places in
+`xl/vbaProject.bin`: in UTF-16LE in the `_VBA_PROJECT` stream, and in the
+compressed `dir` stream, where every character of the home's name is a
+literal byte. On 2026-12-11 that name was overwritten in place in both
+with `Shared`, which has the same length, so the path now runs through
+macOS's shared folder, which is nobody's home. That is 18 bytes, 12 of
+which differ: no stream changed length and nothing was recompressed. The
+part was then compressed afresh under its entry's own flags, version and
+timestamp, and every other entry was copied raw, as in the first edit. That
+edit is not a re-save either and does not move the baseline.
+
 ## Checksums
 
 If one of these ever changes, a fixture was re-saved and the baseline
@@ -47,7 +60,7 @@ moved. That is a bug, not an update.
 
 ```
 ba3fd96d84945433f77bc9cbdb06a4e57e5cf63925eac42939446dca86320bf3 plain.xlsx
-ad889ab8ea3abd29855c255bd6e9f2156ed87f3f7cf2cf24f1b8ff158eedc767 macros.xlsm
+25f2e45b5e52de7826eb1dd3b6eb1227c61a40183a94b369eda596b86889294a macros.xlsm
 d91f56ac18ac05cc5dd39bf6ff2e291665e13ef408640e66df936a37d36d27ea feature.xlsx
 d9dabf4b978f4e6bf8e44d48b483294552a5151ede2678fe41fc7c5a86ce78e1 dated-row.xlsx
 ```

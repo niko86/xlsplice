@@ -6,3 +6,7 @@
 /staging
 /xlsplice-v*.tar.gz
 /xlsplice-v*.zip
+
+# What Python writes beside a script it runs, such as
+# `scripts/corpus-compare.py`.
+__pycache__/

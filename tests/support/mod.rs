@@ -15,8 +15,6 @@
 /// The corpus, and the fixed operation set every package in it is put
 /// through.
 pub mod corpus;
-/// A real Excel, for the one question the tool must not answer about itself.
-pub mod oracle;
 
 /// Spawning the tool: argv in, two streams and an exit code out.
 pub mod binary;

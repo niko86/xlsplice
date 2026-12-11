@@ -137,14 +137,16 @@ passes `--nocapture` so the counts the suite prints are visible. Underneath it
 is `cargo test --test oracle -- --ignored --test-threads=1`.
 
 On a machine with no Excel each case skips and says why;
-`XLSPLICE_ORACLE=require`, which the script exports, turns that skip into a
+`EXCEL_ORACLE=require`, which the script exports, turns that skip into a
 failure, for the machine the oracle is meant to run on. A case putting many
 packages in front of Excel says how many of them Excel answered about, because
 a skip is not a pass and a green run on its own does not tell you which it
 was. The verdict is read off the screen, so it needs
 Accessibility permission for the terminal the tests are started from — without
-it every case skips saying so — and `XLSPLICE_ORACLE_TRACE=1` prints what Excel
-was seen to do. See ADR-0006.
+it every case skips saying so — and `EXCEL_ORACLE_TRACE=1` prints what Excel
+was seen to do. The oracle itself is the
+[`excel-oracle`](https://github.com/niko86/excel-oracle) crate, a dev-dependency
+pinned by `rev`; its ADR-0001, once ADR-0006 here, says how it drives Excel.
 
 ## Origin
 

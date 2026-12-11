@@ -69,6 +69,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
+name = "excel-oracle"
+version = "0.1.0"
+source = "git+https://github.com/niko86/excel-oracle?rev=3fec2fa3f24b581a6712d12e30bf036bb0bc6045#3fec2fa3f24b581a6712d12e30bf036bb0bc6045"
+
+[[package]]
 name = "flate2"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -224,6 +229,7 @@ name = "xlsplice"
 version = "0.1.6"
 dependencies = [
  "clap",
+ "excel-oracle",
  "quick-xml",
  "roxmltree",
  "serde",

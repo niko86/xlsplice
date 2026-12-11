@@ -18,15 +18,15 @@
 # not its own. It does not take the screen: each package is opened behind
 # whatever is in front, nothing is typed, and dialogs are answered through
 # accessibility, so the machine stays usable for anything but Excel. See
-# ADR-0006.
+# ADR-0001 in the excel-oracle crate, which was ADR-0006 here.
 
 set -eu
 
 # A skip is a failure here. This is the machine the oracle is meant to run on,
 # so an oracle that cannot answer means the harness is broken rather than the
 # machine being the wrong one.
-XLSPLICE_ORACLE=require
-export XLSPLICE_ORACLE
+EXCEL_ORACLE=require
+export EXCEL_ORACLE
 
 case "${1-}" in
 -- | "") ;;
@@ -77,8 +77,8 @@ fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 log="$root/target/oracle/last-run.log"
 mkdir -p "$root/target/oracle"
-XLSPLICE_ORACLE_TRACE=1
-export XLSPLICE_ORACLE_TRACE
+EXCEL_ORACLE_TRACE=1
+export EXCEL_ORACLE_TRACE
 
 running() {
 	/usr/bin/pgrep -f 'MacOS/Microsoft Excel' >/dev/null 2>&1

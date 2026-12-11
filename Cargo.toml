@@ -39,3 +39,10 @@ roxmltree = "0.21.1"
 # the container, so no read holds a sheet whole. No feature is needed, since
 # every part is UTF-8. See ADR-0010.
 quick-xml = { version = "0.42.0", default-features = false }
+
+[dev-dependencies]
+# The oracle: a real Excel, asked whether what xlsplice wrote opens clean.
+# Pinned by `rev`, because the oracle's behaviour is part of what a verdict
+# means, so moving to a newer one is a change to review here. Its cases are
+# ignored, so CI only builds it. How it drives Excel is the crate's ADR-0001.
+excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "3fec2fa3f24b581a6712d12e30bf036bb0bc6045" }

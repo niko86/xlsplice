@@ -16,7 +16,7 @@ Single-context: one `CONTEXT.md` at the repo root plus `docs/adr/`. See `docs/ag
 
 ## Constraints
 
-- The test corpus is vendor material and lives outside this repository, in the directory named by `XLSPLICE_CORPUS`. Never commit a corpus file, and never copy one into the repository, not even under a gitignored path.
+- The test corpus is vendor material and lives outside this repository, in the directory named by `XLSPLICE_CORPUS`. Never commit a corpus file, and never copy one into the repository, not even under a gitignored path. To prove a change leaves output byte-identical over it, run `scripts/corpus-compare.py` rather than writing a comparison of your own; its header says how.
 - The reference implementation lives outside this repository, in the directory named by `XLSPLICE_REFERENCE`. Parts of it are licence-sensitive: open nothing there that is not plainly its own source, and never run anything against a production system.
 - This repository is public, so Actions minutes are free. CI is still one Linux `cargo test` job on push and pull request, because that is what the suite needs, not because of a billing limit; `release.yml` builds only when someone starts it by hand; the Excel oracle suite never runs in CI, because it drives a real Excel.
 - Read `CONTEXT.md` for vocabulary and `docs/adr/` for decisions before designing anything. The design record of 2026-09-11 is in `docs/research/`.

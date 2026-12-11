@@ -240,3 +240,180 @@ fn a_verb_that_fails_is_the_error_envelope_and_the_code_it_carries() {
         "under --json the envelope is the whole of it"
     );
 }
+
+/// Every object a payload holds writes its keys in alphabetical order, the
+/// envelope's own two leading keys aside. That is the order they have
+/// always come out in: until #77 every payload went through
+/// `serde_json::Value`, whose objects are sorted maps, and since then each
+/// payload type declares its fields in that order by hand. A field added out
+/// of place would move bytes of every caller's output without a word, so
+/// every reading verb, a write's answer and the two sentence answers are
+/// read here over every fixture, with the order of each object's keys kept
+/// as written.
+#[test]
+fn every_object_in_every_payload_writes_its_keys_in_alphabetical_order() {
+    let mut read = 0;
+    for name in [
+        "plain.xlsx",
+        "macros.xlsm",
+        "feature.xlsx",
+        "dated-row.xlsx",
+    ] {
+        let package = support::workspace::copy_of("key-order", name);
+        let sheets: Vec<String> =
+            envelope(&under_json(verb::sheets(&package, &Trace::Off)))["sheets"]
+                .as_array()
+                .expect("sheets")
+                .iter()
+                .filter(|sheet| sheet["kind"] == "worksheet")
+                .map(|sheet| sheet["name"].as_str().expect("a name").to_owned())
+                .collect();
+        let cells = envelope(&under_json(verb::cells(&package, &sheets, &Trace::Off)));
+        let addresses: Vec<String> = cells["sheets"]
+            .as_array()
+            .expect("sheets")
+            .iter()
+            .flat_map(|block| block["cells"].as_array().expect("cells").iter())
+            .map(|cell| cell["address"].as_str().expect("an address").to_owned())
+            .collect();
+        let filter = xlsplice::cells::Filter {
+            formulas: true,
+            strings: true,
+            areas: Vec::new(),
+        };
+        let outcomes = [
+            verb::sheets(&package, &Trace::Off),
+            verb::names(&package, &Trace::Off),
+            verb::cells(&package, &sheets, &Trace::Off),
+            verb::cells_in(&package, &sheets, &filter, true, &Trace::Off),
+            verb::get_in(&package, &addresses, true, &Trace::Off),
+            verb::get_in(&package, &addresses, false, &Trace::Off),
+            verb::merged(&package, &sheets, &Trace::Off),
+            verb::validations(&package, &sheets, &Trace::Off),
+            verb::formulas(&package, &sheets, &Trace::Off),
+            verb::props(&package, &Trace::Off),
+            verb::calc(&package, false, &Destination::InPlace, false, &Trace::Off),
+            verb::difference(&package, &package, false, &Trace::Off),
+            verb::set(
+                &package,
+                &addresses[0],
+                WriteType::Number,
+                "7",
+                true,
+                &Destination::InPlace,
+                true,
+                &Trace::Off,
+            ),
+            answer::version(),
+            answer::topic(xlsplice::help::Topic::ALL[0]),
+        ];
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let out = under_json(outcome);
+            assert_eq!(out.exit, 0, "{name}, answer {index}: {}", out.stdout);
+            assert_eq!(
+                unsorted(&out.stdout),
+                Vec::<String>::new(),
+                "{name}, answer {index}"
+            );
+            read += 1;
+        }
+    }
+    assert_eq!(read, 4 * 15, "every answer of every fixture was read");
+}
+
+/// The path of every object in the envelope `json` whose keys are out of
+/// alphabetical order, with its keys as written. The envelope's own `ok` and
+/// `schema_version` lead it by design, so its first two keys are left out.
+fn unsorted(json: &str) -> Vec<String> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct Walk<'a> {
+        path: String,
+        found: &'a mut Vec<String>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Walk<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Walk<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("any JSON")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let Walk { path, found } = self;
+            let mut index = 0;
+            while seq
+                .next_element_seed(Walk {
+                    path: format!("{path}[{index}]"),
+                    found: &mut *found,
+                })?
+                .is_some()
+            {
+                index += 1;
+            }
+            Ok(())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let Walk { path, found } = self;
+            let mut keys = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                map.next_value_seed(Walk {
+                    path: format!("{path}.{key}"),
+                    found: &mut *found,
+                })?;
+                keys.push(key);
+            }
+            let ordered = match path.is_empty() {
+                true => keys.get(2..).unwrap_or_default(),
+                false => &keys[..],
+            };
+            if !ordered.is_sorted() {
+                found.push(format!("{path}: {keys:?}"));
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    Walk {
+        path: String::new(),
+        found: &mut found,
+    }
+    .deserialize(&mut deserializer)
+    .expect("one JSON document");
+    found
+}

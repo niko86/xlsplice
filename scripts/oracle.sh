@@ -88,11 +88,15 @@ running && before=yes || before=no
 # `--nocapture` because the counts the suite prints — how many packages Excel
 # actually saw — are the difference between a case that passed and a case that
 # ran, and libtest hides them otherwise. The exit status is carried out of the
-# pipe through a file, because a POSIX shell has no pipefail.
+# pipe through a file, because a POSIX shell has no pipefail. It is caught
+# with `||`, because under `set -e` a failing run would otherwise end the
+# group before the status was written, and the script with it, before it
+# could say an Excel was left behind or where the log is.
 status_file="$root/target/oracle/.status"
 {
-	cargo test --test oracle -- --ignored --test-threads=1 --nocapture "$@" 2>&1
-	echo $? >"$status_file"
+	status=0
+	cargo test --test oracle -- --ignored --test-threads=1 --nocapture "$@" 2>&1 || status=$?
+	echo "$status" >"$status_file"
 } | tee "$log"
 status=$(cat "$status_file")
 rm -f "$status_file"

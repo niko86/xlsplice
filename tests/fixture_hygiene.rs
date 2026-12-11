@@ -181,9 +181,11 @@ fn readings(bytes: &[u8]) -> [(&'static str, String); 3] {
     };
     let wide = |offset: usize| -> String {
         bytes[offset.min(bytes.len())..]
-            .chunks_exact(2)
-            .map(|pair| match pair[1] {
-                0 => narrow(pair[0]),
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[low, high]| match high {
+                0 => narrow(low),
                 _ => '\0',
             })
             .collect()

@@ -531,22 +531,27 @@ pub fn read_sheets<R: Read + Seek>(
         .map(|sheet| resolve_sheet(package, &rels, workbook, sheet))
         .collect::<Result<_>>()?;
 
+    // Each part is walked once, however many of the sheets named use it,
+    // and each sheet named knows which of the parts walked is its own.
     let mut distinct: Vec<String> = Vec::new();
+    let mut slots: Vec<usize> = Vec::with_capacity(resolved.len());
     for (_, part) in &resolved {
-        if !distinct.contains(part) {
-            distinct.push(part.clone());
-        }
+        let slot = match distinct.iter().position(|seen| seen == part) {
+            Some(slot) => slot,
+            None => {
+                distinct.push(part.clone());
+                distinct.len() - 1
+            }
+        };
+        slots.push(slot);
     }
     let readings = distinct
-        .iter()
-        .map(|part| (part.clone(), Occupied::new(filter, r1c1)))
-        .collect();
-    let read = walk::read(package, readings)?;
-    let held: Vec<ReadPart> = distinct
         .into_iter()
-        .zip(read)
-        .map(|(part, (kept, extent, protected))| ReadPart {
-            part: part.clone(),
+        .map(|part| (part, Occupied::new(filter, r1c1)))
+        .collect();
+    let mut held: Vec<ReadPart> = walk::read(package, readings)?
+        .into_iter()
+        .map(|(kept, extent, protected)| ReadPart {
             kept,
             extent,
             protected,
@@ -555,48 +560,99 @@ pub fn read_sheets<R: Read + Seek>(
 
     let wanted = held
         .iter()
-        .flat_map(|read| &read.kept)
+        .flat_map(|read| read.kept.iter())
         .any(|(_, cell)| cell.kind == StoredType::Shared);
     let strings = match wanted {
         true => SharedStrings::read(package, &rels)?,
         false => SharedStrings::default(),
     };
     let styles = Styles::read(package, &rels)?;
-    resolved
-        .into_iter()
-        .map(|(sheet, part)| {
-            let (kept, extent, protected) = held
-                .iter()
-                .find(|read| read.part == part)
-                .map(|read| (read.kept.as_slice(), read.extent.clone(), read.protected))
-                .unwrap_or_default();
-            let cells = kept
-                .iter()
-                .map(|(cell, stored)| {
-                    let address = Address {
-                        sheet: sheet.clone(),
-                        cell: *cell,
-                    };
-                    read_cell(&strings, &styles, address, Held::Cell(stored.clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(SheetReport {
-                extent,
-                sheet,
-                cells,
-                protected,
-            })
-        })
-        .collect()
+    let mut reports = Vec::with_capacity(resolved.len());
+    for (index, ((sheet, _), &slot)) in resolved.into_iter().zip(&slots).enumerate() {
+        let read = &mut held[slot];
+        let mut cells = Vec::with_capacity(read.kept.len());
+        let mut answer_cell = |cell: Cell, stored: Stored| -> Result<()> {
+            let address = Address {
+                sheet: sheet.clone(),
+                cell,
+            };
+            cells.push(read_cell(&strings, &styles, address, Held::Cell(stored))?);
+            Ok(())
+        };
+        // The last sheet to use a part takes its cells, each chunk given up
+        // once its cells are made, so that at most one chunk's cells are
+        // held twice at once; a sheet using the part before then copies.
+        match slots[index + 1..].contains(&slot) {
+            true => {
+                for (cell, stored) in read.kept.iter() {
+                    answer_cell(*cell, stored.clone())?;
+                }
+            }
+            false => {
+                for (cell, stored) in std::mem::take(&mut read.kept).into_cells() {
+                    answer_cell(cell, stored)?;
+                }
+            }
+        }
+        reports.push(SheetReport {
+            sheet,
+            extent: read.extent.clone(),
+            protected: read.protected,
+            cells,
+        });
+    }
+    Ok(reports)
 }
 
 /// One worksheet part `cells` has read: the occupied cells the filter kept,
 /// the extent of all of them, and whether it protects its sheet.
 struct ReadPart {
-    part: String,
-    kept: Vec<(Cell, Stored)>,
+    kept: Kept,
     extent: Option<String>,
     protected: bool,
+}
+
+/// The cells a walk kept of one part, in part order, in chunks of [`CHUNK`]
+/// rather than one list, so that the answer made of them can give them up a
+/// chunk at a time instead of holding every one of them twice (#81).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Kept {
+    chunks: Vec<Vec<(Cell, Stored)>>,
+}
+
+/// Cells to a chunk of [`Kept`]: few enough that a chunk is a small part of
+/// a large answer, many enough that the list of chunks is a small part of a
+/// chunk.
+const CHUNK: usize = 4_096;
+
+impl Kept {
+    /// Keep one more cell, after every cell kept so far.
+    fn push(&mut self, cell: Cell, stored: Stored) {
+        match self.chunks.last_mut() {
+            Some(chunk) if chunk.len() < CHUNK => chunk.push((cell, stored)),
+            _ => {
+                let mut chunk = Vec::with_capacity(CHUNK);
+                chunk.push((cell, stored));
+                self.chunks.push(chunk);
+            }
+        }
+    }
+
+    /// The number of cells kept.
+    fn len(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+
+    /// The cells kept, in the order they were kept.
+    fn iter(&self) -> impl Iterator<Item = &(Cell, Stored)> {
+        self.chunks.iter().flatten()
+    }
+
+    /// The cells kept, in the order they were kept, each chunk dropped as
+    /// soon as its last cell is taken.
+    fn into_cells(self) -> impl Iterator<Item = (Cell, Stored)> {
+        self.chunks.into_iter().flatten()
+    }
 }
 
 /// What `cells` keeps of one worksheet part as it is walked: the occupied
@@ -607,7 +663,7 @@ struct Occupied<'f> {
     filter: &'f Filter,
     number: u32,
     column: u32,
-    kept: Vec<(Cell, Stored)>,
+    kept: Kept,
     extent: Extent,
     /// The R1C1 forms of the shared formulas passed, where the read asked
     /// for R1C1 forms.
@@ -620,7 +676,7 @@ impl<'f> Occupied<'f> {
             filter,
             number: 0,
             column: 0,
-            kept: Vec::new(),
+            kept: Kept::default(),
             extent: Extent::default(),
             forms: r1c1.then(Forms::default),
         }
@@ -639,7 +695,7 @@ impl<'f> Occupied<'f> {
             formula.r1c1 = forms.of(formula, cell);
         }
         if keeps {
-            self.kept.push((cell, stored));
+            self.kept.push(cell, stored);
         }
     }
 }
@@ -668,7 +724,7 @@ impl Visit for Occupied<'_> {
 
 impl Reading for Occupied<'_> {
     /// The kept cells, the extent, and whether the sheet is protected.
-    type Out = (Vec<(Cell, Stored)>, Option<String>, bool);
+    type Out = (Kept, Option<String>, bool);
 
     fn finish(self, envelope: &Document) -> Result<Self::Out> {
         let protected = worksheet::sheet_protected(envelope)?;

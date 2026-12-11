@@ -457,6 +457,51 @@ fn ranges_apply_to_every_sheet_named() {
     assert_eq!(addresses(&body["sheets"][1]), ["Notes!A5"]);
 }
 
+/// One part named twice, here under two spellings, is answered in full both
+/// times, however many cells the filter keeps: the second sheet's cells are
+/// not left to whatever the first one's making used up (#81). The row is
+/// long enough that the walk keeps its cells in several pieces.
+#[test]
+fn one_part_named_twice_under_a_filter_answers_both_sheets_in_full() {
+    let workspace = Workspace::new("named-twice");
+    let mut row = String::new();
+    for index in 0..4_000 {
+        for piece in 0..3 {
+            row.push_str(&format!(
+                r#"<c t="inlineStr"><is><t>s{}</t></is></c>"#,
+                index * 3 + piece
+            ));
+        }
+        row.push_str("<c><v>1</v></c>");
+    }
+    let package = workspace.sheet_package("named-twice.xlsx", "", &row);
+    let strings = filter(false, true, &[]);
+
+    let body = cells_kept(&package, &["Inputs", "inputs"], &strings);
+
+    let blocks = body["sheets"].as_array().expect("sheets is a list");
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        assert_eq!(block["sheet"], json!("Inputs"));
+        assert_eq!(block["extent"], json!("A1:WQJ1"));
+        let values: Vec<&str> = block["cells"]
+            .as_array()
+            .expect("cells is a list")
+            .iter()
+            .map(|cell| cell["value"].as_str().expect("a string"))
+            .collect();
+        assert_eq!(values.len(), 12_000);
+        assert_eq!(values[0], "s0");
+        assert_eq!(values[4_096], "s4096");
+        assert_eq!(values[11_999], "s11999");
+    }
+    assert_eq!(blocks[0], blocks[1]);
+    assert_eq!(
+        blocks[0],
+        cells_kept(&package, &["Inputs"], &strings)["sheets"][0]
+    );
+}
+
 /// A filtered answer still says how far the sheet goes, and whether it is
 /// protected: both are facts about the sheet, not about the rows kept.
 #[test]

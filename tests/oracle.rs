@@ -23,8 +23,12 @@
 //! the line above because that line is the one that is right on both.
 //!
 //! On a machine with no Excel, or an operating system with no backend, they
-//! skip and say so. `XLSPLICE_ORACLE=require` turns a skip into a failure,
+//! skip and say so. `EXCEL_ORACLE=require` turns a skip into a failure,
 //! for the machine where the oracle is meant to run.
+//!
+//! The oracle itself is the `excel-oracle` crate, which holds how Excel is
+//! driven and the tests of its policy that need no Excel. What is here is
+//! what xlsplice puts in front of it.
 //!
 //! ## What is put in front of Excel
 //!
@@ -69,13 +73,11 @@ mod support;
 
 use std::path::Path;
 
+use excel_oracle::{Protection, Verdict, asked, asked_protection};
 use support::container::{SHEET1, WORKBOOK, part_text, parts};
 use support::corpus;
 use support::library::op;
 use support::library::{envelope, under_json};
-use support::oracle::{
-    Protection, Verdict, Where, asked, asked_protection, decided, opened_by, protections, requires,
-};
 use support::workspace::{PROTECTION_SPELLINGS, Workspace, built, copy_of, fixture};
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
@@ -957,51 +959,6 @@ impl Opened {
     }
 }
 
-/// The skip is a behaviour, not an accident, so it is asserted rather than
-/// left to be noticed. A machine with no Excel is simulated by pointing the
-/// oracle where Excel is not — an application bundle that is not there on a
-/// Mac, a program id nothing answers to on Windows — so the backend's real
-/// absence check is what runs, rather than a flag telling it to pretend.
-/// Nothing is launched either way, so this one runs in an ordinary build.
-#[test]
-fn a_machine_without_excel_answers_unavailable_rather_than_guessing() {
-    let path = copy_of("oracle-absent", "plain.xlsx");
-
-    let said = opened_by(&Where::nowhere(), &path);
-
-    let Verdict::Unavailable(why) = said else {
-        panic!("there is no Excel there, so there is no verdict to be had")
-    };
-    assert!(
-        why.contains("not installed") || why.contains("no oracle backend"),
-        "the reason must say which of the two it is: {why}"
-    );
-}
-
-#[test]
-fn no_oracle_is_a_skip_that_says_why_rather_than_a_failure() {
-    let nothing = Verdict::Unavailable("Excel is not installed".to_owned());
-
-    assert_eq!(decided(nothing, false), None, "absence is not a failure");
-    assert_eq!(
-        decided(Verdict::Clean, false),
-        Some(Verdict::Clean),
-        "an answer is passed through whatever the policy is"
-    );
-}
-
-/// The other half: on the machine the oracle is meant to run on, a skip means
-/// the harness has broken rather than the machine being the wrong one, and
-/// the environment says so.
-#[test]
-#[should_panic(expected = "the oracle could not answer")]
-fn requiring_an_oracle_turns_absence_into_a_failure() {
-    decided(
-        Verdict::Unavailable("Excel is not installed".to_owned()),
-        true,
-    );
-}
-
 /// #61: what Excel itself makes of each way a cell's protection can be
 /// spelled, against what `cells` and `get` report by #55's rule. The corpus
 /// cannot settle it: no format there pairs `applyProtection="0"` with a
@@ -1015,52 +972,6 @@ fn excel_reads_every_spelling_of_protection_as_cells_does() {
     });
 
     assert_protection_as_excel_reads_it(&package);
-}
-
-/// What a backend prints about protection is one line a cell, the cell and
-/// then whether it is locked and whether its formula is hidden. The Mac says
-/// `true` and Windows says `True`, and both are the same answer. The cells
-/// come back in the order they were asked about, whatever order the lines
-/// are in, and a cell the backend said nothing about is no answer rather than
-/// a guess.
-#[test]
-fn a_backends_lines_about_protection_are_read_one_cell_each_in_the_order_asked() {
-    let read = protections("B1 True False\nA1 false true\n", &["A1", "B1"]);
-
-    assert_eq!(
-        read,
-        Ok(vec![
-            Protection {
-                locked: false,
-                hidden: true
-            },
-            Protection {
-                locked: true,
-                hidden: false
-            },
-        ])
-    );
-    let silent = protections("A1 false true\n", &["A1", "C1"]);
-    assert!(
-        silent.is_err_and(|why| why.contains("C1")),
-        "a cell left out is named"
-    );
-    let garbled = protections("A1 maybe true\n", &["A1"]);
-    assert!(
-        garbled.is_err_and(|why| why.contains("maybe")),
-        "what it said is shown"
-    );
-}
-
-#[test]
-fn only_require_requires_an_oracle() {
-    assert!(requires(Some("require")));
-    assert!(!requires(Some("skip")));
-    assert!(!requires(Some("")));
-    assert!(
-        !requires(None),
-        "unset is the ordinary machine, which skips"
-    );
 }
 
 /// The `--ignored` gate is what keeps Excel out of an ordinary build, so it is

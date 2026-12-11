@@ -40,6 +40,7 @@ import argparse
 import json
 import os
 import pty
+import select
 import subprocess
 import sys
 import tty
@@ -91,20 +92,36 @@ def on_a_terminal(binary, args):
     process = subprocess.Popen(
         [str(binary), *args], stdin=subprocess.DEVNULL, stdout=follower, stderr=subprocess.PIPE
     )
-    os.close(follower)
-    chunks = []
-    while True:
-        try:
-            chunk = os.read(leader, 65536)
-        except OSError:
-            break
-        if not chunk:
-            break
-        chunks.append(chunk)
-    stderr = process.stderr.read()
-    code = process.wait()
-    os.close(leader)
-    return code, b"".join(chunks), stderr
+    # Our copy of the follower stays open until the child has exited: if the
+    # child closes the last one before the leader is read, macOS drops what
+    # it wrote, and on 2026-12-11 that emptied up to 20 terminal runs in 600 (#85).
+    errors = process.stderr.fileno()
+    written = {leader: [], errors: []}
+    reading = set(written)
+
+    def read_what_is_ready(timeout):
+        ready = select.select(list(reading), [], [], timeout)[0]
+        for fd in ready:
+            chunk = os.read(fd, 65536)
+            if chunk:
+                written[fd].append(chunk)
+            else:
+                reading.discard(fd)
+        return ready
+
+    try:
+        while process.poll() is None:
+            read_what_is_ready(0.01)
+        # The child is gone and all it wrote is queued: take what is there,
+        # without waiting on anything it may have left holding either end.
+        while reading and read_what_is_ready(0):
+            pass
+    finally:
+        os.close(follower)
+        os.close(leader)
+        process.stderr.close()
+        process.wait()
+    return process.returncode, b"".join(written[leader]), b"".join(written[errors])
 
 
 def packages(dirs):

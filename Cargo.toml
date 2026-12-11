@@ -46,3 +46,8 @@ quick-xml = { version = "0.42.0", default-features = false }
 # means, so moving to a newer one is a change to review here. Its cases are
 # ignored, so CI only builds it. How it drives Excel is the crate's ADR-0001.
 excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "3fec2fa3f24b581a6712d12e30bf036bb0bc6045" }
+# The VBA reader: the fixture hygiene check reads each committed VBA project's
+# compressed streams through it, because compression can split a string that
+# only decompressing makes whole again. Pinned by `rev`, as the oracle is.
+# Tests only: xlsplice itself reads no VBA. See #87.
+vbasplice = { git = "https://github.com/niko86/vbasplice", rev = "6a0b8c2737e9f90f9ad7a2a544ece14bb805cb2b" }

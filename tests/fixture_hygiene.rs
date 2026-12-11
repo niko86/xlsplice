@@ -20,10 +20,13 @@
 //!
 //! Every part is read as bytes, once as single-byte text and once as UTF-16LE
 //! at both alignments, because a VBA project's `dir` stream records reference
-//! paths in both. What is not seen: most streams of a VBA project are
-//! MS-OVBA-compressed, and compression can split a string so that no run of
-//! its bytes is left whole. Reading the decompressed streams is not this
-//! check's job.
+//! paths in both. That is not enough for a VBA project: its `dir` stream and
+//! each module's source are MS-OVBA-compressed, and compression can split a
+//! string so that no run of its bytes is left whole. So a package's VBA
+//! project is also opened through vbasplice, and its `dir` and every module's
+//! source are read decompressed, the same three ways and under the same
+//! rules (#87). A project vbasplice cannot read is refused, since what is
+//! not read is not checked.
 
 mod support;
 
@@ -75,6 +78,9 @@ fn refusal(packages: &[PathBuf]) -> Option<String> {
                 lines.push(format!("  {shown}: {}: {what}", part.path));
             }
         }
+        for (place, what) in identity_decompressed(package) {
+            lines.push(format!("  {shown}: {place}: {what}"));
+        }
     }
     (!lines.is_empty()).then(|| {
         format!(
@@ -82,6 +88,45 @@ fn refusal(packages: &[PathBuf]) -> Option<String> {
             lines.join("\n")
         )
     })
+}
+
+/// What the package's VBA project names once decompressed, one finding each
+/// with the part it is in: its `dir` stream and every module's source, each
+/// read as a part's raw bytes are. A package without a VBA project gives
+/// nothing. One whose project vbasplice cannot read gives that as a finding,
+/// because a project that passed unread would pass unchecked.
+fn identity_decompressed(package: &Path) -> Vec<(String, String)> {
+    let bytes = fs::read(package)
+        .unwrap_or_else(|err| panic!("{} must be readable: {err}", package.display()));
+    let streams = vbasplice::open(&bytes).and_then(|opened| {
+        let vbasplice::Opened::VbaProject(mut project) = opened else {
+            return Ok(None);
+        };
+        let dir = project.stream("VBA/dir")?;
+        let mut streams = vec![("dir".to_owned(), vbasplice::compression::decompress(&dir)?)];
+        for module in project.modules()?.iter() {
+            let stream = format!("module {}", module.stream_name());
+            streams.push((stream, project.source(module)?));
+        }
+        let part = project.part().unwrap_or("the VBA project").to_owned();
+        Ok(Some((part, streams)))
+    });
+    match streams {
+        Ok(None) => Vec::new(),
+        Ok(Some((part, streams))) => streams
+            .iter()
+            .flat_map(|(stream, bytes)| {
+                let part = &part;
+                identity_in(stream, bytes)
+                    .into_iter()
+                    .map(move |what| (part.clone(), format!("{stream}, decompressed: {what}")))
+            })
+            .collect(),
+        Err(err) => vec![(
+            "the VBA project".to_owned(),
+            format!("vbasplice cannot read it, so it is unchecked: {err}"),
+        )],
+    }
 }
 
 /// What in one part names somebody, one finding each.
@@ -305,4 +350,121 @@ fn the_shared_folders_belong_to_no_one_and_are_not_refused() {
     ));
     assert!(!refusal.contains("/Users/Shared/"), "{refusal}");
     assert!(!refusal.contains(r"\Users\Public\"), "{refusal}");
+}
+
+/// `macros.xlsm`'s VBA project, and the raw bytes of its stream at `path`.
+fn macros_project(path: &str) -> (Vec<u8>, Vec<u8>) {
+    let project = support::container::part(&fixture("macros.xlsm"), "xl/vbaProject.bin").bytes;
+    let vbasplice::Opened::VbaProject(mut opened) =
+        vbasplice::open(&project).expect("macros.xlsm's VBA project must open")
+    else {
+        panic!("a compound file on its own opens to a VBA project or fails");
+    };
+    let stream = opened
+        .stream(path)
+        .unwrap_or_else(|err| panic!("macros.xlsm's VBA project must hold {path}: {err}"));
+    (project, stream)
+}
+
+/// `macros.xlsm` with `was`, which must occur once in its VBA project and
+/// inside `stream`, overwritten in place by `now`, built in `workspace`. Its
+/// raw bytes must not name anyone: what it hides, only decompressing shows.
+fn macros_with(
+    workspace: &Workspace,
+    (project, stream): (Vec<u8>, Vec<u8>),
+    was: &[u8],
+    now: &[u8],
+) -> PathBuf {
+    let found = |bytes: &[u8]| {
+        bytes
+            .windows(was.len())
+            .enumerate()
+            .filter(|(_, window)| *window == was)
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(was.len(), now.len(), "an edit in place keeps the length");
+    assert_eq!(found(&stream).len(), 1, "the stream must hold the run once");
+    let [at] = found(&project)[..] else {
+        panic!("the VBA project must hold the run once, so it is the stream's");
+    };
+    let mut project = project;
+    project[at..at + now.len()].copy_from_slice(now);
+    let package = workspace
+        .like("built.xlsm", &fixture("macros.xlsm"))
+        .with_bytes("xl/vbaProject.bin", &project)
+        .written();
+    for part in parts(&package) {
+        assert_eq!(
+            identity_in(&part.path, &part.bytes),
+            Vec::<String>::new(),
+            "{}'s raw bytes must pass, or this tests the raw reading",
+            part.path
+        );
+    }
+    package
+}
+
+#[test]
+fn a_home_directory_only_the_decompressed_dir_stream_shows_is_refused() {
+    let workspace = Workspace::new("hygiene-compressed-dir");
+    // `dir` records the Forms library under /Users/Shared/, each letter of
+    // `Shared` a literal byte but with a flag byte between the fifth and
+    // the sixth. Another name there is a home, split where no raw reading
+    // joins it; the plain UTF-16LE copy in `_VBA_PROJECT` stays shared.
+    let (project, dir) = macros_project("VBA/dir");
+    let at = dir
+        .windows(7)
+        .position(|run| run.starts_with(b"Share") && run[6] == b'd')
+        .expect("dir must hold Shared as literal bytes");
+    let flag = dir[at + 5];
+    let was = [b"Share".as_slice(), &[flag], b"d"].concat();
+    let now = [b"sampl".as_slice(), &[flag], b"e"].concat();
+    let package = macros_with(&workspace, (project, dir), &was, &now);
+    let refusal = refusal(&[package]).expect("a home in the decompressed dir must be refused");
+    assert!(
+        refusal.contains(
+            "built.xlsm: xl/vbaProject.bin: dir, decompressed: a path, /Users/sample/Library/\
+             Containers/com.microsoft.Excel/Data/Library/Preferences/MSForms.exd, \
+             as single-byte text"
+        ),
+        "{refusal}"
+    );
+    assert!(refusal.ends_with(INSTEAD));
+}
+
+#[test]
+fn a_home_directory_in_a_compressed_module_source_is_refused() {
+    let workspace = Workspace::new("hygiene-compressed-module");
+    // Module1's source opens `Attribute VB_Name = "Module1"`, its first
+    // sixteen bytes literal, in two runs of eight with a flag byte ahead of
+    // each. A path written over them is split by the second flag byte.
+    let (project, module) = macros_project("VBA/Module1");
+    let was = b"\0Attribut\0e VB_Nam\0e = \"Mod";
+    let now = b"\0' /Users\0/sample\"\0e = \"Mod";
+    let package = macros_with(&workspace, (project, module), was, now);
+    let refusal = refusal(&[package]).expect("a home in a module's source must be refused");
+    assert!(
+        refusal.contains(
+            "built.xlsm: xl/vbaProject.bin: module Module1, decompressed: a path, \
+             /Users/sample, as single-byte text"
+        ),
+        "{refusal}"
+    );
+    assert!(refusal.ends_with(INSTEAD));
+}
+
+#[test]
+fn a_vba_project_vbasplice_cannot_read_is_refused_unread() {
+    let workspace = Workspace::new("hygiene-unreadable-project");
+    let package = workspace
+        .like("built.xlsm", &fixture("macros.xlsm"))
+        .with_part("xl/vbaProject.bin", "not a compound file")
+        .written();
+    let refusal = refusal(&[package]).expect("a project nothing can read must not pass");
+    assert!(
+        refusal.contains("built.xlsm: the VBA project: vbasplice cannot read it"),
+        "{refusal}"
+    );
+    assert!(refusal.ends_with(INSTEAD));
 }

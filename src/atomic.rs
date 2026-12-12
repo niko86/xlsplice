@@ -7,6 +7,11 @@
 //! the file that was asked for. That is what lets every non-zero exit promise
 //! nothing was written.
 //!
+//! A rename publishes a new file, so the file's mode is this module's to
+//! carry as well: on unix the published file has the permission bits the
+//! destination had, or those of the file it was made from, and the temporary
+//! file is never open to anyone the published one is not (#95).
+//!
 //! Beside the destination rather than in a system temporary directory,
 //! because a rename across filesystems is a copy and a copy is not atomic.
 //!
@@ -74,24 +79,99 @@ impl Drop for Temporary {
     }
 }
 
+/// The permission bits of the file at `path`, or `None` where there is no
+/// such file. Only the nine ordinary bits: setuid, setgid and sticky are not a
+/// write's to hand on.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> std::io::Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.permissions().mode() & 0o777)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The mode the file published at `destination` is to have: the one the file
+/// there has now, or `like`'s where there is none. One of the two must be
+/// readable for its mode, or there is nothing to say how wide the new file
+/// may be, and the write fails rather than guess.
+#[cfg(unix)]
+fn mode_to_give(destination: &Path, like: &Path) -> Result<u32> {
+    let cannot_read = |path: &Path, reason: String| {
+        Error::internal(format!(
+            "cannot read the mode of {}: {reason}. Nothing was written.",
+            path.display()
+        ))
+    };
+    if let Some(mode) =
+        mode_of(destination).map_err(|err| cannot_read(destination, err.to_string()))?
+    {
+        return Ok(mode);
+    }
+    mode_of(like)
+        .map_err(|err| cannot_read(like, err.to_string()))?
+        .ok_or_else(|| cannot_read(like, "there is no such file".to_owned()))
+}
+
+impl Temporary {
+    /// Create the file, for its owner alone.
+    ///
+    /// Whatever mode it is to end with, it starts as narrow as a file gets:
+    /// the bytes are in it before the rename, and nobody the destination
+    /// keeps out may read them there first (#95).
+    fn create(&self) -> std::io::Result<File> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&self.path)
+    }
+}
+
 /// Put `bytes` at `destination`, replacing whatever was there.
+///
+/// On unix the file keeps the permission bits `destination` had, and where
+/// there was no file there it takes those of `like`: the file these bytes were
+/// made from, which is the destination itself for a write in place. A rename
+/// publishes a new file, and a new file left to the umask would be readable
+/// by everyone where the old one, or the one it was made from, was not (#95).
+/// Elsewhere `like` is not consulted.
 ///
 /// A failure anywhere leaves the destination as it was and takes the
 /// temporary file with it.
-pub fn replace(destination: &Path, bytes: &[u8]) -> Result<()> {
+pub fn replace(destination: &Path, bytes: &[u8], like: &Path) -> Result<()> {
+    let cannot_write = |err: std::io::Error| {
+        Error::internal(format!(
+            "cannot write beside {}: {err}. Nothing was written.",
+            destination.display()
+        ))
+    };
+    #[cfg(unix)]
+    let mode = mode_to_give(destination, like)?;
+    #[cfg(not(unix))]
+    let _ = like;
     let temporary = Temporary::beside(destination);
-    let written = File::create(&temporary.path).and_then(|mut file| {
+    let written = temporary.create().and_then(|mut file| {
+        // The mode goes on before the bytes go in, and on the handle rather
+        // than the name, so the file is never wider than it will end up. A
+        // mode that cannot be set fails the write: a wider file is not
+        // published in its place.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(bytes)?;
         // Flushed before the rename, so that the file the rename publishes is
         // the whole of it.
         file.sync_all()
     });
-    written.map_err(|err| {
-        Error::internal(format!(
-            "cannot write beside {}: {err}. Nothing was written.",
-            destination.display()
-        ))
-    })?;
+    written.map_err(cannot_write)?;
     temporary.rename_to(destination).map_err(|err| {
         Error::internal(format!(
             "cannot replace {}: {err}. Nothing was written.",
@@ -115,6 +195,13 @@ mod tests {
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("a test must be able to write a directory");
             Dir(path)
+        }
+
+        /// A file for a destination that is not there yet to be made like.
+        fn source(&self) -> PathBuf {
+            let path = self.0.join("source.xlsx");
+            fs::write(&path, b"what the bytes were made from").expect("a source file");
+            path
         }
 
         /// What is in the directory, sorted.
@@ -144,14 +231,15 @@ mod tests {
     fn the_bytes_arrive_and_nothing_else_is_left_lying_about() {
         let dir = Dir::new("arrive");
         let destination = dir.0.join("book.xlsx");
+        let source = dir.source();
 
-        replace(&destination, b"one").expect("the bytes must land");
+        replace(&destination, b"one", &source).expect("the bytes must land");
 
         assert_eq!(
             fs::read(&destination).expect("the file must be there"),
             b"one"
         );
-        assert_eq!(dir.listing(), ["book.xlsx"]);
+        assert_eq!(dir.listing(), ["book.xlsx", "source.xlsx"]);
     }
 
     #[test]
@@ -160,7 +248,7 @@ mod tests {
         let destination = dir.0.join("book.xlsx");
         fs::write(&destination, b"the old and rather longer contents").expect("a file to replace");
 
-        replace(&destination, b"new").expect("the bytes must land");
+        replace(&destination, b"new", &destination).expect("the bytes must land");
 
         assert_eq!(
             fs::read(&destination).expect("the file must be there"),
@@ -174,11 +262,13 @@ mod tests {
         let dir = Dir::new("unwritable");
         let nowhere = dir.0.join("no-such-directory").join("book.xlsx");
 
-        let err = replace(&nowhere, b"one").expect_err("there is nowhere to write");
+        let source = dir.source();
+
+        let err = replace(&nowhere, b"one", &source).expect_err("there is nowhere to write");
 
         assert_eq!(err.code(), ErrorCode::Internal);
         assert!(err.message().contains("Nothing was written"), "{err}");
-        assert!(dir.listing().is_empty(), "{:?}", dir.listing());
+        assert_eq!(dir.listing(), ["source.xlsx"]);
     }
 
     #[test]
@@ -190,7 +280,8 @@ mod tests {
         fs::create_dir(&occupied).expect("a directory to be in the way");
         fs::write(occupied.join("held"), b"x").expect("something to hold it open");
 
-        let err = replace(&occupied, b"one").expect_err("a directory cannot be replaced");
+        let err =
+            replace(&occupied, b"one", &occupied).expect_err("a directory cannot be replaced");
 
         assert_eq!(err.code(), ErrorCode::Internal);
         assert_eq!(
@@ -234,6 +325,43 @@ mod tests {
 
         assert!(!name.starts_with('.'), "{name}");
         assert!(name.ends_with(".tmp"), "{name}");
+    }
+
+    /// The bytes sit in the temporary file until the rename, so it starts
+    /// out closed to everyone else, whatever the umask would have given it
+    /// and whatever mode it is to end with (#95).
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_file_is_created_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Dir::new("owner-only");
+        let temporary = Temporary::beside(&dir.0.join("book.xlsx"));
+
+        temporary.create().expect("the file must be creatable");
+
+        let mode = fs::metadata(&temporary.path)
+            .expect("the file must be there")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    /// With no file at the destination and none to be made like, nothing
+    /// says how wide the new file may be. The write fails rather than fall
+    /// back on the umask (#95).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_with_no_mode_to_go_by_fails_and_leaves_nothing() {
+        let dir = Dir::new("no-mode");
+        let destination = dir.0.join("book.xlsx");
+
+        let err = replace(&destination, b"one", &dir.0.join("no-such-source.xlsx"))
+            .expect_err("there is no mode to give");
+
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert!(err.message().contains("Nothing was written"), "{err}");
+        assert!(dir.listing().is_empty(), "{:?}", dir.listing());
     }
 
     #[test]

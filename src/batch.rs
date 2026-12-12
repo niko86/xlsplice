@@ -707,7 +707,7 @@ impl<R: Read + Seek> Opened<R> {
             })?,
             (false, _) => self.package.rebuild(content)?,
         };
-        atomic::replace(destination.path(path), &bytes)
+        atomic::replace(destination.path(path), &bytes, path)
     }
 }
 

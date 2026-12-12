@@ -29,11 +29,18 @@ use crate::error::{Error, Result};
 /// Enough to keep two writes in one process out of each other's way.
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// How many names to try before giving up on finding a free one. A name is
+/// only ever taken by what a dead process with this one's id left behind, so
+/// the second try all but always finds one.
+const ATTEMPTS: u32 = 16;
+
 /// A file that removes itself unless it became the destination.
 struct Temporary {
     path: PathBuf,
-    /// Whether the rename took it, and with it the job of removing it.
-    given_away: bool,
+    /// Whether the file is this one's to remove: from the moment it creates
+    /// it until a rename takes it. A name alone owns nothing, so a file that
+    /// was already there when the name was chosen is never removed.
+    ours: bool,
 }
 
 impl Temporary {
@@ -58,7 +65,7 @@ impl Temporary {
                 "{name}.xlsplice-{}-{ordinal}.tmp",
                 std::process::id()
             )),
-            given_away: false,
+            ours: false,
         }
     }
 
@@ -66,14 +73,14 @@ impl Temporary {
     /// so the file is still this one's to remove.
     fn rename_to(mut self, destination: &Path) -> std::io::Result<()> {
         fs::rename(&self.path, destination)?;
-        self.given_away = true;
+        self.ours = false;
         Ok(())
     }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if !self.given_away {
+        if self.ours {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -94,11 +101,11 @@ fn mode_of(path: &Path) -> std::io::Result<Option<u32>> {
 }
 
 /// The mode the file published at `destination` is to have: the one the file
-/// there has now, or `like`'s where there is none. One of the two must be
-/// readable for its mode, or there is nothing to say how wide the new file
-/// may be, and the write fails rather than guess.
+/// there has now, or that of `mode_from` where there is none. One of the two
+/// must be readable for its mode, or there is nothing to say how wide the new
+/// file may be, and the write fails rather than guess.
 #[cfg(unix)]
-fn mode_to_give(destination: &Path, like: &Path) -> Result<u32> {
+fn mode_to_give(destination: &Path, mode_from: &Path) -> Result<u32> {
     let cannot_read = |path: &Path, reason: String| {
         Error::internal(format!(
             "cannot read the mode of {}: {reason}. Nothing was written.",
@@ -110,9 +117,9 @@ fn mode_to_give(destination: &Path, like: &Path) -> Result<u32> {
     {
         return Ok(mode);
     }
-    mode_of(like)
-        .map_err(|err| cannot_read(like, err.to_string()))?
-        .ok_or_else(|| cannot_read(like, "there is no such file".to_owned()))
+    mode_of(mode_from)
+        .map_err(|err| cannot_read(mode_from, err.to_string()))?
+        .ok_or_else(|| cannot_read(mode_from, "there is no such file".to_owned()))
 }
 
 impl Temporary {
@@ -121,42 +128,65 @@ impl Temporary {
     /// Whatever mode it is to end with, it starts as narrow as a file gets:
     /// the bytes are in it before the rename, and nobody the destination
     /// keeps out may read them there first (#95).
-    fn create(&self) -> std::io::Result<File> {
+    ///
+    /// And it must be new. A file already at the name keeps the mode it has,
+    /// and a link there is followed, so opening either would put the bytes
+    /// somewhere this did not choose: the name being taken is an error.
+    fn create(&mut self) -> std::io::Result<File> {
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        options.open(&self.path)
+        let file = options.open(&self.path)?;
+        self.ours = true;
+        Ok(file)
+    }
+
+    /// A new file beside `destination`, under the first name that is free.
+    fn created_beside(destination: &Path) -> std::io::Result<(Self, File)> {
+        let mut attempt = 1;
+        loop {
+            let mut temporary = Temporary::beside(destination);
+            match temporary.create() {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                created => return created.map(|file| (temporary, file)),
+            }
+        }
     }
 }
 
 /// Put `bytes` at `destination`, replacing whatever was there.
 ///
 /// On unix the file keeps the permission bits `destination` had, and where
-/// there was no file there it takes those of `like`: the file these bytes were
-/// made from, which is the destination itself for a write in place. A rename
+/// there was no file there it takes those of `mode_from`: the file these
+/// bytes were made from, which is the destination itself for a write in
+/// place. A rename
 /// publishes a new file, and a new file left to the umask would be readable
 /// by everyone where the old one, or the one it was made from, was not (#95).
-/// Elsewhere `like` is not consulted.
+/// Elsewhere `mode_from` is not consulted.
 ///
 /// A failure anywhere leaves the destination as it was and takes the
 /// temporary file with it.
-pub fn replace(destination: &Path, bytes: &[u8], like: &Path) -> Result<()> {
+pub fn replace(destination: &Path, bytes: &[u8], mode_from: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let mode = mode_to_give(destination, mode_from)?;
+    #[cfg(not(unix))]
+    let _ = mode_from;
     let cannot_write = |err: std::io::Error| {
         Error::internal(format!(
             "cannot write beside {}: {err}. Nothing was written.",
             destination.display()
         ))
     };
-    #[cfg(unix)]
-    let mode = mode_to_give(destination, like)?;
-    #[cfg(not(unix))]
-    let _ = like;
-    let temporary = Temporary::beside(destination);
-    let written = temporary.create().and_then(|mut file| {
+    let (temporary, mut file) = Temporary::created_beside(destination).map_err(cannot_write)?;
+    let written = (|| {
         // The mode goes on before the bytes go in, and on the handle rather
         // than the name, so the file is never wider than it will end up. A
         // mode that cannot be set fails the write: a wider file is not
@@ -170,7 +200,7 @@ pub fn replace(destination: &Path, bytes: &[u8], like: &Path) -> Result<()> {
         // Flushed before the rename, so that the file the rename publishes is
         // the whole of it.
         file.sync_all()
-    });
+    })();
     written.map_err(cannot_write)?;
     temporary.rename_to(destination).map_err(|err| {
         Error::internal(format!(
@@ -197,7 +227,7 @@ mod tests {
             Dir(path)
         }
 
-        /// A file for a destination that is not there yet to be made like.
+        /// A file for a destination that is not there yet to take its mode from.
         fn source(&self) -> PathBuf {
             let path = self.0.join("source.xlsx");
             fs::write(&path, b"what the bytes were made from").expect("a source file");
@@ -336,7 +366,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = Dir::new("owner-only");
-        let temporary = Temporary::beside(&dir.0.join("book.xlsx"));
+        let mut temporary = Temporary::beside(&dir.0.join("book.xlsx"));
 
         temporary.create().expect("the file must be creatable");
 
@@ -347,7 +377,28 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
-    /// With no file at the destination and none to be made like, nothing
+    /// A file already at the temporary name is somebody else's: one a dead
+    /// process left, or a link planted to be written through. Creating over
+    /// it would write the bytes at the mode it has, or wherever it points, so
+    /// it is refused and left exactly as it was (#95).
+    #[test]
+    fn a_file_already_at_the_temporary_name_is_neither_written_nor_removed() {
+        let dir = Dir::new("occupied-name");
+        let mut temporary = Temporary::beside(&dir.0.join("book.xlsx"));
+        fs::write(&temporary.path, b"not ours").expect("a file to be in the way");
+        let path = temporary.path.clone();
+
+        let err = temporary.create().expect_err("the name is taken");
+        drop(temporary);
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&path).expect("it must still be there"),
+            b"not ours"
+        );
+    }
+
+    /// With no file at the destination and none to take its mode from, nothing
     /// says how wide the new file may be. The write fails rather than fall
     /// back on the umask (#95).
     #[cfg(unix)]

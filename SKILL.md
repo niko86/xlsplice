@@ -175,7 +175,9 @@ xlsplice calc --full-calc-on-load -- book.xlsx
 
 Every writing verb takes:
 
-- `--out PATH` — write the result there and leave the package alone.
+- `--out PATH` — write the result there and leave the package alone. On
+  macOS and Linux a new file there takes the package's permission bits, and a
+  file already there keeps its own.
 - `--dry-run` — do everything, write nothing, and report what would have
   changed.
 

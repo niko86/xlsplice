@@ -76,6 +76,10 @@ Unset, the wrapper resolves `xlsplice` the way any other command is resolved.
 - **Any non-zero exit means nothing was written.** A write goes to a temporary
   file and is renamed, so a command that was killed leaves the package it was
   pointed at exactly as it was.
+- **A write never opens a file to more people than before.** On macOS and
+  Linux the package keeps its permission bits through a write, and a new file
+  at `--out` takes the package's. A package only its owner could read stays
+  that way.
 - **A write that changes nothing writes nothing.** Re-running a hydration is
   safe and leaves the file's bytes alone.
 - **`--json` is the stable interface.** The tab-separated human output is not,

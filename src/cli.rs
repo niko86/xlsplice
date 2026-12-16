@@ -84,7 +84,8 @@ pub struct Formulas {
     /// chain entry with it. Without this a cell holding a formula is refused,
     /// so that a mis-addressed write cannot silently destroy one. A shared
     /// formula's master is refused even with this, because overwriting it
-    /// orphans the rest of its range.
+    /// orphans the rest of its range, and so is every cell of an array
+    /// formula or data table over more than one cell, which goes only whole.
     #[arg(long)]
     pub replace_formula: bool,
 }

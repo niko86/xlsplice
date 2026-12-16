@@ -22,12 +22,19 @@ _Avoid_: patch, update, rewrite
 
 **Part edit**:
 One thing to be done to one part, named by its path: a _splice_ of its bytes,
-the creation of a part the package does not hold, or the removal of one it
-does. A splice is one species of part edit and the only one in use, so the two
+a _sweep_ of its cells, the creation of a part the package does not hold, or
+the removal of one it does. A splice is one species of part edit, so the two
 are not synonyms: an _operation_ answers with part edits, and what a batch
 applies is the edits on each part merged. Said in full wherever an
 _operation_ is also in play, because an operation is not an edit.
 _Avoid_: change, patch, mutation
+
+**Sweep**:
+A _part edit_ that names cells rather than bytes: one rule applied to every
+cell of a _range_ as the part streams past, each cell's new text worked out
+from the cell itself. Held once for the range, however many cells it covers,
+where splices are held one per place they land.
+_Avoid_: bulk splice, pattern edit, fill
 
 **Target**:
 What a command is pointed at. On the command line, one operand naming a cell,
@@ -95,7 +102,8 @@ _Avoid_: result, computed value
 **Anchor**:
 The top-left cell of an area, the one cell the area comes down to. For a
 defined name, that of the first area it refers to: the cell the name resolves
-to. For a _merged area_, the cell holding what the area shows.
+to. For a _merged area_, the cell holding what the area shows. For an
+_array formula_, the cell carrying the formula.
 _Avoid_: first cell, origin
 
 **Scope**:
@@ -126,6 +134,12 @@ in the cell. An _inline string_ is the same text held in the cell itself. The
 rich-text runs of either are one string, and phonetic text is no part of it.
 _Avoid_: sst entry, interned string
 
+**Unused string**:
+A _shared string_ no cell refers to. Excel leaves none, because it rebuilds
+the table on every save; a writer that clears or overwrites a cell holding
+one leaves its string behind, still readable by anyone who opens the table.
+_Avoid_: orphan string, dead string, stale string
+
 **Shared formula**:
 One formula filled across a range. Its _master_ carries the formula text and
 the range; each _child_ carries only the _group_ the two have in common, and
@@ -142,8 +156,26 @@ a _shared formula_'s master with a member of its group outside, or an array
 formula's or data table's top-left cell with part of its `ref` outside. A
 clear refuses a cut, because what is left would take its formula from nothing.
 A range taking children whose master is outside it is no cut: each child
-could be cleared on its own.
+could be cleared on its own. A range taking _spill cells_ whose anchor is
+outside it is no cut either, and is refused all the same, because no write
+may land on a spill cell.
 _Avoid_: split, partial group
+
+**Array formula**:
+One formula whose result fills a rectangle, its `ref`. The _anchor_ carries the
+formula; every other cell of the `ref` is a _spill cell_, holding only a
+_cached value_ of it, and carries no formula at all. A _dynamic array_, the
+kind Excel 365 lets spill, is one, flagged by cell metadata; every array
+formula in the corpus is one. A data table is held the same way. Changed only
+whole: an anchor whose `ref` is more than itself goes only with the whole
+`ref`, and no write lands on a spill cell. One whose `ref` is its own cell is
+an ordinary formula.
+_Avoid_: CSE formula, spill range, array range
+
+**Spill cell**:
+A cell of an _array formula_'s `ref` other than its _anchor_: it shows part of
+the formula's result and holds nothing of its own.
+_Avoid_: ghost cell, spilled cell, array member
 
 **Style index**:
 The number on a cell pointing into the package's formats. A cell declaring

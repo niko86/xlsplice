@@ -22,9 +22,12 @@
 //! container's own bytes may differ from the original's, which ADR-0001
 //! records as a known deviation.
 //!
-//! Rebuilding gives back bytes and touches no disk. Putting those bytes
-//! somewhere safely is another level altogether, and lives in
-//! [`crate::atomic`].
+//! Rebuilding writes the container into whatever it is handed and holds none
+//! of it: a write hands it the temporary file [`crate::atomic::replace_with`]
+//! renames, so the package is never whole in memory, and a part given
+//! [`Content::Through`] goes in as it is produced, so it need not be whole
+//! either (ADR-0012). Which file that is, and putting it somewhere safely, is
+//! another level altogether, and lives in [`crate::atomic`].
 //!
 //! What a package sits on is the caller's to choose: the container is read
 //! through anything that reads and seeks. [`Package::open`] puts one on a
@@ -39,6 +42,7 @@
 //! named and the package does not have.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -56,12 +60,53 @@ use crate::error::{Error, Result};
 /// bytes the part is to hold, or nothing at all. Which of the two a byte edit
 /// is, a replacement or a creation, is not something the caller has to say:
 /// the container knows what it holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     /// The part holds these bytes.
     Bytes(Vec<u8>),
+    /// The part holds what this makes of it as it is written: see [`Through`].
+    Through(Through),
     /// The part is left out of the rebuilt container.
     Gone,
+}
+
+/// A part produced as it is written, by copying the part as stored through
+/// with edits applied, so that it is never held whole (ADR-0012).
+///
+/// It is handed the part as the container holds it, decompressed, and the
+/// container's writer for the part, and writes the part's new bytes into the
+/// second as it reads the first. A part the container does not hold is
+/// handed nothing to read. Why both ends: a worksheet part is written by
+/// reading its own entry while the rebuilt one is written, and the rebuild is
+/// the one place that has both open at once, so the entry is opened there
+/// rather than a second time by the caller.
+///
+/// It is a `Fn`, not a `FnOnce`, because by the time it is called everything
+/// has been decided: what it writes is a function of what it reads, and
+/// nothing about it changes for having run. Its failure fails the rebuild,
+/// and is handed back as it was.
+pub type Through = Box<dyn Fn(&mut dyn Read, &mut dyn Write) -> Result<()>>;
+
+impl fmt::Debug for Content {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Content::Bytes(bytes) => f.debug_tuple("Bytes").field(&bytes.len()).finish(),
+            Content::Through(_) => f.write_str("Through"),
+            Content::Gone => f.write_str("Gone"),
+        }
+    }
+}
+
+/// Two contents are equal where they say the same bytes, or both say the
+/// part is gone. A [`Through`] is equal to nothing, itself included: what it
+/// writes is known only once it has run, so there is nothing to compare.
+impl PartialEq for Content {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Content::Bytes(one), Content::Bytes(other)) => one == other,
+            (Content::Gone, Content::Gone) => true,
+            _ => false,
+        }
+    }
 }
 
 /// What a package with no path of its own is called in a message.
@@ -156,7 +201,7 @@ impl Package<FromFile> {
 impl Package<FromBytes> {
     /// A package over bytes already in hand.
     ///
-    /// The bytes are a whole container, the sort [`Package::rebuild`] gives
+    /// The bytes are a whole container, the sort [`Package::rebuild`] writes
     /// back, and no file is involved at any point. A caller that has just
     /// rebuilt a package can read the result with this, and a test can build
     /// the package it means to exercise rather than write one out first.
@@ -262,61 +307,85 @@ impl<R: Read + Seek> Package<R> {
         Ok(&self.text[part])
     }
 
-    /// The bytes of the whole package, with the parts named in `content`
-    /// carrying what it says and every other part copied raw.
+    /// The whole package, written into `out`, with the parts named in
+    /// `content` carrying what it says and every other part copied raw.
     ///
     /// A part the container already holds keeps its place in it; one it does
     /// not is created after them all, in path order, so that a batch run
-    /// twice produces the same bytes. Nothing reaches the disk here: the
-    /// result is the package a caller may then hand to
-    /// [`crate::atomic::replace`].
-    pub fn rebuild(&mut self, content: &BTreeMap<String, Content>) -> Result<Vec<u8>> {
+    /// twice produces the same bytes. What goes into `out` is written as it
+    /// is produced and nothing of it is kept here; `out` is the temporary
+    /// file [`crate::atomic::replace_with`] hands a write, or bytes in hand
+    /// for a test. A failure part way leaves `out` holding part of a
+    /// container, which is the caller's to throw away.
+    pub fn rebuild<W: Write + Seek>(
+        &mut self,
+        content: &BTreeMap<String, Content>,
+        out: W,
+    ) -> Result<()> {
         let file = self.name.clone();
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut writer = ZipWriter::new(out);
         for index in 0..self.archive.len() {
-            let entry = self.archive.by_index(index).map_err(|err| {
+            let mut entry = self.archive.by_index(index).map_err(|err| {
                 Error::unreadable(format!("{file}: part {index} cannot be read: {err}"))
             })?;
             let part = entry.name().to_owned();
-            let written = match content.get(&part) {
-                None => writer.raw_copy_file(entry),
-                Some(Content::Gone) => continue,
-                Some(Content::Bytes(bytes)) => {
+            let cannot_write = |err: &dyn fmt::Display| {
+                Error::internal(format!("{file}: part '{part}' cannot be written: {err}"))
+            };
+            match content.get(&part) {
+                None => writer
+                    .raw_copy_file(entry)
+                    .map_err(|err| cannot_write(&err))?,
+                Some(Content::Gone) => {}
+                Some(holds) => {
                     // The entry's own options carry its method, timestamp and
-                    // permissions, so a spliced part keeps everything about
+                    // permissions, so a replaced part keeps everything about
                     // its place in the container but its length.
                     let options = entry.options();
                     writer
                         .start_file(&part, options)
-                        .and_then(|()| writer.write_all(bytes).map_err(Into::into))
+                        .map_err(|err| cannot_write(&err))?;
+                    fill(holds, &mut entry, &mut writer, |err| cannot_write(&err))?;
                 }
-            };
-            written.map_err(|err| {
-                Error::internal(format!("{file}: part '{part}' cannot be written: {err}"))
-            })?;
+            }
         }
         for (part, holds) in content {
-            let Content::Bytes(bytes) = holds else {
-                continue;
-            };
-            if self.has_part(part) {
+            if matches!(holds, Content::Gone) || self.has_part(part) {
                 continue;
             }
+            let cannot_create = |err: &dyn fmt::Display| {
+                Error::internal(format!("{file}: part '{part}' cannot be created: {err}"))
+            };
             writer
                 .start_file(part, created_options())
-                .and_then(|()| writer.write_all(bytes).map_err(Into::into))
-                .map_err(|err| {
-                    Error::internal(format!("{file}: part '{part}' cannot be created: {err}"))
-                })?;
+                .map_err(|err| cannot_create(&err))?;
+            fill(holds, &mut std::io::empty(), &mut writer, |err| {
+                cannot_create(&err)
+            })?;
         }
-        Ok(writer
-            .finish()
-            .map_err(|err| {
-                Error::internal(format!(
-                    "{file}: the rebuilt container will not close: {err}"
-                ))
-            })?
-            .into_inner())
+        writer.finish().map_err(|err| {
+            Error::internal(format!(
+                "{file}: the rebuilt container will not close: {err}"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+/// Write what `holds` says a part holds into `out`, the part the container's
+/// writer has just started. `stored` is the part as the container held it,
+/// for content that is made from it; `cannot` says what a failure to write
+/// bytes in hand means here.
+fn fill(
+    holds: &Content,
+    stored: &mut dyn Read,
+    out: &mut dyn Write,
+    cannot: impl FnOnce(std::io::Error) -> Error,
+) -> Result<()> {
+    match holds {
+        Content::Bytes(bytes) => out.write_all(bytes).map_err(cannot),
+        Content::Through(through) => through(stored, out),
+        Content::Gone => Ok(()),
     }
 }
 
@@ -367,6 +436,16 @@ mod tests {
     /// A package over those parts, built where it is read.
     fn package() -> Package<FromBytes> {
         Package::of(container_of(&PARTS)).expect("the bytes are a container")
+    }
+
+    /// The bytes of `package` rebuilt with `content`, written into bytes in
+    /// hand rather than a file.
+    fn rebuilt(package: &mut Package<FromBytes>, content: &BTreeMap<String, Content>) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        package
+            .rebuild(content, &mut out)
+            .expect("a package rebuilds");
+        out.into_inner()
     }
 
     /// What a rebuilt package holds, in the order it holds it.
@@ -527,9 +606,7 @@ mod tests {
     fn a_rebuild_of_nothing_holds_every_part_the_package_held() {
         let mut package = package();
 
-        let bytes = package
-            .rebuild(&BTreeMap::new())
-            .expect("a package rebuilds");
+        let bytes = rebuilt(&mut package, &BTreeMap::new());
 
         assert_eq!(
             parts_of(bytes),
@@ -546,7 +623,7 @@ mod tests {
             Content::Bytes(b"<Types count=\"1\"/>".to_vec()),
         )]);
 
-        let bytes = package.rebuild(&content).expect("a package rebuilds");
+        let bytes = rebuilt(&mut package, &content);
 
         assert_eq!(
             parts_of(bytes),
@@ -569,7 +646,7 @@ mod tests {
         let mut package = package();
         let content = BTreeMap::from([("[Content_Types].xml".to_owned(), Content::Gone)]);
 
-        let bytes = package.rebuild(&content).expect("a package rebuilds");
+        let bytes = rebuilt(&mut package, &content);
 
         assert_eq!(
             parts_of(bytes),
@@ -600,7 +677,7 @@ mod tests {
             ),
         ]);
 
-        let bytes = once.rebuild(&content).expect("a package rebuilds");
+        let bytes = rebuilt(&mut once, &content);
 
         assert_eq!(
             parts_of(bytes.clone())
@@ -617,8 +694,86 @@ mod tests {
         );
         assert_eq!(
             bytes,
-            twice.rebuild(&content).expect("a package rebuilds"),
+            rebuilt(&mut twice, &content),
             "the same batch twice is the same bytes"
+        );
+    }
+
+    /// A part copied through is read from its own entry and written as it is
+    /// read, so the rebuild never holds it (ADR-0012), and it keeps its place
+    /// as a part given bytes does. A part the container does not hold has
+    /// nothing to be copied from.
+    #[test]
+    fn a_part_copied_through_is_what_it_makes_of_the_part_as_stored() {
+        let mut package = package();
+        let upper: Through = Box::new(|stored, out| {
+            let mut byte = [0; 1];
+            while stored
+                .read(&mut byte)
+                .map_err(|err| Error::internal(err.to_string()))?
+                == 1
+            {
+                out.write_all(&byte.map(|b| b.to_ascii_uppercase()))
+                    .map_err(|err| Error::internal(err.to_string()))?;
+            }
+            Ok(())
+        });
+        let made: Through = Box::new(|stored, out| {
+            let mut held = Vec::new();
+            stored
+                .read_to_end(&mut held)
+                .map_err(|err| Error::internal(err.to_string()))?;
+            assert!(held.is_empty(), "a created part has no entry to read");
+            out.write_all(b"<Properties/>")
+                .map_err(|err| Error::internal(err.to_string()))
+        });
+        let content = BTreeMap::from([
+            ("xl/workbook.xml".to_owned(), Content::Through(upper)),
+            ("docProps/custom.xml".to_owned(), Content::Through(made)),
+        ]);
+
+        let bytes = rebuilt(&mut package, &content);
+
+        assert_eq!(
+            parts_of(bytes),
+            [
+                ("xl/workbook.xml".to_owned(), "<WORKBOOK/>".to_owned()),
+                ("[Content_Types].xml".to_owned(), "<Types/>".to_owned()),
+                (
+                    "xl/worksheets/sheet1.xml".to_owned(),
+                    "<worksheet/>".to_owned()
+                ),
+                ("docProps/custom.xml".to_owned(), "<Properties/>".to_owned()),
+            ]
+        );
+    }
+
+    /// A part copied through can fail after the parts before it have gone
+    /// into the container. Its failure is the rebuild's, as it was, and what
+    /// was written up to it is the caller's to throw away.
+    #[test]
+    fn a_part_that_fails_as_it_is_copied_through_fails_the_rebuild_as_it_failed() {
+        let mut package = package();
+        let fails: Through = Box::new(|_, out| {
+            out.write_all(b"<worksh")
+                .map_err(|err| Error::internal(err.to_string()))?;
+            Err(Error::refused("pass 2 met what pass 1 did not plan for"))
+        });
+        let content = BTreeMap::from([(
+            "xl/worksheets/sheet1.xml".to_owned(),
+            Content::Through(fails),
+        )]);
+        let mut out = Cursor::new(Vec::new());
+
+        let error = package
+            .rebuild(&content, &mut out)
+            .expect_err("the part failed");
+
+        assert_eq!(error.code(), crate::ErrorCode::Refused);
+        assert_eq!(error.message(), "pass 2 met what pass 1 did not plan for");
+        assert!(
+            !out.get_ref().is_empty(),
+            "the parts before it were written before it failed"
         );
     }
 
@@ -628,9 +783,7 @@ mod tests {
         package.read_part_text("xl/workbook.xml").expect("held");
         let before = package.reads();
 
-        package
-            .rebuild(&BTreeMap::new())
-            .expect("a package rebuilds");
+        rebuilt(&mut package, &BTreeMap::new());
 
         assert_eq!(
             package.reads(),

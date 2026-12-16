@@ -56,6 +56,7 @@ use std::path::{Path, PathBuf};
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 
+use crate::array_formulas::ArrayFormulas;
 use crate::atomic;
 use crate::calc_chain;
 use crate::calculation;
@@ -716,17 +717,27 @@ impl<R: Read + Seek> Opened<R> {
         destination: &Destination,
         content: &BTreeMap<String, Content>,
     ) -> Result<()> {
-        let bytes = match (content.is_empty(), destination) {
-            (true, Destination::InPlace) => return Ok(()),
-            (true, Destination::Out(_)) => std::fs::read(path).map_err(|err| {
-                Error::internal(format!(
-                    "cannot read {} back to copy it: {err}. Nothing was written.",
-                    path.display()
-                ))
-            })?,
-            (false, _) => self.package.rebuild(content)?,
-        };
-        atomic::replace(destination.path(path), &bytes, path)
+        let to = destination.path(path);
+        match (content.is_empty(), destination) {
+            (true, Destination::InPlace) => Ok(()),
+            (true, Destination::Out(_)) => {
+                let cannot_copy = |err: std::io::Error| {
+                    Error::internal(format!(
+                        "cannot read {} back to copy it: {err}. Nothing was written.",
+                        path.display()
+                    ))
+                };
+                let mut input = std::fs::File::open(path).map_err(cannot_copy)?;
+                atomic::replace_with(to, path, |out| {
+                    std::io::copy(&mut input, out)
+                        .map(drop)
+                        .map_err(cannot_copy)
+                })
+            }
+            // Written into the temporary file the rename publishes, part by
+            // part, rather than built whole first (ADR-0012).
+            (false, _) => atomic::replace_with(to, path, |out| self.package.rebuild(content, out)),
+        }
     }
 }
 
@@ -1185,6 +1196,13 @@ fn splices_of(xml: &str, at: &Resolution, written: &Written, licensed: bool) -> 
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
     let cell = at.address.cell;
+    // A spill cell's element says nothing of the formula it belongs to, so
+    // what covers the cell is asked of the sheet's anchors, and asked before
+    // anything else: no write lands in the cells of a formula over more than
+    // one cell, a cell the part does not hold included.
+    if let Some(formula) = ArrayFormulas::of(&document).covering(cell) {
+        return Err(formula.refusal(&at.address));
+    }
     let node = match sheet.locate(cell)? {
         Located::Cell(node) => node,
         // Clearing a cell that is not there would put an empty one where

@@ -102,7 +102,8 @@ _Avoid_: result, computed value
 **Anchor**:
 The top-left cell of an area, the one cell the area comes down to. For a
 defined name, that of the first area it refers to: the cell the name resolves
-to. For a _merged area_, the cell holding what the area shows.
+to. For a _merged area_, the cell holding what the area shows. For an
+_array formula_, the cell carrying the formula.
 _Avoid_: first cell, origin
 
 **Scope**:
@@ -149,8 +150,26 @@ a _shared formula_'s master with a member of its group outside, or an array
 formula's or data table's top-left cell with part of its `ref` outside. A
 clear refuses a cut, because what is left would take its formula from nothing.
 A range taking children whose master is outside it is no cut: each child
-could be cleared on its own.
+could be cleared on its own. A range taking _spill cells_ whose anchor is
+outside it is no cut either, and is refused all the same, because no write
+may land on a spill cell.
 _Avoid_: split, partial group
+
+**Array formula**:
+One formula whose result fills a rectangle, its `ref`. The _anchor_ carries the
+formula; every other cell of the `ref` is a _spill cell_, holding only a
+_cached value_ of it, and carries no formula at all. A _dynamic array_, the
+kind Excel 365 lets spill, is one, flagged by cell metadata; every array
+formula in the corpus is one. A data table is held the same way. Changed only
+whole: an anchor whose `ref` is more than itself goes only with the whole
+`ref`, and no write lands on a spill cell. One whose `ref` is its own cell is
+an ordinary formula.
+_Avoid_: CSE formula, spill range, array range
+
+**Spill cell**:
+A cell of an _array formula_'s `ref` other than its _anchor_: it shows part of
+the formula's result and holds nothing of its own.
+_Avoid_: ghost cell, spilled cell, array member
 
 **Style index**:
 The number on a cell pointing into the package's formats. A cell declaring

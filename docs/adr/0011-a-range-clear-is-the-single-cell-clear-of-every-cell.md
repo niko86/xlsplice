@@ -38,6 +38,9 @@ cells left outside.
 - A cleared block leaves an element carrying only its style for every cell it
   held, so a blanked template is not smaller by those elements, and no row is
   left empty, so rows are never removed.
+- A range taking an array formula's spill cells without its anchor is refused
+  (#100): a spill cell holds only a cached value, where a shared child is a
+  formula of its own, so the child is cleared and the spill cell is not.
 - ADR-0004's refusal of one cell named twice becomes a refusal of any
   operation touching a cell inside a cleared range, a second range included:
   a test of rectangles, still made before any part is read.

@@ -20,7 +20,7 @@
 //! destination that cannot be replaced an unexpected failure.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -164,6 +164,24 @@ impl Temporary {
 
 /// Put `bytes` at `destination`, replacing whatever was there.
 ///
+/// This is [`replace_with`] for bytes already in hand, and makes the same
+/// promises: the mode, and that a failure leaves the destination as it was.
+pub fn replace(destination: &Path, bytes: &[u8], mode_from: &Path) -> Result<()> {
+    replace_with(destination, mode_from, |file| {
+        file.write_all(bytes)
+            .map_err(|err| cannot_write(destination, err))
+    })
+}
+
+/// Put at `destination` whatever `write` writes, replacing whatever was there.
+///
+/// `write` is handed the temporary file itself, buffered, so what it writes
+/// goes to the disk as it is produced and is never held whole: a rebuilt
+/// package is written into it part by part (ADR-0012). It may seek, because
+/// a container's writer goes back over a part's header once the part is
+/// written. What it writes is published only once it has returned, and only
+/// if it succeeded.
+///
 /// On unix the file keeps the permission bits `destination` had, and where
 /// there was no file there it takes those of `mode_from`: the file these
 /// bytes were made from, which is the destination itself for a write in
@@ -172,42 +190,52 @@ impl Temporary {
 /// by everyone where the old one, or the one it was made from, was not (#95).
 /// Elsewhere `mode_from` is not consulted.
 ///
-/// A failure anywhere leaves the destination as it was and takes the
-/// temporary file with it.
-pub fn replace(destination: &Path, bytes: &[u8], mode_from: &Path) -> Result<()> {
+/// A failure anywhere, `write`'s own included, leaves the destination as it
+/// was and takes the temporary file with it. A failure of `write`'s is
+/// handed back as it was: it knows better than this what went wrong.
+pub fn replace_with<F>(destination: &Path, mode_from: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
     #[cfg(unix)]
     let mode = mode_to_give(destination, mode_from)?;
     #[cfg(not(unix))]
     let _ = mode_from;
-    let cannot_write = |err: std::io::Error| {
-        Error::internal(format!(
-            "cannot write beside {}: {err}. Nothing was written.",
-            destination.display()
-        ))
-    };
-    let (temporary, mut file) = Temporary::created_beside(destination).map_err(cannot_write)?;
-    let written = (|| {
-        // The mode goes on before the bytes go in, and on the handle rather
-        // than the name, so the file is never wider than it will end up. A
-        // mode that cannot be set fails the write: a wider file is not
-        // published in its place.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        file.write_all(bytes)?;
-        // Flushed before the rename, so that the file the rename publishes is
-        // the whole of it.
-        file.sync_all()
-    })();
-    written.map_err(cannot_write)?;
+    let (temporary, file) =
+        Temporary::created_beside(destination).map_err(|err| cannot_write(destination, err))?;
+    // The mode goes on before the bytes go in, and on the handle rather than
+    // the name, so the file is never wider than it will end up. A mode that
+    // cannot be set fails the write: a wider file is not published in its
+    // place.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|err| cannot_write(destination, err))?;
+    }
+    let mut buffered = BufWriter::new(file);
+    write(&mut buffered)?;
+    // Flushed before the rename, so that the file the rename publishes is
+    // the whole of it.
+    buffered
+        .into_inner()
+        .map_err(|err| err.into_error())
+        .and_then(|file| file.sync_all())
+        .map_err(|err| cannot_write(destination, err))?;
     temporary.rename_to(destination).map_err(|err| {
         Error::internal(format!(
             "cannot replace {}: {err}. Nothing was written.",
             destination.display()
         ))
     })
+}
+
+/// What a write that could not put its bytes beside `destination` says.
+fn cannot_write(destination: &Path, err: std::io::Error) -> Error {
+    Error::internal(format!(
+        "cannot write beside {}: {err}. Nothing was written.",
+        destination.display()
+    ))
 }
 
 #[cfg(test)]
@@ -413,6 +441,66 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Internal);
         assert!(err.message().contains("Nothing was written"), "{err}");
         assert!(dir.listing().is_empty(), "{:?}", dir.listing());
+    }
+
+    /// What a writer writes lands as bytes in hand do, in however many
+    /// pieces it comes, and the temporary file it went into is the one the
+    /// rename took (ADR-0012).
+    #[test]
+    fn what_a_writer_writes_arrives_and_nothing_else_is_left_lying_about() {
+        let dir = Dir::new("writer");
+        let destination = dir.0.join("book.xlsx");
+        let source = dir.source();
+
+        replace_with(&destination, &source, |file| {
+            file.write_all(b"written ")
+                .and_then(|()| file.write_all(b"as produced"))
+                .map_err(|err| cannot_write(&destination, err))
+        })
+        .expect("the bytes must land");
+
+        assert_eq!(
+            fs::read(&destination).expect("the file must be there"),
+            b"written as produced"
+        );
+        assert_eq!(dir.listing(), ["book.xlsx", "source.xlsx"]);
+    }
+
+    /// A writer that fails part way has already put bytes in the temporary
+    /// file. Its failure is the one handed back, the destination is the file
+    /// it was, and the temporary file goes with the failure.
+    #[test]
+    fn a_writer_that_fails_part_way_leaves_the_destination_as_it_was() {
+        let dir = Dir::new("writer-fails");
+        let destination = dir.0.join("book.xlsx");
+        fs::write(&destination, b"the package as it was").expect("a file to replace");
+        let mut temporaries = Vec::new();
+
+        let err = replace_with(&destination, &destination, |file| {
+            file.write_all(&[b'x'; 64 * 1024])
+                .and_then(|()| file.flush())
+                .map_err(|err| cannot_write(&destination, err))?;
+            temporaries = dir
+                .listing()
+                .into_iter()
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            Err(Error::unreadable("a part cannot be read"))
+        })
+        .expect_err("the writer failed");
+
+        assert_eq!(err.code(), ErrorCode::Unreadable);
+        assert_eq!(err.message(), "a part cannot be read");
+        assert_eq!(
+            temporaries.len(),
+            1,
+            "the bytes were on the disk before the failure: {temporaries:?}"
+        );
+        assert_eq!(
+            fs::read(&destination).expect("the file must be there"),
+            b"the package as it was"
+        );
+        assert_eq!(dir.listing(), ["book.xlsx"]);
     }
 
     #[test]

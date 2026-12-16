@@ -33,8 +33,11 @@ const ZIP_EPOCH: &str = "1980-01-01 00:00:00";
 fn rebuilt(label: &str, edits: &BTreeMap<String, Content>) -> (Copied, std::path::PathBuf) {
     let before = built(label, |w| w.feature_package("feature.xlsx"));
     let mut package = Package::open(&before).expect("the package must open");
-    let bytes = package.rebuild(edits).expect("the container must rebuild");
-    let after = before.workspace().file("after.xlsx", &bytes);
+    let after = before.workspace().dir().join("after.xlsx");
+    let file = std::fs::File::create(&after).expect("a test must be able to write its own files");
+    package
+        .rebuild(edits, file)
+        .expect("the container must rebuild");
     (before, after)
 }
 

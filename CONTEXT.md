@@ -134,6 +134,12 @@ in the cell. An _inline string_ is the same text held in the cell itself. The
 rich-text runs of either are one string, and phonetic text is no part of it.
 _Avoid_: sst entry, interned string
 
+**Unused string**:
+A _shared string_ no cell refers to. Excel leaves none, because it rebuilds
+the table on every save; a writer that clears or overwrites a cell holding
+one leaves its string behind, still readable by anyone who opens the table.
+_Avoid_: orphan string, dead string, stale string
+
 **Shared formula**:
 One formula filled across a range. Its _master_ carries the formula text and
 the range; each _child_ carries only the _group_ the two have in common, and

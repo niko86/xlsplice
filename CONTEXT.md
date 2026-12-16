@@ -22,12 +22,19 @@ _Avoid_: patch, update, rewrite
 
 **Part edit**:
 One thing to be done to one part, named by its path: a _splice_ of its bytes,
-the creation of a part the package does not hold, or the removal of one it
-does. A splice is one species of part edit and the only one in use, so the two
+a _sweep_ of its cells, the creation of a part the package does not hold, or
+the removal of one it does. A splice is one species of part edit, so the two
 are not synonyms: an _operation_ answers with part edits, and what a batch
 applies is the edits on each part merged. Said in full wherever an
 _operation_ is also in play, because an operation is not an edit.
 _Avoid_: change, patch, mutation
+
+**Sweep**:
+A _part edit_ that names cells rather than bytes: one rule applied to every
+cell of a _range_ as the part streams past, each cell's new text worked out
+from the cell itself. Held once for the range, however many cells it covers,
+where splices are held one per place they land.
+_Avoid_: bulk splice, pattern edit, fill
 
 **Target**:
 What a command is pointed at. On the command line, one operand naming a cell,

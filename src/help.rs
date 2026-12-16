@@ -94,7 +94,9 @@ are additive, so a consumer must:
   - not depend on the order of an object's fields.
 
 A field that does not apply is null rather than absent, so every member of a
-list carries the keys the others carry.
+list carries the keys the others carry. The one exception is `strings`, the
+count a `strings.blank` reports: it is absent from every other operation's
+entry, so that no other operation answers differently for its being there.
 
 THE BATCH DOCUMENT
 
@@ -108,7 +110,8 @@ operation it came from by its place in the array.
     {{\"op\": \"clear\", \"target\": \"Inputs!B1\"}},
     {{\"op\": \"props.set\", \"name\": \"Run.At\", \"type\": \"date\", \"value\": \"2026-09-13\"}},
     {{\"op\": \"props.unset\", \"name\": \"Draft\"}},
-    {{\"op\": \"calc\", \"full_calc_on_load\": true}}
+    {{\"op\": \"calc\", \"full_calc_on_load\": true}},
+    {{\"op\": \"strings.blank\"}}
   ]
 
 The operation kinds:
@@ -130,6 +133,10 @@ a document that changes under it. So one cell cannot be named twice, and
 neither can one document property: two operations on one thing are two answers
 to one question rather than a first write and a second, and the batch is
 refused whole with exit {usage}.
+
+A `strings.blank` empties every shared string no cell refers to once the rest
+of the batch is done, so a string a `clear` or a `set` in the same batch stops
+referring to is blanked with the others.
 
 A batch that would change nothing writes nothing at all, and reports every
 operation as \"changed\": false.

@@ -182,6 +182,11 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
                 &trace,
             ),
         },
+        Command::Strings { action } => match action {
+            cli::StringsAction::Blank { file, landing } => {
+                verb::strings_blank(&file, &landing.destination(), landing.dry_run, &trace)
+            }
+        },
         Command::Apply {
             file,
             batch,

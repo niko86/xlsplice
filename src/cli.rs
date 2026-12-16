@@ -352,6 +352,14 @@ pub enum Command {
         action: PropsAction,
     },
 
+    /// Blank the package's unused strings: the shared strings no cell refers
+    /// to.
+    #[command(after_help = "Example:\n  xlsplice strings blank book.xlsx")]
+    Strings {
+        #[command(subcommand)]
+        action: StringsAction,
+    },
+
     /// Apply a batch of operations to a package, all of them or none.
     ///
     /// The batch is a JSON array of operations. It is validated whole before
@@ -465,6 +473,31 @@ pub enum PropsAction {
         /// The property, by name.
         #[arg(value_name = "NAME")]
         name: String,
+
+        #[command(flatten)]
+        landing: Landing,
+    },
+}
+
+/// What `strings` does.
+#[derive(Debug, Subcommand)]
+pub enum StringsAction {
+    /// Empty every shared string no cell of any worksheet refers to, in
+    /// place.
+    ///
+    /// A cleared or overwritten cell leaves the string it held in the
+    /// package's string table, where anyone opening the table can still read
+    /// it. Each such item is emptied where it stands, rich text and phonetic
+    /// text with it, so no other string moves and no worksheet is written;
+    /// the table's `count` becomes the number of cells that refer to it.
+    /// Only the shared string table changes: formulas' cached values,
+    /// comments, external link caches and document properties are not
+    /// touched, so this does not scrub a workbook of text.
+    #[command(after_help = "Example:\n  xlsplice strings blank book.xlsx")]
+    Blank {
+        /// The package to write. Written in place unless `--out` is given.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
 
         #[command(flatten)]
         landing: Landing,

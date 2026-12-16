@@ -1259,6 +1259,11 @@ struct OperationEntry {
     /// The operand exactly as it was given, or `null` for an operation that
     /// names none: the calculation flag is the workbook's, not a cell's.
     target: Option<String>,
+    /// How many unused strings a `strings.blank` emptied. Absent, rather
+    /// than null, from every other operation's entry, so that no other verb
+    /// answers differently for its being here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strings: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -1284,6 +1289,7 @@ impl OperationEntry {
             name: operation.name.clone(),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
+            strings: operation.strings,
         }
     }
 }
@@ -1303,6 +1309,7 @@ impl Entry<4> for OperationEntry {
             name,
             sheet: _,
             target,
+            strings: _,
         } = self;
         [
             target.clone().unwrap_or_default(),
@@ -1324,12 +1331,30 @@ pub fn written(report: &Report) -> Result<Answer> {
             removed: report.parts.removed.clone(),
         },
     };
-    Ok(Answer::table(
-        payload,
-        &OperationEntry::HEADERS,
-        |payload| rows_of(&payload.operations),
-    ))
+    // A batch that blanks strings says how many in a column of its own; one
+    // that does not is laid out exactly as it was before there was one.
+    match payload
+        .operations
+        .iter()
+        .any(|entry| entry.strings.is_some())
+    {
+        false => Ok(Answer::table(
+            payload,
+            &OperationEntry::HEADERS,
+            |payload| rows_of(&payload.operations),
+        )),
+        true => Ok(Answer::table(payload, &COUNTED_HEADERS, |payload| {
+            Box::new(payload.operations.iter().map(|entry| {
+                let mut row = entry.row().to_vec();
+                row.push(entry.strings.map(|n| n.to_string()).unwrap_or_default());
+                row
+            }))
+        })),
+    }
 }
+
+/// The columns of a writing verb whose batch blanks unused strings.
+const COUNTED_HEADERS: [&str; 5] = ["TARGET", "NAME", "ADDRESS", "CHANGED", "STRINGS"];
 
 /// The columns of `calc` reading the flag.
 const CALC_HEADERS: [&str; 1] = ["FULL CALC ON LOAD"];

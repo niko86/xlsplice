@@ -21,7 +21,7 @@ use crate::xml::{children, text_of};
 
 /// Where the shared string table sits in every package Excel writes, used
 /// when the workbook's relationships do not name one.
-const CONVENTIONAL_PART: &str = "xl/sharedStrings.xml";
+pub const CONVENTIONAL_PART: &str = "xl/sharedStrings.xml";
 
 /// A package's shared strings, in the order the table holds them.
 #[derive(Debug, Default)]

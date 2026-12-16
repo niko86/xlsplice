@@ -171,6 +171,7 @@ xlsplice clear -- book.xlsx Inputs!A1
 xlsplice props set --type text -- book.xlsx Stamp.Text hydrated
 xlsplice props unset -- book.xlsx Stamp.Flag
 xlsplice calc --full-calc-on-load -- book.xlsx
+xlsplice strings blank -- book.xlsx
 ```
 
 Every writing verb takes:
@@ -194,6 +195,13 @@ write over a child. Read `group` to know what a shared formula holds, never
 
 A write of the value already there changes nothing, reports `"changed": false`
 and leaves the file untouched, so re-running a hydration is safe.
+
+A clear, or a set over a cell holding a shared string, leaves the string in
+the package's string table, still readable by anyone who opens it. `strings
+blank` empties every shared string no cell refers to, in place, so no other
+string moves and no sheet is written; its entry reports `strings`, how many it
+emptied. It blanks shared strings and nothing else: formulas' cached values,
+comments and document properties keep whatever text they hold.
 
 Set the calculate-on-load flag after a hydration. The cached values a package
 carries are the ones Excel last worked out, and nothing here recalculates
@@ -220,11 +228,14 @@ made of it:
   {"op": "clear", "target": "Inputs!A3"},
   {"op": "props.set", "name": "Run.At", "type": "date", "value": "2026-09-13"},
   {"op": "props.unset", "name": "Draft"},
-  {"op": "calc", "full_calc_on_load": true}
+  {"op": "calc", "full_calc_on_load": true},
+  {"op": "strings.blank"}
 ]
 ```
 
-A `set` or a `clear` also takes `"replace_formula": true`.
+A `set` or a `clear` also takes `"replace_formula": true`. A `strings.blank`
+blanks what the package holds unused once the rest of the batch is done, so a
+batch that clears cells and blanks leaves none of their strings behind.
 
 Pass `-` instead of a path to read the batch from stdin.
 
@@ -258,4 +269,5 @@ or renumbered: treat one you do not recognise as a failure and read
 
 Read `ok`, not the presence of a field. Changes are additive: ignore a field
 or an `error.code` you do not recognise, and do not depend on field order. A
-field that does not apply is `null` rather than absent.
+field that does not apply is `null` rather than absent, except `strings`, which
+only a `strings.blank` entry carries.

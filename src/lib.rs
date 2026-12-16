@@ -50,6 +50,7 @@ pub mod splice;
 pub mod strings;
 pub mod styles;
 pub mod target;
+pub mod unused_strings;
 pub mod validations;
 pub mod verb;
 pub mod walk;

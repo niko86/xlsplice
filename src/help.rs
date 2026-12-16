@@ -106,6 +106,7 @@ operation it came from by its place in the array.
   [
     {{\"op\": \"set\", \"target\": \"Inputs!A1\", \"type\": \"number\", \"value\": \"42\"}},
     {{\"op\": \"clear\", \"target\": \"Inputs!B1\"}},
+    {{\"op\": \"clear\", \"range\": \"Inputs!C1:D9\"}},
     {{\"op\": \"props.set\", \"name\": \"Run.At\", \"type\": \"date\", \"value\": \"2026-09-13\"}},
     {{\"op\": \"props.unset\", \"name\": \"Draft\"}},
     {{\"op\": \"calc\", \"full_calc_on_load\": true}}
@@ -125,11 +126,20 @@ A `set` or a `clear` takes an optional \"replace_formula\": true, which licenses
 dropping a formula the target cell holds. Without it a cell holding one is
 refused, so a mis-addressed write cannot silently destroy a template's formula.
 
+A `clear` names either a \"target\", one cell, or a \"range\", a sheet and two
+corners such as Inputs!C1:D9, and not both. A range clear is the clear of every
+cell in it, and refuses a range holding any formula whole unless it carries
+\"replace_formula\": true. Its entry in the report gives the range where a cell
+would go, and two counts: \"cells\" emptied and \"formulas\" taken out. Every
+entry of a report holding a range clear carries the two, null where it is not
+one.
+
 A batch is a set of edits over the package as it was read, not a sequence over
 a document that changes under it. So one cell cannot be named twice, and
 neither can one document property: two operations on one thing are two answers
 to one question rather than a first write and a second, and the batch is
-refused whole with exit {usage}.
+refused whole with exit {usage}. A cell inside a range being cleared counts as
+named by the clear.
 
 A batch that would change nothing writes nothing at all, and reports every
 operation as \"changed\": false.

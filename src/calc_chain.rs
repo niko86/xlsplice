@@ -13,6 +13,8 @@
 //! entry is not simply cutting it out: the entry after it may have been
 //! leaning on the one that went.
 
+use std::collections::BTreeSet;
+
 use roxmltree::{Document, Node};
 
 use crate::error::{Error, Result};
@@ -45,30 +47,9 @@ pub struct Removal {
 /// removing an entry that names one, where the next does not, would move the
 /// next entry to another sheet. It is given the number it was leaning on.
 pub fn without(xml: &str, sheet: u32, cell: Cell) -> Result<Removal> {
-    let document = Document::parse(xml)
-        .map_err(|err| Error::unreadable(format!("the calc chain is not valid XML: {err}")))?;
-    let root = document.root_element();
-    if root.tag_name().name() != "calcChain" {
-        return Err(Error::unreadable(format!(
-            "the calc chain part's root element is <{}>, not <calcChain>",
-            root.tag_name().name()
-        )));
-    }
-
-    let entries: Vec<Node> = children(root, "c").collect();
-    let mut on: Vec<u32> = Vec::with_capacity(entries.len());
-    let mut running = 0;
-    for entry in &entries {
-        running = match entry.attribute("i") {
-            None => running,
-            Some(number) => number.parse().map_err(|_| {
-                Error::unreadable(format!(
-                    "a calc chain entry is on sheet '{number}', which is not a sheet number"
-                ))
-            })?,
-        };
-        on.push(running);
-    }
+    let document = parsed(xml)?;
+    let entries: Vec<Node> = children(document.root_element(), "c").collect();
+    let on = sheets_of(&entries)?;
 
     let wanted = entries.iter().zip(&on).position(|(entry, sheet_of)| {
         *sheet_of == sheet && entry.attribute("r") == Some(cell.a1().as_str())
@@ -94,6 +75,77 @@ pub fn without(xml: &str, sheet: u32, cell: Cell) -> Result<Removal> {
         splices,
         remaining: entries.len() - 1,
     })
+}
+
+/// The splices that take the entries for every one of `cells` on the sheet
+/// numbered `sheet` out of the chain whose text is `xml`, in one pass over it.
+///
+/// What [`without`] does for one cell, done for many at once, and what it
+/// comes to is what taking them out one at a time would: an entry left
+/// standing after a run of entries taken out, and naming no sheet of its own,
+/// is given the number it was leaning on, once, whichever of the run it had
+/// been leaning on. A chain is read once however many cells go, rather than
+/// once a cell.
+pub fn without_all(xml: &str, sheet: u32, cells: &BTreeSet<Cell>) -> Result<Removal> {
+    let document = parsed(xml)?;
+    let entries: Vec<Node> = children(document.root_element(), "c").collect();
+    let on = sheets_of(&entries)?;
+
+    let mut splices = Vec::new();
+    let mut remaining = 0;
+    let mut after_a_removal = false;
+    for (entry, sheet_of) in entries.iter().zip(&on) {
+        // Matched on the spelling, as [`without`] matches one, so that what
+        // goes is what going one cell at a time would have taken.
+        let named = entry
+            .attribute("r")
+            .and_then(|r| Cell::parse(r).filter(|cell| cell.a1() == r));
+        if *sheet_of == sheet && named.is_some_and(|cell| cells.contains(&cell)) {
+            splices.push(Splice::new(entry.range(), ""));
+            after_a_removal = true;
+            continue;
+        }
+        remaining += 1;
+        if after_a_removal && entry.attribute("i").is_none() {
+            let element = Element::of(*entry, xml)?;
+            splices.extend(element.attribute_splice("i", Some(&sheet_of.to_string()), &["r"]));
+        }
+        after_a_removal = false;
+    }
+    Ok(Removal { splices, remaining })
+}
+
+/// The chain whose text is `xml`, parsed, refused where it is not one.
+fn parsed(xml: &str) -> Result<Document<'_>> {
+    let document = Document::parse(xml)
+        .map_err(|err| Error::unreadable(format!("the calc chain is not valid XML: {err}")))?;
+    let root = document.root_element();
+    if root.tag_name().name() != "calcChain" {
+        return Err(Error::unreadable(format!(
+            "the calc chain part's root element is <{}>, not <calcChain>",
+            root.tag_name().name()
+        )));
+    }
+    Ok(document)
+}
+
+/// The sheet number each of `entries` is on: its own, or that of the entry
+/// before it where it names none.
+fn sheets_of(entries: &[Node]) -> Result<Vec<u32>> {
+    let mut on: Vec<u32> = Vec::with_capacity(entries.len());
+    let mut running = 0;
+    for entry in entries {
+        running = match entry.attribute("i") {
+            None => running,
+            Some(number) => number.parse().map_err(|_| {
+                Error::unreadable(format!(
+                    "a calc chain entry is on sheet '{number}', which is not a sheet number"
+                ))
+            })?,
+        };
+        on.push(running);
+    }
+    Ok(on)
 }
 
 /// How many entries the chain whose text is `xml` holds.
@@ -200,6 +252,43 @@ mod tests {
 
         assert_eq!(remaining, 0);
         assert_eq!(entries_in(&spliced).expect("still valid XML"), 0);
+    }
+
+    /// Taking several cells out at once is taking them out one at a time,
+    /// in whatever order: the chain is read once and comes out the same.
+    #[test]
+    fn many_cells_taken_out_at_once_come_to_each_taken_out_in_turn() {
+        let xml = chain(concat!(
+            r#"<c r="A1" i="1"/><c r="A2"/><c r="A3"/><c r="A4"/>"#,
+            r#"<c r="B1" i="2"/><c r="A2"/><c r="B3" i="1"/><c r="B4"/>"#
+        ));
+        for going in [
+            &["A1", "A2"][..],
+            &["A2", "A3"],
+            &["A1", "A2", "A3", "A4"],
+            &["A4", "B3"],
+            &["A2", "B4"],
+            &["Z9"],
+        ] {
+            let cells: BTreeSet<Cell> = going.iter().map(|a1| at(a1)).collect();
+            let mut in_turn = xml.clone();
+            for a1 in going {
+                in_turn = without_cell(&in_turn, 1, a1).0;
+            }
+
+            let removal = without_all(&xml, 1, &cells).expect("the chain must be readable");
+
+            assert_eq!(
+                splice::apply(&xml, &removal.splices).expect("the splices must apply"),
+                in_turn,
+                "{going:?}"
+            );
+            assert_eq!(
+                removal.remaining,
+                entries_in(&in_turn).expect("still valid XML"),
+                "{going:?}"
+            );
+        }
     }
 
     #[test]

@@ -74,6 +74,10 @@ use crate::worksheet::{
     self, FormulaRole, Located, NewCell, Worksheet, Written, formula_of, value_splices,
 };
 
+pub use range::Cleared;
+
+mod range;
+
 /// One thing to do to a package.
 ///
 /// An operation is named by what it does, and carries what the caller gave and
@@ -99,10 +103,16 @@ pub enum Operation {
         #[serde(default)]
         replace_formula: bool,
     },
-    /// Empty the cell a target names, keeping the element and its style.
+    /// Empty the cell a target names, or every cell of a range, keeping each
+    /// element and its style. Exactly one of the two is given.
     Clear {
         /// The cell, by address or by defined name.
-        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// The range, by address alone: `Sheet!A1:B2`, or one cell. What it
+        /// does is the single-cell clear of every cell in it (ADR-0011).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
         /// Whether the caller says a formula in the cell may be replaced.
         #[serde(default)]
         replace_formula: bool,
@@ -226,7 +236,8 @@ impl Operation {
     /// rather than anything resolved from it.
     pub fn target(&self) -> Option<&str> {
         match self {
-            Operation::Set { target, .. } | Operation::Clear { target, .. } => Some(target),
+            Operation::Set { target, .. } => Some(target),
+            Operation::Clear { target, range, .. } => target.as_deref().or(range.as_deref()),
             Operation::PropsSet { name, .. } | Operation::PropsUnset { name } => Some(name),
             Operation::Calc { .. } => None,
         }
@@ -257,9 +268,8 @@ impl Operation {
     /// two operations on one cell be refused rather than spliced.
     pub fn at<R: Read + Seek>(&self, opened: &Opened<R>) -> Result<Option<Resolution>> {
         match self {
-            Operation::Set { target, .. } | Operation::Clear { target, .. } => {
-                opened.resolve(target).map(Some)
-            }
+            Operation::Set { target, .. } => opened.resolve(target).map(Some),
+            Operation::Clear { target, range, .. } => range::resolved(opened, target, range),
             Operation::Calc { .. } | Operation::PropsSet { .. } | Operation::PropsUnset { .. } => {
                 Ok(None)
             }
@@ -280,6 +290,11 @@ impl Operation {
     ) -> Result<Asked> {
         match self {
             Operation::Calc { full_calc_on_load } => calculated(*full_calc_on_load, opened),
+            Operation::Clear {
+                range: Some(range),
+                replace_formula,
+                ..
+            } => range::cleared(range, at, *replace_formula, opened),
             Operation::Set { .. } | Operation::Clear { .. } => self.written_into(at, opened),
             Operation::PropsSet { name, .. } => {
                 // The value is read here, so that a value that is not one
@@ -342,6 +357,7 @@ impl Operation {
                     parts,
                     at: Some(at),
                     into_a_new_row: wrote.into_a_new_row,
+                    cleared: None,
                 })
             }
             None => Err(Error::internal(format!(
@@ -551,6 +567,9 @@ pub struct Asked {
     /// operations writing cells of one absent row cannot see each other over
     /// one snapshot, so the batch puts the row in once, holding both.
     pub into_a_new_row: Option<NewCell>,
+    /// What a range clear came to, for its report; `None` for every other
+    /// operation, which reports no counts.
+    pub cleared: Option<Cleared>,
 }
 
 /// A package open for writing, with the models an operation reads it through.
@@ -797,6 +816,10 @@ pub struct OperationReport {
     pub address: Option<Address>,
     /// Whether it changed a byte. A write of the value already there did not.
     pub changed: bool,
+    /// What a range clear came to: the range, top-left first, and how many
+    /// cells it emptied and formulas it took out. `None` for every other
+    /// operation.
+    pub cleared: Option<Cleared>,
 }
 
 /// Which parts of the package a batch left different from the ones it read.
@@ -849,6 +872,7 @@ pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
+    range::refuse_a_cell_inside_a_range(&batch.operations, &land_at)?;
     refuse_a_repeated_cell(&land_at)?;
     refuse_a_repeated_property(&batch.operations)?;
 
@@ -965,6 +989,7 @@ fn reports(operations: &[Operation], asked: &[Asked], changed: &[bool]) -> Vec<O
             name: edits.at.as_ref().and_then(|at| at.name.clone()),
             address: edits.at.as_ref().map(|at| at.address.clone()),
             changed: *changed,
+            cleared: edits.cleared.clone(),
         })
         .collect()
 }
@@ -1232,6 +1257,7 @@ fn calculated<R: Read + Seek>(full_calc_on_load: bool, opened: &mut Opened<R>) -
         at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
         into_a_new_row: None,
+        cleared: None,
     })
 }
 
@@ -1257,6 +1283,7 @@ fn property_written<R: Read + Seek>(
             at: None,
             parts: vec![(part, PartEdit::Splice(splices))],
             into_a_new_row: None,
+            cleared: None,
         },
     })
 }
@@ -1276,6 +1303,7 @@ fn property_withdrawn<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Res
         at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
         into_a_new_row: None,
+        cleared: None,
     })
 }
 
@@ -1285,6 +1313,7 @@ fn nothing_asked() -> Asked {
         at: None,
         parts: Vec::new(),
         into_a_new_row: None,
+        cleared: None,
     }
 }
 
@@ -1659,11 +1688,13 @@ mod tests {
                     PartEdit::Splice(vec![splice()]),
                 )],
                 into_a_new_row: None,
+                cleared: None,
             },
             Asked {
                 at: None,
                 parts: vec![("xl/workbook.xml".to_owned(), PartEdit::Splice(Vec::new()))],
                 into_a_new_row: None,
+                cleared: None,
             },
         ];
 
@@ -1791,6 +1822,7 @@ mod tests {
             at: None,
             parts: vec![(part.to_owned(), edit)],
             into_a_new_row: None,
+            cleared: None,
         }
     }
 
@@ -2151,6 +2183,7 @@ mod tests {
                 style: None,
                 written: Written::text(&cell.a1()),
             }),
+            cleared: None,
         }
     }
 }

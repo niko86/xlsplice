@@ -138,12 +138,14 @@ fn an_operation_naming_no_cell_reports_a_null_address_and_one_naming_one_does_no
                     cell: Cell::parse("A1").expect("the test asks for a cell"),
                 }),
                 changed: true,
+                cleared: None,
             },
             OperationReport {
                 target: None,
                 name: None,
                 address: None,
                 changed: true,
+                cleared: None,
             },
         ],
         parts: Parts {

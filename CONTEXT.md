@@ -31,7 +31,7 @@ _Avoid_: change, patch, mutation
 
 **Target**:
 What a command is pointed at. On the command line, one operand naming a cell,
-by address or by defined name. Inside the tool, the parts and nodes a command
+by address or by defined name, or, for a clear, a _range_ by address. Inside the tool, the parts and nodes a command
 names for change; everything outside the target is untouched.
 _Avoid_: scope, selection
 
@@ -76,6 +76,13 @@ _Avoid_: recalc flag, dirty flag
 **Address**:
 A `Sheet!A1` reference to one cell.
 _Avoid_: ref, coordinate, location
+
+**Range**:
+A rectangle of cells on one sheet named by two corners, `Sheet!D10:CI1000000`:
+what a clear can be pointed at instead of one cell. Only an address names one
+for a write; a defined name that refers to a rectangle still resolves to its
+_anchor_. Not the range a _shared formula_'s master carries, which is advisory.
+_Avoid_: block, area, selection
 
 **Defined name**:
 A workbook- or sheet-scoped name declared in the workbook part that refers to a cell or range.
@@ -122,11 +129,21 @@ _Avoid_: sst entry, interned string
 **Shared formula**:
 One formula filled across a range. Its _master_ carries the formula text and
 the range; each _child_ carries only the _group_ the two have in common, and
-takes its formula from the master. A master is never overwritten, because that
-orphans its children. The _group_ is what puts a cell in a shared formula; the
+takes its formula from the master. A master is never overwritten while a
+child is left, because that orphans the child: it goes only with its whole
+group, in a clear of a _range_ that is no _cut_. The _group_ is what puts a cell in a shared formula; the
 range is advisory, and covers cells that are in no group at all in templates
 Excel wrote (see `docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
 _Avoid_: filled formula, formula group
+
+**Cut**:
+A _range_ that takes a formula's master but not every cell the formula holds:
+a _shared formula_'s master with a member of its group outside, or an array
+formula's or data table's top-left cell with part of its `ref` outside. A
+clear refuses a cut, because what is left would take its formula from nothing.
+A range taking children whose master is outside it is no cut: each child
+could be cleared on its own.
+_Avoid_: split, partial group
 
 **Style index**:
 The number on a cell pointing into the package's formats. A cell declaring
@@ -169,7 +186,8 @@ _Avoid_: unique formula, formula pattern, template formula
 ### Writing
 
 **Operation**:
-One thing a command does to a package: writing a cell, clearing one, setting a
+One thing a command does to a package: writing a cell, clearing one or a
+_range_ of them, setting a
 property, setting the calculate-on-load flag. Named by what it does, not by the
 verb that carried it.
 _Avoid_: action, change, edit

@@ -246,6 +246,39 @@ fn a_range_holding_a_shared_master_is_refused_as_a_single_cell_clear_is() {
     assert_same_bytes(&fixture("feature.xlsx"), &package);
 }
 
+/// An array formula is changed only whole, and no write lands on a spill
+/// cell (#100), so a range taking any of its cells is refused as a clear of
+/// that cell alone is, its anchor or a spill cell, with the licence or
+/// without: taking one whole is #106's to let through. No fixture holds an
+/// array formula, so the test puts one over E1:F1.
+#[test]
+fn a_range_meeting_an_array_formula_is_refused_as_a_single_cell_clear_is() {
+    let package = built("array", |workspace| {
+        let sheet = part_text(&fixture("feature.xlsx"), SHEET1);
+        let arrayed = sheet.replace(
+            r#"<c r="E1"><f>A1*2</f><v>2</v></c>"#,
+            r#"<c r="E1"><f t="array" ref="E1:F1">A1:B1*2</f><v>2</v></c><c r="F1"><v>0</v></c>"#,
+        );
+        assert_ne!(arrayed, sheet, "the array formula must have gone in");
+        workspace
+            .like("array.xlsx", &fixture("feature.xlsx"))
+            .with_part(SHEET1, &arrayed)
+            .written()
+    });
+    let before = part_text(&package, SHEET1);
+
+    for (range, cell) in [("Inputs!F1:G2", "Inputs!F1"), ("Inputs!E1:F1", "Inputs!E1")] {
+        for replace_formula in [true, false] {
+            let message = refused(&clear(&package, range, replace_formula), 4, "refused");
+            assert!(
+                message.contains("array formula") && message.contains(&format!("cell {cell} ")),
+                "{range}: {message}"
+            );
+        }
+    }
+    assert_eq!(part_text(&package, SHEET1), before);
+}
+
 /// A cell inside a range being cleared is named by the clear, so a batch
 /// naming it again, or a second range taking it in, is refused before any
 /// part is read, naming both operations. Two ranges side by side are not.

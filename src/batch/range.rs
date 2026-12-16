@@ -20,6 +20,7 @@ use std::io::{Read, Seek};
 use roxmltree::Node;
 
 use super::{Asked, Opened, Operation, PartEdit, formula_to_replace};
+use crate::array_formulas::ArrayFormulas;
 use crate::calc_chain;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
@@ -160,7 +161,9 @@ struct Emptied {
 /// the first and how many there are, so that a caller learns the size of what
 /// they aimed at rather than one cell of it. With it, each cell goes through
 /// the guard a single-cell clear goes through, which is what refuses a shared
-/// formula's master.
+/// formula's master. Either way, a range meeting an array formula or data
+/// table over more than one cell is refused, as a clear of any of its cells
+/// is (#100), until a range taking one whole is let through (#106).
 fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emptied> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
@@ -169,6 +172,15 @@ fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emp
         sheet: at.address.sheet.clone(),
         cell,
     };
+
+    // Asked first, as the single-cell clear asks it: no write lands in the
+    // cells of an array formula over more than one cell, and a clear of the
+    // first of its cells the range takes in would have been refused so.
+    if let Some(formula) = ArrayFormulas::of(&document).meeting(area).next()
+        && let Some(cell) = formula.area().overlap(area)
+    {
+        return Err(formula.refusal(&named(cell)));
+    }
 
     if !licensed {
         refuse_any_formula(

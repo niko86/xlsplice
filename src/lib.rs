@@ -25,6 +25,7 @@
 //! See `CONTEXT.md` for the vocabulary, `docs/adr/` for the decisions.
 
 pub mod answer;
+pub mod array_formulas;
 pub mod atomic;
 pub mod batch;
 pub mod calc_chain;

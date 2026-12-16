@@ -697,17 +697,27 @@ impl<R: Read + Seek> Opened<R> {
         destination: &Destination,
         content: &BTreeMap<String, Content>,
     ) -> Result<()> {
-        let bytes = match (content.is_empty(), destination) {
-            (true, Destination::InPlace) => return Ok(()),
-            (true, Destination::Out(_)) => std::fs::read(path).map_err(|err| {
-                Error::internal(format!(
-                    "cannot read {} back to copy it: {err}. Nothing was written.",
-                    path.display()
-                ))
-            })?,
-            (false, _) => self.package.rebuild(content)?,
-        };
-        atomic::replace(destination.path(path), &bytes, path)
+        let to = destination.path(path);
+        match (content.is_empty(), destination) {
+            (true, Destination::InPlace) => Ok(()),
+            (true, Destination::Out(_)) => {
+                let cannot_copy = |err: std::io::Error| {
+                    Error::internal(format!(
+                        "cannot read {} back to copy it: {err}. Nothing was written.",
+                        path.display()
+                    ))
+                };
+                let mut input = std::fs::File::open(path).map_err(cannot_copy)?;
+                atomic::replace_with(to, path, |out| {
+                    std::io::copy(&mut input, out)
+                        .map(drop)
+                        .map_err(cannot_copy)
+                })
+            }
+            // Written into the temporary file the rename publishes, part by
+            // part, rather than built whole first (ADR-0012).
+            (false, _) => atomic::replace_with(to, path, |out| self.package.rebuild(content, out)),
+        }
     }
 }
 

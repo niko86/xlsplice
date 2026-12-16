@@ -260,27 +260,38 @@ fn a_dry_run_reports_the_count_and_writes_nothing() {
     assert_same_bytes(&cleared, &package);
 }
 
-/// The count is the one field only this operation reports, so it is absent
-/// from every other operation's entry and every other verb answers exactly
+/// A report holding a blank carries `strings` on every entry, null where it
+/// does not apply, and its text rows are as wide as its headers; a report
+/// holding none carries no such key, and every other verb answers exactly
 /// as it did before there was a count.
 #[test]
-fn only_the_blank_reports_a_count() {
-    let package = copy_of("only-blank", "plain.xlsx");
-    let batch = Batch {
+fn a_report_holding_a_blank_carries_the_count_on_every_entry_and_no_other_does() {
+    let batch = || Batch {
         operations: vec![op::clearing("Sheet1!B1"), op::blanking()],
     };
+    let dry = |package: &Path, batch: Batch| {
+        verb::run(package, &batch, &Destination::InPlace, true, &Trace::Off)
+    };
 
-    let body = applied(&package, batch);
-    let cleared = in_text(verb::clear(
-        &copy_of("text", "plain.xlsx"),
-        "Sheet1!B1",
-        false,
-        &Destination::InPlace,
-        true,
-        &Trace::Off,
+    let body = envelope(&under_json(dry(&copy_of("json", "plain.xlsx"), batch())));
+    let text = in_text(dry(&copy_of("text", "plain.xlsx"), batch()));
+    let alone = envelope(&under_json(dry(
+        &copy_of("alone", "plain.xlsx"),
+        Batch::of(op::clearing("Sheet1!B1")),
+    )));
+    let cleared = in_text(dry(
+        &copy_of("cleared", "plain.xlsx"),
+        Batch::of(op::clearing("Sheet1!B1")),
     ));
 
-    assert!(body["operations"][0].get("strings").is_none(), "{body}");
+    assert_eq!(body["operations"][0]["strings"], serde_json::Value::Null);
+    assert!(body["operations"][0].get("strings").is_some(), "{body}");
+    assert_eq!(body["operations"][1]["strings"], serde_json::json!(1));
+    assert_eq!(
+        text.stdout,
+        "Sheet1!B1\t\tSheet1!B1\ttrue\t\n\t\t\ttrue\t1\n"
+    );
+    assert!(alone["operations"][0].get("strings").is_none(), "{alone}");
     assert_eq!(cleared.stdout, "Sheet1!B1\t\tSheet1!B1\ttrue\n");
 }
 

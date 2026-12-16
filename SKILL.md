@@ -269,5 +269,5 @@ or renumbered: treat one you do not recognise as a failure and read
 
 Read `ok`, not the presence of a field. Changes are additive: ignore a field
 or an `error.code` you do not recognise, and do not depend on field order. A
-field that does not apply is `null` rather than absent, except `strings`, which
-only a `strings.blank` entry carries.
+field that does not apply is `null` rather than absent; `strings` is there only
+in a report holding a `strings.blank`, and `null` on its other entries.

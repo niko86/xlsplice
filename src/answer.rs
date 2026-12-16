@@ -1259,11 +1259,12 @@ struct OperationEntry {
     /// The operand exactly as it was given, or `null` for an operation that
     /// names none: the calculation flag is the workbook's, not a cell's.
     target: Option<String>,
-    /// How many unused strings a `strings.blank` emptied. Absent, rather
-    /// than null, from every other operation's entry, so that no other verb
-    /// answers differently for its being here.
+    /// How many unused strings a `strings.blank` emptied, and `null` on
+    /// every other entry of a report that holds one. A report holding none
+    /// carries no such key at all, so that no batch without one answers
+    /// differently for its being here.
     #[serde(skip_serializing_if = "Option::is_none")]
-    strings: Option<usize>,
+    strings: Option<Option<usize>>,
 }
 
 #[derive(Serialize)]
@@ -1280,7 +1281,7 @@ struct PartsEntry {
 /// operations were given. What the envelope says about the parts and the
 /// output path has no row of its own: the stable interface is `--json`.
 impl OperationEntry {
-    fn of(operation: &OperationReport) -> Self {
+    fn of(operation: &OperationReport, counted: bool) -> Self {
         let at = operation.address.as_ref();
         OperationEntry {
             address: at.map(ToString::to_string),
@@ -1289,7 +1290,7 @@ impl OperationEntry {
             name: operation.name.clone(),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
-            strings: operation.strings,
+            strings: counted.then_some(operation.strings),
         }
     }
 }
@@ -1321,9 +1322,20 @@ impl Entry<4> for OperationEntry {
 }
 
 pub fn written(report: &Report) -> Result<Answer> {
+    // A batch that blanks strings says how many, on every entry and in a
+    // column of its own; one that does not is laid out exactly as it was
+    // before there was a count.
+    let counted = report
+        .operations
+        .iter()
+        .any(|entry| entry.strings.is_some());
     let payload = WriteReport {
         dry_run: report.dry_run,
-        operations: report.operations.iter().map(OperationEntry::of).collect(),
+        operations: report
+            .operations
+            .iter()
+            .map(|operation| OperationEntry::of(operation, counted))
+            .collect(),
         output: report.output.display().to_string(),
         parts: PartsEntry {
             added: report.parts.added.clone(),
@@ -1331,13 +1343,7 @@ pub fn written(report: &Report) -> Result<Answer> {
             removed: report.parts.removed.clone(),
         },
     };
-    // A batch that blanks strings says how many in a column of its own; one
-    // that does not is laid out exactly as it was before there was one.
-    match payload
-        .operations
-        .iter()
-        .any(|entry| entry.strings.is_some())
-    {
+    match counted {
         false => Ok(Answer::table(
             payload,
             &OperationEntry::HEADERS,
@@ -1346,7 +1352,12 @@ pub fn written(report: &Report) -> Result<Answer> {
         true => Ok(Answer::table(payload, &COUNTED_HEADERS, |payload| {
             Box::new(payload.operations.iter().map(|entry| {
                 let mut row = entry.row().to_vec();
-                row.push(entry.strings.map(|n| n.to_string()).unwrap_or_default());
+                row.push(
+                    entry
+                        .strings
+                        .flatten()
+                        .map_or_else(String::new, |n| n.to_string()),
+                );
                 row
             }))
         })),

@@ -94,9 +94,10 @@ are additive, so a consumer must:
   - not depend on the order of an object's fields.
 
 A field that does not apply is null rather than absent, so every member of a
-list carries the keys the others carry. The one exception is `strings`, the
-count a `strings.blank` reports: it is absent from every other operation's
-entry, so that no other operation answers differently for its being there.
+list carries the keys the others carry. A key a later version adds for one
+kind of operation is the one exception: `strings`, the count a `strings.blank`
+reports, is on every operation's entry of a report that holds one, null where
+it does not apply, and on none of a report that holds none.
 
 THE BATCH DOCUMENT
 

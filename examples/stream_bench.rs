@@ -38,9 +38,15 @@
 //! unless asked for, since at the default size the answer is tens of
 //! millions of cells: pass `ROWS` with them, such as 50,000.
 //!
-//! `RUN` is `cells`, `formulas`, `answer` or `answer-text` for one alone,
-//! which is how to read the peak of one; `cells` and `formulas` both run
-//! when it is not given.
+//! The `write` run is ADR-0012's: one `set` of a cell in the middle of the
+//! sheet, written in place through the batch as the verb writes it, both
+//! passes and the deflate, and it prints the time and the rate over the
+//! whole of it. The resident peak `/usr/bin/time -l` reports is the peak of
+//! the write, which ADR-0012 holds to 200 MB whatever the sheet's size.
+//!
+//! `RUN` is `cells`, `formulas`, `answer`, `answer-text` or `write` for one
+//! alone, which is how to read the peak of one; `cells` and `formulas` both
+//! run when it is not given.
 //!
 //! An example rather than a test, so that CI never runs it.
 
@@ -50,6 +56,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use xlsplice::batch::{self, Batch, Destination, Operation, WriteType};
 use xlsplice::cells::Filter;
 use xlsplice::package::Package;
 use xlsplice::render::render_to;
@@ -79,7 +86,7 @@ const SHEET: &str = "xl/worksheets/sheet1.xml";
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(directory) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: stream_bench DIRECTORY [ROWS] [cells|formulas|answer|answer-text]");
+        eprintln!("usage: stream_bench DIRECTORY [ROWS] [cells|formulas|answer|answer-text|write]");
         return ExitCode::FAILURE;
     };
     let rows = match args.next().map(|rows| rows.parse::<u32>()) {
@@ -97,11 +104,13 @@ fn main() -> ExitCode {
         Some("formulas") => (false, true, None),
         Some("answer") => (false, false, Some(OutputMode::new(true, false))),
         Some("answer-text") => (false, false, Some(OutputMode::new(false, false))),
+        Some("write") => (false, false, None),
         Some(_) => {
-            eprintln!("RUN is `cells`, `formulas`, `answer` or `answer-text`");
+            eprintln!("RUN is `cells`, `formulas`, `answer`, `answer-text` or `write`");
             return ExitCode::FAILURE;
         }
     };
+    let writes = run.as_deref() == Some("write");
     let path = directory.join("stream-bench.xlsx");
     let started = Instant::now();
     let bytes = match build(&path, rows) {
@@ -129,6 +138,10 @@ fn main() -> ExitCode {
     let answered = match answered {
         Some(mode) => formulas.and_then(|()| answer(&path, rows, mode)),
         None => formulas,
+    };
+    let answered = match writes {
+        true => answered.and_then(|()| write(&path, bytes, rows)),
+        false => answered,
     };
     match answered {
         Ok(()) => ExitCode::SUCCESS,
@@ -313,6 +326,33 @@ fn distinct(path: &Path, bytes: u64) -> xlsplice::Result<()> {
         rows.as_array().map_or(0, Vec::len),
         counted,
         rendered.stdout.len(),
+        megabytes(bytes),
+        seconds,
+        megabytes(bytes) / seconds
+    );
+    Ok(())
+}
+
+/// Write one number into the cell of the first column in the middle row,
+/// in place, as `set` does, and report.
+fn write(path: &Path, bytes: u64, rows: u32) -> xlsplice::Result<()> {
+    let target = format!("Bench!A{}", rows / 2 + 1);
+    let started = Instant::now();
+    let report = batch::run(
+        path,
+        &Batch::of(Operation::Set {
+            target: target.clone(),
+            write_type: WriteType::Number,
+            value: "7".to_owned(),
+            replace_formula: false,
+        }),
+        &Destination::InPlace,
+        false,
+    )?;
+    let seconds = started.elapsed().as_secs_f64();
+    println!(
+        "wrote {target}, changing {:?}, {:.1} MB of sheet XML, in {:.2} s, both passes and the deflate: {:.0} MB/s",
+        report.parts.changed,
         megabytes(bytes),
         seconds,
         megabytes(bytes) / seconds

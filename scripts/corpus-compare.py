@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Compare what two builds of xlsplice write, over every package of a corpus.
 
-    python3 -I scripts/corpus-compare.py [--base REF] [--tty-every N] [--names] [DIR ...]
+    python3 -I scripts/corpus-compare.py [--base REF] [--writes] [--tty-every N] [--names] [DIR ...]
 
-The base is a git ref, `master` unless given; the other side is this
-checkout's working tree, uncommitted changes and all. Both are built here,
+The base is a git ref. Unless one is given it is `origin/master`, fetched
+first: the local `master` can be behind it, and on 2026-12-16 a comparison
+ran against a local `master` a merge behind without saying so. The other
+side is this checkout's working tree, uncommitted changes and all. Both are built here,
 each into its own target directory under target/corpus-compare/, the base
 from its own detached worktree, and both binaries are named `xlsplice` so
 that what clap writes about itself is the same on both sides. Nothing is
@@ -13,14 +15,31 @@ beside it, and on 2026-12-10 one did, and reported 3,538 differences that
 were not there.
 
 The packages are every .xlsx and .xlsm under each DIR, or under
-XLSPLICE_CORPUS when no DIR is given, skipping Office lock files (`~$`) and
-any directory named `src`. They are read where they are and never copied.
+XLSPLICE_CORPUS when no DIR is given, as `scripts/corpus.py` finds them: it
+is the one home of which files count. They are read where they are and never
+copied.
 
 Each package is put through every reading verb (`sheets`, `names`, `props
 get`, `calc`, `diff` against itself, `cells` plain, under `--r1c1` and under
 `--formulas --strings`, `merged`, `validations`, `formulas`, `get` plain and
 under `--r1c1` on a handful of its cells and three cells it does not hold)
-and one `set --dry-run`, each with and without `--json`, down a pipe. For
+and one `set --dry-run`, each with and without `--json`, down a pipe.
+
+None of those writes a package, so with `--writes` each package is also put
+through the writing verbs: `calc --full-calc-on-load`, a `set` of a number
+far below the used range, a `set --replace-formula` of text at A1, a `clear
+--replace-formula` of one cell and of a small range, and a block of a small
+CSV file with `set --csv`, at A1 with `--replace-formula` and far below the
+used range, each with and without `--json`. The block at A1 is often refused,
+since it cuts a merged area in most packages, so the one far below is what
+proves a block's written bytes. Each write runs on the base and then on the head with the same
+`--out` path, so that a path either prints is the same on both sides, and
+what is compared is the exit code, stdout, stderr and the bytes of the
+package written. A written package is derived from the corpus, so it is
+written under the system's temporary directory, never inside this
+repository, and deleted as soon as both sides are read.
+
+For
 every Nth package (`--tty-every`, 10 unless given; 0 for none) four of them
 are run again on a terminal, which is where JSON is pretty and rows are an
 aligned table. The terminal is a pseudo-terminal in raw mode, read directly:
@@ -41,14 +60,27 @@ import json
 import os
 import pty
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import tty
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "target" / "corpus-compare"
+DEFAULT_BASE = "origin/master"
+
+# `python3 -I` leaves the script's own directory off the path, which is what
+# keeps a planted module out; this puts back only that directory, to reach
+# the module beside it that says which files are packages.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from corpus import directories, packages  # noqa: E402
+
+# The block the write cases put at A1: a number, text, and an empty field,
+# which clears its cell.
+BLOCK = "1,two\n,4\n"
 
 
 def built(ref):
@@ -124,25 +156,56 @@ def on_a_terminal(binary, args):
     return process.returncode, b"".join(written[leader]), b"".join(written[errors])
 
 
-def packages(dirs):
-    found = []
-    for root in dirs:
-        for directory, subdirectories, files in os.walk(root):
-            subdirectories[:] = sorted(d for d in subdirectories if d != "src")
-            for name in sorted(files):
-                if name.startswith("~$") or not name.lower().endswith((".xlsx", ".xlsm")):
-                    continue
-                found.append(os.path.join(directory, name))
-    return found
+def written(binary, args, out):
+    """Run a write to `out`, and give back what it said and the package it wrote."""
+    at = args.index("--")
+    code, stdout, stderr = piped(binary, [*args[:at], "--out", out, *args[at:]])
+    try:
+        with open(out, "rb") as package:
+            return code, stdout, stderr, package.read()
+    except FileNotFoundError:
+        return code, stdout, stderr, None
+    finally:
+        if os.path.exists(out):
+            os.remove(out)
+
+
+def write_cases(sheets, package, csv):
+    """The writes for one package, as (kind, args): `--out` goes in before `--` when each runs."""
+    verbs = [["calc", "--full-calc-on-load", "@"]]
+    if sheets:
+        quoted = "'" + sheets[0].replace("'", "''") + "'"
+        verbs += [
+            ["set", "--type", "number", "@", f"{quoted}!XFA1048000", "1"],
+            ["set", "--type", "text", "--replace-formula", "@", f"{quoted}!A1", "x"],
+            ["clear", "--replace-formula", "@", f"{quoted}!B2"],
+            ["clear", "--replace-formula", "@", f"{quoted}!B2:D4"],
+            ["set", "--type", "auto", "--replace-formula", "--csv", csv, "@", f"{quoted}!A1"],
+            ["set", "--type", "auto", "--csv", csv, "@", f"{quoted}!XFA1048000"],
+        ]
+    out = []
+    for shape in (["--json"], []):
+        for verb in verbs:
+            at = verb.index("@")
+            args = [*verb[:at], *shape, "--", package, *verb[at + 1 :]]
+            kind = "write " + " ".join(word for word in verb[:at] + shape if word != csv)
+            if ":" in verb[-1]:
+                kind += " (range)"
+            out.append((kind, args))
+    return out
+
+
+def worksheets(base, package):
+    listed = json.loads(piped(base, ["sheets", "--json", "--", package])[1] or b"{}")
+    # A build from before `kind` (#59) lists worksheets only, and says no kind.
+    return [
+        s["name"] for s in listed.get("sheets", []) if s.get("kind", "worksheet") == "worksheet"
+    ]
 
 
 def cases(base, package):
     """Every comparison for one package, as (kind, args, on a terminal)."""
-    listed = json.loads(piped(base, ["sheets", "--json", "--", package])[1] or b"{}")
-    # A build from before `kind` (#59) lists worksheets only, and says no kind.
-    sheets = [
-        s["name"] for s in listed.get("sheets", []) if s.get("kind", "worksheet") == "worksheet"
-    ]
+    sheets = worksheets(base, package)
     read = json.loads(piped(base, ["cells", "--json", "--", package, *sheets])[1] or b"{}")
     targets = []
     for block in read.get("sheets", []):
@@ -184,12 +247,18 @@ def cases(base, package):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--base", default="master")
+    parser.add_argument("--base")
+    parser.add_argument("--writes", action="store_true")
     parser.add_argument("--tty-every", type=int, default=10)
     parser.add_argument("--names", action="store_true")
     parser.add_argument("dirs", nargs="*")
     options = parser.parse_args()
-    dirs = options.dirs or [d for d in [os.environ.get("XLSPLICE_CORPUS")] if d]
+    if options.base is None:
+        options.base = DEFAULT_BASE
+        fetched = subprocess.run(["git", "fetch", "--quiet", "origin", "master"], cwd=ROOT)
+        if fetched.returncode:
+            print(f"could not fetch origin: comparing with {DEFAULT_BASE} as last fetched", file=sys.stderr)
+    dirs = directories(options.dirs)
     if not dirs:
         print("no corpus: give a directory, or set XLSPLICE_CORPUS", file=sys.stderr)
         return 2
@@ -213,6 +282,11 @@ def compared_all(options, found, base, head):
     print(f"head the working tree at {git('rev-parse', '--short', 'HEAD')}{dirty}")
     print(f"{len(found)} packages", flush=True)
 
+    scratch = tempfile.mkdtemp(prefix="xlsplice-corpus-compare-")
+    csv = os.path.join(scratch, "block.csv")
+    with open(csv, "w", encoding="utf-8", newline="") as block:
+        block.write(BLOCK)
+
     def compare(numbered):
         number, package = numbered
         results = []
@@ -221,19 +295,26 @@ def compared_all(options, found, base, head):
                 continue
             run = on_a_terminal if terminal else piped
             results.append((number, package, kind, run(base, args) == run(head, args)))
+        if options.writes:
+            out = os.path.join(scratch, f"{number}{Path(package).suffix.lower()}")
+            for kind, args in write_cases(worksheets(base, package), package, csv):
+                results.append((number, package, kind, written(base, args, out) == written(head, args, out)))
         return results
 
     compared, differing, by_kind, first = 0, 0, {}, []
-    with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
-        for results in pool.map(compare, enumerate(found, 1)):
-            for number, package, kind, same in results:
-                compared += 1
-                if same:
-                    continue
-                differing += 1
-                by_kind[kind] = by_kind.get(kind, 0) + 1
-                if len(first) < 5:
-                    first.append(f"package {number}" + (f" ({package})" if options.names else "") + f": {kind}")
+    try:
+        with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+            for results in pool.map(compare, enumerate(found, 1)):
+                for number, package, kind, same in results:
+                    compared += 1
+                    if same:
+                        continue
+                    differing += 1
+                    by_kind[kind] = by_kind.get(kind, 0) + 1
+                    if len(first) < 5:
+                        first.append(f"package {number}" + (f" ({package})" if options.names else "") + f": {kind}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
     print(f"comparisons {compared}, differences {differing}")
     for kind, count in sorted(by_kind.items()):

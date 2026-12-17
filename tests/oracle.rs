@@ -58,6 +58,11 @@
 //! Then a single-cell dynamic array replaced by a value (#113), its cell left
 //! without the `cm` that pointed at the metadata part's record for it.
 //!
+//! Then what a block writes (#124): cells and whole rows the sheet did not
+//! hold, numbers and inline text, put in by one batch that also sets the
+//! flag; and a whole shared group written over with values under
+//! `--replace-formula`.
+//!
 //! Then the fixed operation set of [`support::corpus`] over every fixture,
 //! and over every corpus package where there is a corpus. That set is what
 //! the byte-preservation suite in `corpus.rs` puts a whole package through;
@@ -967,6 +972,137 @@ fn a_mixed_batch_opens_clean() {
     );
 
     assert_verdict(&path, Verdict::Clean, "a mixed batch in one rebuild");
+}
+
+/// The entry a verb's envelope gives for the operation at `index`, the verb
+/// held to having come back with exit 0.
+fn landed(rendered: &xlsplice::render::Rendered, index: usize) -> serde_json::Value {
+    assert_eq!(rendered.exit, 0, "{}", rendered.stdout);
+    envelope(rendered)["operations"][index].clone()
+}
+
+/// #124: a block putting in cells and rows the sheet does not hold, mixing
+/// numbers and inline text, written by one `apply` batch that also sets the
+/// flag. The feature fixture's Inputs sheet holds rows 1 to 5 and 7, so a
+/// block over F4:H9 puts cells into rows 4, 5 and 7 after the cells they
+/// hold, puts row 6 in the gap between them, and puts rows 8 and 9 in after
+/// the last; G7, which the row holds, is written over. Column G is styled
+/// with a date format and row 7 with a custom format, so the cells put in
+/// under them take those styles, and the text under the date style is text.
+#[test]
+#[ignore = "drives Excel"]
+fn a_block_putting_in_cells_and_rows_with_the_flag_opens_clean() {
+    let path = copy_of("oracle-block-inserted", "feature.xlsx");
+    let values = path.beside("inserted.csv");
+    std::fs::write(&values, "1,a,2\n3,b,4\n5,c,6\n7,d,8\n9,e,10\n11,f,12\n")
+        .expect("the case writes its CSV");
+    let batch = path.beside("batch.json");
+    std::fs::write(
+        &batch,
+        serde_json::json!([
+            {"op": "set", "target": "Inputs!F4", "type": "auto", "csv": values},
+            {"op": "calc", "full_calc_on_load": true},
+        ])
+        .to_string(),
+    )
+    .expect("the case writes its batch");
+
+    let rendered = under_json(verb::apply(
+        &path,
+        &batch,
+        false,
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    ));
+    let entry = landed(&rendered, 0);
+    assert_eq!(
+        (&entry["inserted"], &entry["written"], &entry["cleared"]),
+        (
+            &serde_json::json!(17),
+            &serde_json::json!(1),
+            &serde_json::json!(0)
+        ),
+        "{entry}"
+    );
+    let sheet = part_text(&path, SHEET1);
+    for wanted in [
+        r#"<c r="E4"><f t="shared" si="0"/><v>8</v></c><c r="F4"><v>1</v></c><c r="G4" s="2" t="inlineStr"><is><t>a</t></is></c><c r="H4"><v>2</v></c></row>"#,
+        r#"<row r="6"><c r="F6"><v>5</v></c><c r="G6" s="2" t="inlineStr"><is><t>c</t></is></c><c r="H6"><v>6</v></c></row>"#,
+        r#"<c r="F7" s="1"><v>7</v></c><c r="G7" s="3" t="inlineStr"><is><t>d</t></is></c><c r="H7" s="1"><v>8</v></c></row>"#,
+        r#"<row r="9"><c r="F9"><v>11</v></c><c r="G9" s="2" t="inlineStr"><is><t>f</t></is></c><c r="H9"><v>12</v></c></row></sheetData>"#,
+    ] {
+        assert!(
+            sheet.contains(wanted),
+            "the block must have written {wanted} for this to be the case it is: {sheet}"
+        );
+    }
+    assert!(
+        part_text(&path, WORKBOOK).contains(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#),
+        "the flag must have been set in the same batch"
+    );
+
+    assert_verdict(
+        &path,
+        Verdict::Clean,
+        "a block putting in cells and rows, with the flag",
+    );
+}
+
+/// #124: a block over cells the sheet holds, taking the feature fixture's
+/// shared group `Inputs!E2:E5` whole under `--replace-formula`, so that every
+/// cell of it, master and children, is left a value and no formula, and the
+/// group's four calc chain entries go with them.
+#[test]
+#[ignore = "drives Excel"]
+fn a_block_replacing_a_whole_shared_group_opens_clean() {
+    let path = copy_of("oracle-block-group", "feature.xlsx");
+    let values = path.beside("group.csv");
+    std::fs::write(&values, "10\n20\n30\n40\n").expect("the case writes its CSV");
+
+    let rendered = under_json(verb::run(
+        &path,
+        &Batch::of(xlsplice::batch::Operation::Set {
+            target: "Inputs!E2".to_owned(),
+            write_type: WriteType::Number,
+            value: None,
+            csv: Some(values),
+            replace_formula: true,
+        }),
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    ));
+    let entry = landed(&rendered, 0);
+    assert_eq!(
+        (&entry["written"], &entry["formulas"]),
+        (&serde_json::json!(4), &serde_json::json!(4)),
+        "the whole group must have been written over: {entry}"
+    );
+    let sheet = part_text(&path, SHEET1);
+    for wanted in [
+        r#"<c r="E2"><v>10</v></c>"#,
+        r#"<c r="E3"><v>20</v></c>"#,
+        r#"<c r="E4"><v>30</v></c>"#,
+        r#"<c r="E5"><v>40</v></c>"#,
+    ] {
+        assert!(
+            sheet.contains(wanted),
+            "the block must have left {wanted} for this to be the case it is: {sheet}"
+        );
+    }
+    assert!(!sheet.contains(r#"t="shared""#), "{sheet}");
+    assert!(
+        part_text(&path, "xl/calcChain.xml")
+            .ends_with(r#"<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="E1" i="1"/><c r="D1" i="1"/></calcChain>"#),
+        "the chain must keep only the two plain formulas' entries"
+    );
+
+    assert_verdict(
+        &path,
+        Verdict::Clean,
+        "a block replacing a whole shared group",
+    );
 }
 
 /// Every output of the byte-preservation cases, put in front of Excel: the

@@ -1639,9 +1639,9 @@ fn add_the_new_properties<R: Read + Seek>(
 /// What goes into one element is a question about the part rather than about
 /// any one operation. Over one snapshot two operations writing cells of one
 /// absent row cannot see each other, and both would put the row in; two
-/// putting cells into one row written self-closing, as Excel writes a row
-/// holding no cell, would each open it, and so would two putting rows into
-/// sheet data written `<sheetData/>`. So it is asked once, of the batch, the
+/// putting cells into one row written self-closing would each open it, and
+/// so would two putting rows into sheet data written `<sheetData/>`, both
+/// shapes common in packages Excel saved (see [`worksheet::cells_put_in`]). So it is asked once, of the batch, the
 /// way an emptied calc chain and a package's new properties are, and every
 /// cell an operation puts in, into a row the sheet holds or not, is put in
 /// here (#127).
@@ -1669,7 +1669,7 @@ fn put_the_insertions_in<R: Read + Seek>(
     }
     for (part, members) in by_part {
         let cells: Vec<NewCell> = members.iter().map(|(_, cell)| cell.clone()).collect();
-        let splices = opened.read_part(&part, |xml| worksheet::insertions(xml, &cells))?;
+        let splices = opened.read_part(&part, |xml| worksheet::cells_put_in(xml, &cells))?;
         wanted.merge(part, PartEdit::Splice(splices), "the insertions")?;
         for (index, _) in members {
             wanted.credit(index);
@@ -1691,8 +1691,9 @@ fn put_the_insertions_in<R: Read + Seek>(
 /// whatever this comes back with.
 ///
 /// A cell the part does not hold is answered as one to put there, and the
-/// batch puts it in, with the row it would sit in where that is missing too. There is nothing to replace in a cell that was not there, so a
-/// formula never is.
+/// batch puts it in, with the row it would sit in where that is missing too.
+/// There is nothing to replace in a cell that was not there, so a formula
+/// never is.
 ///
 /// `licensed` is whether the operation said a formula may be replaced. A
 /// formula that is replaced goes with the value that replaces it, because

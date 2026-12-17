@@ -65,25 +65,25 @@ fn one_at_a_time(package: &Path, writes: &[Write]) {
     }
 }
 
-/// `writes` made as one batch, through `apply` and so by the two passes, in
-/// place.
-fn applied(package: &Path, writes: &[Write]) {
+/// The batch written as the JSON `batch`, made through `apply` and so by the
+/// two passes, in place.
+fn applied(package: &Path, batch: &str) {
     let path = package.with_file_name("batch.json");
-    std::fs::write(&path, batch_of(writes)).expect("the test writes its batch");
+    std::fs::write(&path, batch).expect("the test writes its batch");
     let out = binary::run(&[
         "apply",
         package.to_str().expect("a temporary path is text"),
         path.to_str().expect("a temporary path is text"),
     ]);
-    assert_eq!(exit_code(&out), 0, "apply {writes:?}: {}", stderr(&out));
+    assert_eq!(exit_code(&out), 0, "apply {batch}: {}", stderr(&out));
 }
 
-/// `writes` made as one batch by the tree, in place.
-fn by_the_tree(package: &Path, writes: &[Write]) {
-    let batch = Batch::parse(&batch_of(writes)).expect("the test writes a batch");
-    batch::decide(package, &batch, WritePath::Tree)
+/// The batch written as the JSON `batch`, made by the tree, in place.
+fn by_the_tree(package: &Path, batch: &str) {
+    let asked = Batch::parse(batch).expect("the test writes a batch");
+    batch::decide(package, &asked, WritePath::Tree)
         .and_then(|decided| decided.write(&Destination::InPlace))
-        .unwrap_or_else(|err| panic!("the tree writes {writes:?}: {err}"));
+        .unwrap_or_else(|err| panic!("the tree writes {batch}: {err}"));
 }
 
 /// The guarantee: `writes` as one batch, by either path, is the package the
@@ -101,8 +101,8 @@ fn as_one_at_a_time(
     let tree = built(&format!("{label}-tree"), &build);
 
     one_at_a_time(&singly, writes);
-    applied(&two_passes, writes);
-    by_the_tree(&tree, writes);
+    applied(&two_passes, &batch_of(writes));
+    by_the_tree(&tree, &batch_of(writes));
 
     assert_same_parts(&singly, &two_passes);
     assert_same_parts(&singly, &tree);
@@ -151,8 +151,9 @@ fn sets_into_absent_rows_of_an_empty_sheet_data_are_the_sets_one_at_a_time() {
 /// Cells put into a row the sheet holds but which holds no cells, two and
 /// then three of them, each in both orders, open the row once and go in in
 /// column order, as the `set`s one at a time put them in: in a row written
-/// as bare as `<row r="20"/>`, and in one written as Excel writes a row
-/// carrying a format, whose style each cell put in takes.
+/// as bare as `<row r="20"/>`, and in one carrying a format of its own,
+/// written with the attributes the fixture's row 7 carries, whose style each
+/// cell put in takes.
 #[test]
 fn sets_into_one_self_closing_row_are_the_sets_one_at_a_time() {
     let two: &[Write] = &[("Inputs!B20", "number", "2"), ("Inputs!C20", "text", "c")];
@@ -190,8 +191,9 @@ fn sets_into_one_self_closing_row_are_the_sets_one_at_a_time() {
 }
 
 /// Cells into a self-closing row of one sheet and rows into the `<sheetData/>`
-/// of another, in one batch, land, each element opened once, as the `set`s
-/// one at a time leave them.
+/// of another, in one batch and interleaved, land, each element opened once,
+/// as the `set`s one at a time leave them. What this adds to the two above is
+/// two parts settled in one batch, each taking only its own insertions.
 #[test]
 fn a_self_closing_row_and_an_empty_sheet_data_take_their_insertions_in_one_batch() {
     let writes: &[Write] = &[
@@ -236,18 +238,8 @@ fn a_set_and_a_block_into_one_self_closing_row_open_it_once() {
             ("Inputs!D20", "number", "2"),
         ],
     );
-    let path = two_passes.with_file_name("batch.json");
-    std::fs::write(&path, &batch).expect("the test writes its batch");
-    let out = binary::run(&[
-        "apply",
-        two_passes.to_str().expect("a temporary path is text"),
-        path.to_str().expect("a temporary path is text"),
-    ]);
-    assert_eq!(exit_code(&out), 0, "{}", stderr(&out));
-    let asked = Batch::parse(&batch).expect("the test writes a batch");
-    batch::decide(&tree, &asked, WritePath::Tree)
-        .and_then(|decided| decided.write(&Destination::InPlace))
-        .unwrap_or_else(|err| panic!("the tree writes the batch: {err}"));
+    applied(&two_passes, &batch);
+    by_the_tree(&tree, &batch);
 
     assert_same_parts(&singly, &two_passes);
     assert_same_parts(&singly, &tree);

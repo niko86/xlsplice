@@ -677,7 +677,7 @@ pub fn cells_inserted(row: Node, source: &str, cells: &[NewCell]) -> Result<Vec<
 /// This is what a write answers with rather than a splice, because what else
 /// goes into the same row, or into the same sheet data, is not something one
 /// cell can know: the batch puts every cell into each element at once
-/// ([`insertions`]).
+/// ([`cells_put_in`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewCell {
     /// Where it goes.
@@ -694,11 +694,13 @@ pub struct NewCell {
 /// put into the sheet data holding theirs, as [`rows_inserted`] puts them in.
 ///
 /// Everything a batch puts into one element is put in here at once, because
-/// an element written self-closing, as Excel writes a row holding no cell and
-/// sheet data holding no row, has to be opened to take its first child, and
-/// two splices each opening it would overlap. So each element is opened once,
-/// and what goes into it goes in in row or column order, which is what the
-/// cells put in one at a time come to (#127).
+/// an element written self-closing has to be opened to take its first child,
+/// and two splices each opening it would overlap. Excel writes both shapes:
+/// over the large corpus, in aggregate counts taken for #127, 888 sheets in
+/// 325 packages are written `<sheetData/>`, and 22,318 rows in 349 packages
+/// hold no cells. So each element is opened once, and what goes into it goes
+/// in in row or column order, which is what the cells put in one at a time
+/// come to.
 ///
 /// The part is parsed here rather than handed in parsed. Where a cell or a
 /// row goes is a question about the part and nothing else, so everything it
@@ -706,7 +708,7 @@ pub struct NewCell {
 /// and the row or the sheet data each goes into. The splices' byte ranges
 /// are ranges of `xml`, which is the text every other edit to this part is
 /// ranged against.
-pub fn insertions(xml: &str, cells: &[NewCell]) -> Result<Vec<Splice>> {
+pub fn cells_put_in(xml: &str, cells: &[NewCell]) -> Result<Vec<Splice>> {
     let document = parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
     let mut by_row: BTreeMap<u32, Vec<NewCell>> = BTreeMap::new();
@@ -1646,7 +1648,7 @@ mod tests {
             Located::InRow(row) => {
                 vec![cell_inserted(row, xml, cell, style, written).expect("the row is spliceable")]
             }
-            Located::InSheetData(_) => insertions(
+            Located::InSheetData(_) => cells_put_in(
                 xml,
                 &[NewCell {
                     at: cell,
@@ -1747,10 +1749,10 @@ mod tests {
         }];
 
         let unparseable =
-            insertions("<worksheet><sheetData>", &cells).expect_err("that part is not valid XML");
+            cells_put_in("<worksheet><sheetData>", &cells).expect_err("that part is not valid XML");
         let not_a_worksheet =
-            insertions(r#"<sst xmlns="x"/>"#, &cells).expect_err("that is not a worksheet");
-        let no_sheet_data = insertions(&format!(r#"<worksheet xmlns="{NS}"/>"#), &cells)
+            cells_put_in(r#"<sst xmlns="x"/>"#, &cells).expect_err("that is not a worksheet");
+        let no_sheet_data = cells_put_in(&format!(r#"<worksheet xmlns="{NS}"/>"#), &cells)
             .expect_err("that sheet has nowhere to put a row");
 
         assert_eq!(unparseable.code(), ErrorCode::Unreadable);

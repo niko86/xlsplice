@@ -294,12 +294,17 @@ pub enum Command {
         landing: Landing,
     },
 
-    /// Empty one cell, named by an address or a defined name.
+    /// Empty one cell, named by an address or a defined name, or every cell
+    /// of a range.
     ///
     /// The cell keeps its element and its style and loses its value, its type
     /// and any inline string, which is how Excel leaves a cell whose contents
-    /// were deleted. A cell holding a formula is refused.
-    #[command(after_help = "Example:\n  xlsplice clear book.xlsx Inputs!A1")]
+    /// were deleted. A cell holding a formula is refused. A range is the same
+    /// clear done to every cell in it: a cell the sheet does not hold is not
+    /// put in, and a range holding any formula is refused whole.
+    #[command(
+        after_help = "Examples:\n  xlsplice clear book.xlsx Inputs!A1\n  xlsplice clear book.xlsx Inputs!B2:D9"
+    )]
     Clear {
         /// The package to write. Written in place unless `--out` is given.
         #[arg(value_name = "FILE")]
@@ -307,7 +312,8 @@ pub enum Command {
 
         /// The cell to empty: `Sheet!A1`, a workbook-scoped defined name, or
         /// `Sheet!Name` for one scoped to a sheet. A name resolves to its
-        /// anchor.
+        /// anchor. Or a range by address, `Sheet!A1:B2`, to empty every cell
+        /// in it.
         #[arg(value_name = "TARGET")]
         target: String,
 

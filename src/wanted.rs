@@ -286,6 +286,7 @@ mod tests {
                 .map(|(part, edit)| ((*part).to_owned(), edit.clone()))
                 .collect(),
             into_a_new_row: None,
+            cleared: None,
         }
     }
 

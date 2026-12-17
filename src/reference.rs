@@ -117,11 +117,55 @@ impl Area {
         columns.contains(&cell.column) && rows.contains(&cell.row)
     }
 
+    /// The area's bottom-right cell: the greatest column and the greatest
+    /// row of its corners, whichever way round they were written.
+    pub fn far_corner(self) -> Cell {
+        let to = self.to.unwrap_or(self.from);
+        Cell {
+            column: self.from.column.max(to.column),
+            row: self.from.row.max(to.row),
+        }
+    }
+
+    /// The same area with its top-left corner written first, which is how a
+    /// report spells a range whichever way round the caller gave it. An area
+    /// of one cell written alone stays one cell written alone.
+    pub fn top_left_first(self) -> Self {
+        Area {
+            from: self.anchor(),
+            to: self.to.map(|_| self.far_corner()),
+        }
+    }
+
+    /// The top-left cell of the cells this area and `other` both hold, or
+    /// `None` where they hold none in common.
+    pub fn overlap(self, other: Area) -> Option<Cell> {
+        let (near, far) = (self.anchor(), self.far_corner());
+        let (other_near, other_far) = (other.anchor(), other.far_corner());
+        let corner = Cell {
+            column: near.column.max(other_near.column),
+            row: near.row.max(other_near.row),
+        };
+        (corner.column <= far.column.min(other_far.column)
+            && corner.row <= far.row.min(other_far.row))
+        .then_some(corner)
+    }
+
     /// The area in A1 form, without `$`: one cell, or two around a colon.
     pub fn a1(self) -> String {
         match self.to {
             Some(to) => format!("{}:{}", self.from.a1(), to.a1()),
             None => self.from.a1(),
+        }
+    }
+}
+
+impl From<Cell> for Area {
+    /// The area of one cell, written alone.
+    fn from(cell: Cell) -> Self {
+        Area {
+            from: cell,
+            to: None,
         }
     }
 }
@@ -579,6 +623,45 @@ mod tests {
         let one = Area::parse("D4").expect("the test names an area");
         assert!(one.contains(cell("D4")));
         assert!(!one.contains(cell("D5")));
+    }
+
+    #[test]
+    fn an_area_written_top_left_first_spans_the_same_cells_from_its_anchor() {
+        for (text, written) in [
+            ("B2:C3", "B2:C3"),
+            ("C3:B2", "B2:C3"),
+            ("C2:B3", "B2:C3"),
+            ("B3:C2", "B2:C3"),
+            ("D4", "D4"),
+            ("D4:D4", "D4:D4"),
+        ] {
+            let area = Area::parse(text).expect("the test names an area");
+            assert_eq!(area.top_left_first().a1(), written, "{text}");
+        }
+    }
+
+    #[test]
+    fn two_areas_overlap_from_the_top_left_cell_they_share() {
+        let area = |text| Area::parse(text).expect("the test names an area");
+        for (one, other, shared) in [
+            ("A1:C3", "B2:D4", Some("B2")),
+            ("C3:A1", "D4:B2", Some("B2")),
+            ("A1:C3", "C3", Some("C3")),
+            ("A1:A5", "A3", Some("A3")),
+            ("A1:C3", "D1:E3", None),
+            ("A1:C3", "A4", None),
+        ] {
+            assert_eq!(
+                area(one).overlap(area(other)).map(Cell::a1).as_deref(),
+                shared,
+                "{one} and {other}"
+            );
+            assert_eq!(
+                area(other).overlap(area(one)).map(Cell::a1).as_deref(),
+                shared,
+                "{other} and {one}"
+            );
+        }
     }
 
     #[test]

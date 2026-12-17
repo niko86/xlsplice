@@ -22,7 +22,8 @@
 //! the edits it wants made to each part, and the package is rebuilt around
 //! them. A worksheet part it writes into is read and written in
 //! [`two_passes`] over it, the first by the same walker the read verbs use,
-//! so a write holds no more of a sheet than the rows it writes into.
+//! so a write holds no more of a sheet than the rows it writes into. A
+//! _block_ is kept off a table's header row by what [`tables`] reads of it.
 //!
 //! See `CONTEXT.md` for the vocabulary, `docs/adr/` for the decisions.
 
@@ -53,6 +54,7 @@ pub mod splice;
 pub mod strings;
 pub mod styles;
 pub mod sweep;
+pub mod tables;
 pub mod target;
 pub mod two_passes;
 pub mod unused_strings;

@@ -153,11 +153,12 @@ number where it reads as one and text otherwise, and an empty field is the
 clear of its cell; a short row is read as padded with empty fields. A cell the
 block gives a value that the sheet does not hold is put in, and its row with it,
 as a single set puts one in. A block over a formula is held to the rules a range
-clear is, and sets nothing on the workbook: a \"calc\" in the same batch sets
-full calculation on load. Its entry in the report gives its range where a cell
-would go, \"cells\" changed, \"written\" with a value, \"cleared\" by an empty
-field, \"inserted\" where the sheet held none, and \"formulas\" replaced, each
-null on every other entry.
+clear is. A block covering only part of a merged area, or any cell of a table's
+header row, is refused. A block sets nothing on the workbook: a \"calc\" in the
+same batch sets full calculation on load. Its entry in the report gives its
+range where a cell would go, \"cells\" changed, \"written\" with a value,
+\"cleared\" by an empty field, \"inserted\" where the sheet held none, and
+\"formulas\" replaced, each null on every other entry.
 
 A batch is a set of edits over the package as it was read, not a sequence over
 a document that changes under it. So one cell cannot be named twice, and

@@ -213,7 +213,9 @@ read as padded with empty fields. Each field is the `set` of its cell under
 one and text otherwise; an empty field is the `clear` of its cell. A cell the
 block gives a value that the sheet does not hold is put in, and its row with it,
 as a single `set` puts one in. A block over a formula is held to the rules a
-range clear is, and a block sets nothing on the workbook: put a `calc
+range clear is. A block covering only part of a merged area, or any cell of a
+table's header row, is refused; one over a whole merged area, or over a table's
+body, is written. A block sets nothing on the workbook: put a `calc
 --full-calc-on-load` in the same batch for that. The report gives the range
 where a cell would go, and counts `cells` changed, `written` with a value,
 `cleared` by an empty field, `inserted` and `formulas` replaced.

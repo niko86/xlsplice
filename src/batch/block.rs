@@ -15,7 +15,14 @@
 //!
 //! A formula under a block is held to the range clear's rules, by the range
 //! clear's own judgement ([`super::range::judged`]): refused without the
-//! licence, and with it taken out whole or refused as a _cut_.
+//! licence, and with it taken out whole or refused as a _cut_. A block is
+//! also refused where it would break the shape of the sheet, which no flag
+//! licenses: over only part of a _merged area_, which it writes whole or not
+//! at all, and over any cell of a table's header row, which names the
+//! table's columns, though it may write the table's body ([`crate::tables`]).
+//! Each is read off what the first pass kept of the part, the worksheet
+//! envelope holding both the merged areas and the table parts, so every
+//! refusal is still made before anything is written (ADR-0012).
 //!
 //! A field giving a value to a cell the sheet does not hold puts the cell in,
 //! and the row it sits in where the sheet does not hold that either: an
@@ -49,6 +56,7 @@ use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, MAX_COLUMN, MAX_ROW};
 use crate::splice::{Element, Splice};
 use crate::sweep::{self, Cells, Census, Fields, Insertions, Rule, Sweep};
+use crate::tables::{self, Table};
 use crate::target::Resolution;
 use crate::workbook::DateSystem;
 use crate::worksheet::{self, Located, NewCell, Worksheet};
@@ -216,20 +224,26 @@ pub(super) fn written<R: Read + Seek>(
             "a block names a range of cells, and this one was handed none".to_owned(),
         ));
     };
+    let sheet = at.address.sheet.as_str();
     let (census, shape, tree) = match opened.census(&at.part, area) {
         Some(census) => {
             let shape = opened.read_part(&at.part, |xml| {
-                Shape::of(&worksheet::parsed(xml)?, xml, area)
+                Shape::of(&worksheet::parsed(xml)?, xml, area, sheet)
             })?;
             (census, shape, None)
         }
         None => {
-            let (census, shape, tree) =
-                opened.read_part(&at.part, |xml| counted_off_the_tree(xml, area, &fields))?;
+            let (census, shape, tree) = opened.read_part(&at.part, |xml| {
+                counted_off_the_tree(xml, area, &fields, sheet)
+            })?;
             (census, shape, Some(tree))
         }
     };
-    refused(&census, &shape, &at, area, licensed).map_err(|err| err.within(&at.part))?;
+    let tables = match shape.table_parts.is_empty() {
+        true => Vec::new(),
+        false => tables::read(opened.package(), &at.part, &shape.table_parts)?,
+    };
+    refused(&census, &shape, &tables, &at, area, licensed).map_err(|err| err.within(&at.part))?;
 
     let (edit, into_new_rows) = match tree {
         Some(tree) => (PartEdit::Splice(tree.splices), tree.new_rows),
@@ -269,19 +283,21 @@ pub(super) fn written<R: Read + Seek>(
 }
 
 /// What a block asks of its sheet besides its census: the array formulas and
-/// data tables the part holds, which its guards ask about, whether the part
-/// has sheet data to put a cell into, and what a cell or row put in is
-/// written with.
+/// data tables the part holds, its merged areas and the relationship ids of
+/// its tables, which its guards ask about, whether the part has sheet data
+/// to put a cell into, and what a cell or row put in is written with.
 struct Shape {
     arrays: ArrayFormulas,
+    merged: Vec<Area>,
+    table_parts: Vec<String>,
     sheet_data: bool,
     insertions: Insertions,
 }
 
 impl Shape {
     /// The shape of the part whose text is `xml`, parsed as `document`, for
-    /// a block over `area`.
-    fn of(document: &Document, xml: &str, area: Area) -> Result<Self> {
+    /// a block over `area` of the sheet called `sheet_name`.
+    fn of(document: &Document, xml: &str, area: Area, sheet_name: &str) -> Result<Self> {
         let sheet = Worksheet::of(document)?;
         let prefix = match sheet.sheet_data() {
             Some(data) => Element::of(data, xml)?.prefix().to_owned(),
@@ -290,6 +306,8 @@ impl Shape {
         let area = area.top_left_first();
         Ok(Shape {
             arrays: ArrayFormulas::of(document),
+            merged: worksheet::merged_areas(document, sheet_name)?,
+            table_parts: tables::declared(document)?,
             sheet_data: sheet.sheet_data().is_some(),
             insertions: Insertions {
                 prefix,
@@ -303,17 +321,50 @@ impl Shape {
 
 /// Every refusal of the block over `area` that the sheet decides, made on
 /// what the first pass counted of it (or the tree did), before anything is
-/// written: the range clear's, for the formulas it meets, and then a cell it
-/// gives a value in a sheet with no sheet data to put it in, as a single
-/// cell's write of it is refused. The one home of a block's own refusals of
-/// its range.
+/// written. First what no flag licenses and the block's range alone decides:
+/// a merged area it covers only part of, the first the part declares, and
+/// then a header row of one of `tables`, the first the part declares; then
+/// the range clear's, for the formulas it meets; and then a cell it gives a
+/// value in a sheet with no sheet data to put it in, as a single cell's write
+/// of it is refused. The one home of a block's own refusals of its range.
+///
+/// A table's totals row is not asked about: it is not the header, and a
+/// block over it is written as one over the body is.
 fn refused(
     census: &Census,
     shape: &Shape,
+    tables: &[Table],
     at: &Resolution,
     area: Area,
     licensed: bool,
 ) -> Result<()> {
+    let sheet = &at.address.sheet;
+    let block = spelled(sheet, area.top_left_first());
+    let cut = shape.merged.iter().find(|merged| {
+        area.overlap(**merged).is_some()
+            && !(area.contains(merged.anchor()) && area.contains(merged.far_corner()))
+    });
+    if let Some(merged) = cut {
+        return Err(Error::refused(format!(
+            "block {block} covers only part of the merged area {}: a block writes a merged \
+             area whole or leaves it alone. Take all of it into the block, or none of it.",
+            spelled(sheet, merged.top_left_first())
+        )));
+    }
+    let over = tables.iter().find_map(|table| {
+        let header = table.header()?;
+        area.overlap(header).map(|_| (table, header))
+    });
+    if let Some((table, header)) = over {
+        return Err(Error::refused(format!(
+            "block {block} is over the header row of the table {}, {}: a block may write a \
+             table's body, but not the header naming its columns. Start the block below row \
+             {}, or keep it out of the table.",
+            table.name,
+            spelled(sheet, table.area.top_left_first()),
+            header.far_corner().row()
+        )));
+    }
     judged(census, &shape.arrays, at, area, licensed, Swept::Block)?;
     match census.missing {
         Some(missing) if !shape.sheet_data => Err(nowhere_to_put(&Address {
@@ -333,9 +384,9 @@ struct OffTheTree {
     new_rows: Vec<NewCell>,
 }
 
-/// The census of the block over `area` taken off the tree of the part whose
-/// text is `xml`, the shape of the part, and what the block comes to on it:
-/// a block on a part the tree reads.
+/// The census of the block over `area` of the sheet called `sheet_name`,
+/// taken off the tree of the part whose text is `xml`, the shape of the part,
+/// and what the block comes to on it: a block on a part the tree reads.
 ///
 /// The file is read a row at a time, as the first pass reads it, and each
 /// row's cells are put through the sweep's rule with their fields. Each cell
@@ -345,6 +396,7 @@ fn counted_off_the_tree(
     xml: &str,
     area: Area,
     fields: &Fields,
+    sheet_name: &str,
 ) -> Result<(Census, Shape, OffTheTree)> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
@@ -403,6 +455,6 @@ fn counted_off_the_tree(
         sheet.shared_members(|group, cell| census.member(area, group, cell))?;
     }
     census.done();
-    let shape = Shape::of(&document, xml, area)?;
+    let shape = Shape::of(&document, xml, area, sheet_name)?;
     Ok((census, shape, tree))
 }

@@ -296,9 +296,11 @@ pub enum Command {
         /// is read as padded with empty fields. A cell the block gives a
         /// value that the sheet does not hold is put in, and its row with it,
         /// as a single write puts one in. A block over a formula is held to
-        /// the rules a range clear is. A block sets nothing on the
-        /// workbook: for full calculation when it is next opened, run
-        /// `calc --full-calc-on-load` in the same batch with `apply`.
+        /// the rules a range clear is. A block covering only part of a
+        /// merged area, or any cell of a table's header row, is refused. A
+        /// block sets nothing on the workbook: for full calculation when it
+        /// is next opened, run `calc --full-calc-on-load` in the same batch
+        /// with `apply`.
         #[arg(long, value_name = "PATH", conflicts_with = "value")]
         csv: Option<PathBuf>,
 

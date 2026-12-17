@@ -26,7 +26,10 @@
 //! of it: a write hands it the temporary file [`crate::atomic::replace_with`]
 //! renames, so the package is never whole in memory, and a part given
 //! [`Content::Through`] goes in as it is produced, so it need not be whole
-//! either (ADR-0012). Which file that is, and putting it somewhere safely, is
+//! either (ADR-0012). A part can be read the same way, through
+//! [`Package::streamed`], which keeps nothing of it. A rebuild copies from
+//! the container as it is when the rebuild starts, and refuses one whose
+//! parts are no longer the parts that were read. Which file that is, and putting it somewhere safely, is
 //! another level altogether, and lives in [`crate::atomic`].
 //!
 //! What a package sits on is the caller's to choose: the container is read
@@ -175,6 +178,10 @@ pub struct Package<R> {
     part_paths: Vec<String>,
     text: BTreeMap<String, String>,
     reads: usize,
+    /// The CRC-32 and the size of every part taken out of the container, as
+    /// the container said them when it was read: what a rebuild holds the
+    /// container it writes from to.
+    read: BTreeMap<String, (u32, u64)>,
     origin: Origin,
 }
 
@@ -230,6 +237,7 @@ impl<R: Read + Seek> Package<R> {
             part_paths,
             text: BTreeMap::new(),
             reads: 0,
+            read: BTreeMap::new(),
             origin,
         })
     }
@@ -286,7 +294,35 @@ impl<R: Read + Seek> Package<R> {
             ))
         })?;
         self.reads += 1;
+        self.read
+            .insert(part.to_owned(), (entry.crc32(), entry.size()));
         Ok(bytes)
+    }
+
+    /// Whether the text of `part` is held, having been read whole.
+    #[cfg(test)]
+    pub(crate) fn holds_text(&self, part: &str) -> bool {
+        self.text.contains_key(part)
+    }
+
+    /// Hand `read` one part as stored, decompressed as it is read, and
+    /// answer what it makes of it. Nothing of the part is kept here, which
+    /// is what a part too large to hold is read through (ADR-0012); the
+    /// part is counted as read, and its CRC-32 and size are held to by a
+    /// rebuild, as a part read whole is.
+    pub fn streamed<T>(&mut self, part: &str, read: impl FnOnce(&mut dyn Read) -> T) -> Result<T> {
+        let mut entry = self.archive.by_name(part).map_err(|_| {
+            Error::not_found(format!(
+                "no part '{part}' in {}; the package holds: {}",
+                self.name,
+                self.part_paths.join(", ")
+            ))
+        })?;
+        let answer = read(&mut entry);
+        self.reads += 1;
+        self.read
+            .insert(part.to_owned(), (entry.crc32(), entry.size()));
+        Ok(answer)
     }
 
     /// One part as text. Every part xlsplice parses is UTF-8 XML, so a part
@@ -317,18 +353,42 @@ impl<R: Read + Seek> Package<R> {
     /// file [`crate::atomic::replace_with`] hands a write, or bytes in hand
     /// for a test. A failure part way leaves `out` holding part of a
     /// container, which is the caller's to throw away.
+    ///
+    /// The parts are copied from the container as it is when the rebuild
+    /// starts, opened again for it, not through the handle the parts were
+    /// read through: a rebuild is the second of ADR-0012's two passes, and
+    /// another writer may have saved over the file since the first. So the
+    /// container must still hold the parts it held, in the same order, and
+    /// every part read so far, whole or [`streamed`](Package::streamed),
+    /// must still have the CRC-32 and the size it was read with; where it
+    /// does not, the rebuild fails as `internal`, because what it would
+    /// write was decided against a package that is no longer there.
     pub fn rebuild<W: Write + Seek>(
         &mut self,
         content: &BTreeMap<String, Content>,
         out: W,
     ) -> Result<()> {
         let file = self.name.clone();
+        let mut archive = self.as_read()?;
         let mut writer = ZipWriter::new(out);
-        for index in 0..self.archive.len() {
-            let mut entry = self.archive.by_index(index).map_err(|err| {
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|err| {
                 Error::unreadable(format!("{file}: part {index} cannot be read: {err}"))
             })?;
             let part = entry.name().to_owned();
+            if let Some(&(crc32, size)) = self.read.get(&part)
+                && (entry.crc32(), entry.size()) != (crc32, size)
+            {
+                return Err(changed(
+                    &file,
+                    &format!(
+                        "part '{part}' was read holding {size} bytes under CRC-32 {crc32:08x}, and \
+                         now holds {} under {:08x}",
+                        entry.size(),
+                        entry.crc32()
+                    ),
+                ));
+            }
             let cannot_write = |err: &dyn fmt::Display| {
                 Error::internal(format!("{file}: part '{part}' cannot be written: {err}"))
             };
@@ -370,6 +430,44 @@ impl<R: Read + Seek> Package<R> {
         })?;
         Ok(())
     }
+
+    /// The container opened again, as it is now, and held to the one the
+    /// parts were read from: the same parts in the same order.
+    ///
+    /// A rebuild is the second of ADR-0012's two passes, and what it splices
+    /// was decided against the parts as the first read them, so it is the
+    /// container as it is now that is copied from, not a handle opened
+    /// before another writer saved over the file. Whether the parts the
+    /// first pass read are still those parts is held entry by entry, on the
+    /// CRC-32 and the size each was read with, as the rebuild meets it.
+    fn as_read(&self) -> Result<ZipArchive<Box<dyn Source>>> {
+        let archive = self
+            .opener()
+            .open()
+            .map_err(|err| changed(&self.name, err.message()))?;
+        let paths: Vec<&str> = archive.file_names().collect();
+        if paths != self.part_paths {
+            return Err(changed(
+                &self.name,
+                &format!(
+                    "it was read holding {}, and now holds {}",
+                    self.part_paths.join(", "),
+                    paths.join(", ")
+                ),
+            ));
+        }
+        Ok(archive)
+    }
+}
+
+/// The failure of a rebuild that finds the package is no longer the one its
+/// parts were read from. What was decided was decided against what was read,
+/// so it is not written over what is there now.
+fn changed(file: &str, how: &str) -> Error {
+    Error::internal(format!(
+        "{file} changed while it was being written: {how}. Nothing was written; run the \
+         command again."
+    ))
 }
 
 /// Write what `holds` says a part holds into `out`, the part the container's

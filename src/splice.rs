@@ -55,6 +55,12 @@ impl Splice {
         Splice { order, ..self }
     }
 
+    /// Where this goes among the splices inserting at the same byte: see
+    /// [`Splice::ordered`].
+    pub fn order(&self) -> u32 {
+        self.order
+    }
+
     /// Whether applying this splice to `source` would change a byte. A splice
     /// that would not is how a write of a value already present reports
     /// itself unchanged.

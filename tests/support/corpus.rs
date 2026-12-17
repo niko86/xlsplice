@@ -35,7 +35,7 @@
 
 use std::path::{Path, PathBuf};
 
-use xlsplice::batch::{self, Batch, Destination, Opened, Operation, Report, WriteType};
+use xlsplice::batch::{self, Batch, Destination, Opened, Operation, Report, WritePath, WriteType};
 use xlsplice::declared::CONTENT_TYPES;
 use xlsplice::package::Package;
 use xlsplice::reference::{Address, Cell, MAX_COLUMN, MAX_ROW, quote_sheet_name};
@@ -270,20 +270,26 @@ pub fn applied(
     package: &Path,
     case: &Case,
 ) -> (PathBuf, Report) {
+    applied_by(workspace, package, case, WritePath::TwoPasses)
+}
+
+/// The same, with the worksheet parts read by `write_path`: the tree, for the
+/// reference the two passes are held to.
+pub fn applied_by(
+    workspace: &super::workspace::Workspace,
+    package: &Path,
+    case: &Case,
+    write_path: WritePath,
+) -> (PathBuf, Report) {
     let copy = workspace.copy_from(package);
-    let report = batch::run(
-        &copy,
-        &Batch::of(case.operation.clone()),
-        &Destination::InPlace,
-        false,
-    )
-    .unwrap_or_else(|err| {
-        panic!(
-            "{}: {} must be applied: {err}",
-            package.display(),
-            case.label
-        )
-    });
+    let report =
+        run_by(&copy, &Batch::of(case.operation.clone()), write_path).unwrap_or_else(|err| {
+            panic!(
+                "{}: {} must be applied: {err}",
+                package.display(),
+                case.label
+            )
+        });
     (copy, report)
 }
 
@@ -452,4 +458,10 @@ fn first_missing(held: &[u32], last: u32) -> Option<u32> {
         wanted = number + 1;
     }
     (wanted <= last).then_some(wanted)
+}
+
+/// Apply `batch` to the package at `path` in place, reading its worksheet
+/// parts by `write_path`: what `batch::run` does, with the path chosen.
+pub fn run_by(path: &Path, batch: &Batch, write_path: WritePath) -> xlsplice::Result<Report> {
+    batch::decide(path, batch, write_path)?.write(&Destination::InPlace)
 }

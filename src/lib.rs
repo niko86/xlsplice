@@ -20,7 +20,9 @@
 //! operand becomes a part and a cell.
 //! The write path runs the other way: a [`batch`] of operations answers with
 //! the edits it wants made to each part, and the package is rebuilt around
-//! them.
+//! them. A worksheet part it writes into is read and written in
+//! [`two_passes`] over it, the first by the same walker the read verbs use,
+//! so a write holds no more of a sheet than the rows it writes into.
 //!
 //! See `CONTEXT.md` for the vocabulary, `docs/adr/` for the decisions.
 
@@ -50,6 +52,7 @@ pub mod splice;
 pub mod strings;
 pub mod styles;
 pub mod target;
+pub mod two_passes;
 pub mod unused_strings;
 pub mod validations;
 pub mod verb;

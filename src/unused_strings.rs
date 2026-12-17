@@ -17,7 +17,8 @@
 //! this is one of ADR-0004's settlements, the one a caller asks for by
 //! naming `strings.blank`. A sheet the batch writes is read as the batch
 //! leaves it: one the write path walked is read again, as the second of its
-//! two passes will write it (ADR-0012), and one it read whole has its splices
+//! two passes will write it, a cell a range clear sweeps read as the sweep
+//! leaves it (ADR-0012), and one it read whole has its splices
 //! applied to the text it holds. Every other sheet is read with the walker
 //! the read verbs use, so a sheet too large for a tree costs no more here
 //! than under `cells` (ADR-0010).
@@ -121,8 +122,15 @@ fn references<R: Read + Seek>(
             // The first pass kept only the rows the batch writes into, so
             // the part is read again, whole, as the second pass will write
             // it (ADR-0012).
-            Some(PartEdit::Splice(splices)) if opened.skeleton(&part).is_some() => {
-                let found = opened.walk_as_left(&part, splices, References::new(items))?;
+            Some(edit @ (PartEdit::Splice(_) | PartEdit::Sweep { .. }))
+                if opened.skeleton(&part).is_some() =>
+            {
+                let found = opened.walk_as_left(
+                    &part,
+                    edit.splices(),
+                    edit.sweeps(),
+                    References::new(items),
+                )?;
                 add(&mut counts, &found);
             }
             // The write path already holds this part's text, and what is
@@ -132,6 +140,12 @@ fn references<R: Read + Seek>(
                     in_text(&splice::apply(xml, splices)?, References::new(items))
                 })?;
                 add(&mut counts, &found);
+            }
+            // A sheet is swept only where the first pass walked it.
+            Some(PartEdit::Sweep { .. }) => {
+                return Err(Error::internal(format!(
+                    "part '{part}' is swept and was not walked by the first pass"
+                )));
             }
             _ => streamed.push((part, References::new(items))),
         }

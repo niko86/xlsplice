@@ -44,9 +44,18 @@
 //! whole of it. The resident peak `/usr/bin/time -l` reports is the peak of
 //! the write, which ADR-0012 holds to 200 MB whatever the sheet's size.
 //!
-//! `RUN` is `cells`, `formulas`, `answer`, `answer-text` or `write` for one
-//! alone, which is how to read the peak of one; `cells` and `formulas` both
-//! run when it is not given.
+//! The `clear` and `clear-dry` runs are #99's write: the package is built
+//! with a calc chain naming every formula, and the first two columns of
+//! formulas, shared formulas filled down the whole sheet, are
+//! cleared in one batch with the licence to take formulas out, so the range
+//! is swept and the chain streams. `clear` writes it in place, both passes
+//! and the deflate; `clear-dry` is the first pass alone, as a dry run. Each
+//! prints the time and the rate over the whole of it, which ADR-0012 records
+//! as the floor writes are held to.
+//!
+//! `RUN` is `cells`, `formulas`, `answer`, `answer-text`, `write`, `clear` or
+//! `clear-dry` for one alone, which is how to read the peak of one; `cells`
+//! and `formulas` both run when it is not given.
 //!
 //! An example rather than a test, so that CI never runs it.
 
@@ -86,7 +95,10 @@ const SHEET: &str = "xl/worksheets/sheet1.xml";
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(directory) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: stream_bench DIRECTORY [ROWS] [cells|formulas|answer|answer-text|write]");
+        eprintln!(
+            "usage: stream_bench DIRECTORY [ROWS] \
+             [cells|formulas|answer|answer-text|write|clear|clear-dry]"
+        );
         return ExitCode::FAILURE;
     };
     let rows = match args.next().map(|rows| rows.parse::<u32>()) {
@@ -104,16 +116,24 @@ fn main() -> ExitCode {
         Some("formulas") => (false, true, None),
         Some("answer") => (false, false, Some(OutputMode::new(true, false))),
         Some("answer-text") => (false, false, Some(OutputMode::new(false, false))),
-        Some("write") => (false, false, None),
+        Some("write" | "clear" | "clear-dry") => (false, false, None),
         Some(_) => {
-            eprintln!("RUN is `cells`, `formulas`, `answer`, `answer-text` or `write`");
+            eprintln!(
+                "RUN is `cells`, `formulas`, `answer`, `answer-text`, `write`, `clear` or \
+                 `clear-dry`"
+            );
             return ExitCode::FAILURE;
         }
     };
     let writes = run.as_deref() == Some("write");
+    let clears = match run.as_deref() {
+        Some("clear") => Some(false),
+        Some("clear-dry") => Some(true),
+        _ => None,
+    };
     let path = directory.join("stream-bench.xlsx");
     let started = Instant::now();
-    let bytes = match build(&path, rows) {
+    let bytes = match build(&path, rows, clears.is_some()) {
         Ok(bytes) => bytes,
         Err(err) => {
             eprintln!("cannot write {}: {err}", path.display());
@@ -143,6 +163,10 @@ fn main() -> ExitCode {
         true => answered.and_then(|()| write(&path, bytes, rows)),
         false => answered,
     };
+    let answered = match clears {
+        Some(dry_run) => answered.and_then(|()| clear(&path, bytes, rows, dry_run)),
+        None => answered,
+    };
     match answered {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -156,15 +180,23 @@ fn megabytes(bytes: u64) -> f64 {
     bytes as f64 / 1_000_000.0
 }
 
-/// Write the package, and say how many bytes its sheet holds.
-fn build(path: &Path, rows: u32) -> std::io::Result<u64> {
+/// Write the package, with a calc chain naming every formula where
+/// `chained`, and say how many bytes its sheet holds.
+fn build(path: &Path, rows: u32, chained: bool) -> std::io::Result<u64> {
     let mut zip = ZipWriter::new(BufWriter::new(File::create(path)?));
     let options = SimpleFileOptions::default().compression_level(Some(1));
+    let (types, rels) = match chained {
+        true => (
+            CONTENT_TYPES.replace("</Types>", CHAIN_TYPE),
+            WORKBOOK_RELS.replace("</Relationships>", CHAIN_RELATIONSHIP),
+        ),
+        false => (CONTENT_TYPES.to_owned(), WORKBOOK_RELS.to_owned()),
+    };
     for (part, text) in [
-        ("[Content_Types].xml", CONTENT_TYPES.to_owned()),
+        ("[Content_Types].xml", types),
         ("_rels/.rels", ROOT_RELS.to_owned()),
         ("xl/workbook.xml", WORKBOOK.to_owned()),
-        ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS.to_owned()),
+        ("xl/_rels/workbook.xml.rels", rels),
         ("xl/sharedStrings.xml", shared_strings()),
     ] {
         zip.start_file(part, options)?;
@@ -211,6 +243,27 @@ fn build(path: &Path, rows: u32) -> std::io::Result<u64> {
         put(&mut zip, &row)?;
     }
     put(&mut zip, "</sheetData></worksheet>")?;
+    if chained {
+        // Every formula, a row at a time, the first entry alone naming its
+        // sheet, as Excel writes the chain of a workbook of one sheet.
+        zip.start_file("xl/calcChain.xml", options)?;
+        zip.write_all(CHAIN_HEAD.as_bytes())?;
+        let mut entries = String::new();
+        for r in 1..=rows {
+            entries.clear();
+            for column in NUMBERS + 1..PER_ROW {
+                let a1 = format!("{}{r}", column_name(column));
+                match (r, column) {
+                    (1, c) if c == NUMBERS + 1 => {
+                        entries.push_str(&format!(r#"<c r="{a1}" i="1"/>"#))
+                    }
+                    _ => entries.push_str(&format!(r#"<c r="{a1}"/>"#)),
+                }
+            }
+            zip.write_all(entries.as_bytes())?;
+        }
+        zip.write_all(b"</calcChain>")?;
+    }
     zip.finish()?.flush()?;
     Ok(written)
 }
@@ -360,6 +413,46 @@ fn write(path: &Path, bytes: u64, rows: u32) -> xlsplice::Result<()> {
     Ok(())
 }
 
+/// Clear the first two columns of formulas, shared formulas filled down the whole
+/// sheet, in one batch licensed to take formulas out, as `clear` does, and
+/// report: in place, or as a dry run where `dry_run`.
+fn clear(path: &Path, bytes: u64, rows: u32, dry_run: bool) -> xlsplice::Result<()> {
+    let range = format!(
+        "Bench!{}1:{}{rows}",
+        column_name(NUMBERS + 1),
+        column_name(NUMBERS + 2)
+    );
+    let started = Instant::now();
+    let report = batch::run(
+        path,
+        &Batch::of(Operation::Clear {
+            target: None,
+            range: Some(range.clone()),
+            replace_formula: true,
+        }),
+        &Destination::InPlace,
+        dry_run,
+    )?;
+    let seconds = started.elapsed().as_secs_f64();
+    let cleared = report.operations[0].cleared.as_ref();
+    println!(
+        "cleared {range}{}, {} cells and {} formulas, changing {:?}, {:.1} MB of sheet XML, in {:.2} s, {}: {:.0} MB/s",
+        if dry_run { " as a dry run" } else { "" },
+        cleared.map_or(0, |cleared| cleared.cells),
+        cleared.map_or(0, |cleared| cleared.formulas),
+        report.parts.changed,
+        megabytes(bytes),
+        seconds,
+        if dry_run {
+            "the first pass alone"
+        } else {
+            "both passes and the deflate"
+        },
+        megabytes(bytes) / seconds
+    );
+    Ok(())
+}
+
 /// A stream that keeps nothing and counts what it was given.
 #[derive(Default)]
 struct Counted(u64);
@@ -408,6 +501,13 @@ fn answer(path: &Path, rows: u32, mode: OutputMode) -> xlsplice::Result<()> {
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#;
+
+const CHAIN_HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#;
+
+const CHAIN_TYPE: &str = r#"<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#;
+
+const CHAIN_RELATIONSHIP: &str = r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>"#;
 
 const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>"#;

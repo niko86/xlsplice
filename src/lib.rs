@@ -51,6 +51,7 @@ pub mod render;
 pub mod splice;
 pub mod strings;
 pub mod styles;
+pub mod sweep;
 pub mod target;
 pub mod two_passes;
 pub mod unused_strings;

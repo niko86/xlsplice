@@ -9,8 +9,8 @@
 //! has one, whatever kind of failure the ones after it would have had.
 //!
 //! An operation is handed the package and answers with [`PartEdit`]s, named
-//! by part: a splice of a part's bytes, the creation of a part, or its
-//! removal. So the batch runs over parts rather than over cells, and an
+//! by part: a splice of a part's bytes, a sweep of its cells, the creation of
+//! a part, or its removal. So the batch runs over parts rather than over cells, and an
 //! operation that touches a part holding no cell at all, or none the package
 //! holds yet, is a kind of operation rather than an impossibility. An
 //! operation owns its own reading, and the package memoises the text of a
@@ -64,7 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::array_formulas::ArrayFormulas;
 use crate::atomic;
-use crate::calc_chain;
+use crate::calc_chain::{self, Taken, Unchained};
 use crate::calculation;
 use crate::date;
 use crate::declared;
@@ -75,8 +75,9 @@ use crate::reference::Address;
 use crate::relationships::{PACKAGE_ROOT, Relationships, SHARED_STRINGS, part_or_conventional};
 use crate::splice::{self, Splice};
 use crate::strings;
+use crate::sweep::{Census, Sweep};
 use crate::target::{Resolution, resolve};
-use crate::two_passes::{self, Keep, Skeleton, Spliced};
+use crate::two_passes::{self, Emptying, Keep, Skeleton, Spliced};
 use crate::unused_strings;
 use crate::walk::{self, Reading, Walked};
 use crate::wanted::{Applied, Settlement, Wanted};
@@ -377,7 +378,8 @@ impl Operation {
                     opened.read_part(&at.part, |xml| splices_of(xml, &at, &written, licensed))?;
                 let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
                 if wrote.replaced {
-                    parts.extend(uncalculated(opened, &at)?);
+                    let taken = Taken::Cell(at.address.cell);
+                    parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
                 }
                 Ok(Asked {
                     parts,
@@ -522,15 +524,24 @@ fn read_boolean(text: &str) -> Result<Written> {
 /// One thing to be done to one part.
 ///
 /// A splice is one species of part edit rather than the whole of it: a part
-/// may also be created or removed, and an operation that does either names a
-/// part the way an operation that splices one does. Which parts a package
-/// holds is the container's business, so a created part carries bytes alone
-/// and nothing about where its entry sits or what stamp it takes.
+/// may also be swept, created or removed, and an operation that does any of
+/// those names a part the way an operation that splices one does. Which
+/// parts a package holds is the container's business, so a created part
+/// carries bytes alone and nothing about where its entry sits or what stamp
+/// it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartEdit {
     /// Replace the bytes of named ranges of the part, and leave every other
     /// byte of it alone.
     Splice(Vec<Splice>),
+    /// Apply each sweep's rule to the cells it names as the part streams
+    /// past, and the splices besides, which land outside them: what a range
+    /// clear asks of its sheet, and what a write taking formulas out asks of
+    /// the calc chain, where the part is written in two passes (ADR-0012).
+    Sweep {
+        sweeps: Vec<Sweep>,
+        splices: Vec<Splice>,
+    },
     /// Put a part the package does not hold into it, holding these bytes.
     Create(Vec<u8>),
     /// Leave the part out of the package.
@@ -542,16 +553,29 @@ impl PartEdit {
     /// disagree about what is being done to the part.
     ///
     /// Splices merge, because they are ranges of one text and
-    /// [`splice::apply`] is what says whether two of them collide; removals
-    /// merge, because two operations may both be done with a part; two
-    /// creations merge only if they carry the same bytes. A part is spliced,
-    /// created or removed, not two of the three.
+    /// [`splice::apply`] is what says whether two of them collide; sweeps
+    /// merge with each other and with splices, because the batch refuses two
+    /// operations naming one cell before a part is read, so they land in
+    /// different places; removals merge, because two operations may both be
+    /// done with a part; two creations merge only if they carry the same
+    /// bytes. A part is spliced and swept, created or removed, not two of
+    /// the three.
     pub(crate) fn and(&self, other: &PartEdit) -> Option<PartEdit> {
         match (self, other) {
             (PartEdit::Splice(mine), PartEdit::Splice(theirs)) => {
                 let mut both = mine.clone();
                 both.extend(theirs.iter().cloned());
                 Some(PartEdit::Splice(both))
+            }
+            (
+                PartEdit::Splice(_) | PartEdit::Sweep { .. },
+                PartEdit::Splice(_) | PartEdit::Sweep { .. },
+            ) => {
+                let mut sweeps = self.sweeps().to_vec();
+                sweeps.extend(other.sweeps().iter().cloned());
+                let mut splices = self.splices().to_vec();
+                splices.extend(other.splices().iter().cloned());
+                Some(PartEdit::Sweep { sweeps, splices })
             }
             (PartEdit::Create(mine), PartEdit::Create(theirs)) if mine == theirs => {
                 Some(PartEdit::Create(mine.clone()))
@@ -565,9 +589,31 @@ impl PartEdit {
     /// edit. A part created or removed is not spliced, so it has none.
     pub(crate) fn splices(&self) -> &[Splice] {
         match self {
-            PartEdit::Splice(splices) => splices,
+            PartEdit::Splice(splices) | PartEdit::Sweep { splices, .. } => splices,
             PartEdit::Create(_) | PartEdit::Remove => &[],
         }
+    }
+
+    /// The sweeps this edit is, or none at all where it is another kind of
+    /// edit.
+    pub(crate) fn sweeps(&self) -> &[Sweep] {
+        match self {
+            PartEdit::Sweep { sweeps, .. } => sweeps,
+            PartEdit::Splice(_) | PartEdit::Create(_) | PartEdit::Remove => &[],
+        }
+    }
+
+    /// Whether this edit changes a byte of the part whose text, or whose
+    /// skeleton's, is `xml`: a splice landing on other bytes than are there,
+    /// or a sweep of cells the first pass found it empties. A sweep of the
+    /// calc chain is not counted here; the clear that took the formulas out
+    /// changed their cells.
+    pub(crate) fn changes(&self, xml: &str) -> bool {
+        self.splices().iter().any(|splice| splice.changes(xml))
+            || self
+                .sweeps()
+                .iter()
+                .any(|sweep| matches!(sweep, Sweep::Cells { counted, .. } if counted.cells > 0))
     }
 }
 
@@ -620,6 +666,12 @@ pub struct Opened<R> {
     /// is read through its skeleton, the rows the batch writes into; one not
     /// named, or the walker hands back, is read whole.
     sheets: BTreeMap<String, Sheet>,
+    /// Whether the batch is written in two passes, so that the calc chain is
+    /// swept as it streams rather than read whole.
+    two_passes: bool,
+    /// What streaming the calc chain with the entries a batch takes out of
+    /// it came to, once it has been streamed.
+    unchained: Option<(Vec<(u32, Taken)>, Unchained)>,
 }
 
 /// One worksheet part a batch writes into, on its way through the first pass.
@@ -662,6 +714,8 @@ impl<R: Read + Seek> Opened<R> {
             workbook,
             rels,
             sheets: BTreeMap::new(),
+            two_passes: false,
+            unchained: None,
         })
     }
 
@@ -670,6 +724,7 @@ impl<R: Read + Seek> Opened<R> {
     /// passes. `land_at` is what each operation answered to
     /// [`Operation::at`]. Nothing is read here.
     fn plan(&mut self, operations: &[Operation], land_at: &[Option<Resolution>]) {
+        self.two_passes = true;
         for (operation, at) in operations.iter().zip(land_at) {
             let Some(at) = at else { continue };
             let Sheet::ToWalk(keep) = self
@@ -716,6 +771,40 @@ impl<R: Read + Seek> Opened<R> {
             Some(Sheet::Walked(skeleton)) => Some(skeleton),
             _ => None,
         }
+    }
+
+    /// What the first pass counted of the range `area` of `part`, walking
+    /// the part now if it has not been; `None` where the part is read whole,
+    /// by the tree, and the range is counted off it there.
+    pub(crate) fn census(&mut self, part: &str, area: crate::reference::Area) -> Option<Census> {
+        self.skeleton_of(part)?;
+        match self.sheets.get_mut(part) {
+            Some(Sheet::Walked(skeleton)) => skeleton.census(area),
+            _ => None,
+        }
+    }
+
+    /// Whether the calc chain is swept as it streams, rather than read whole
+    /// and spliced: so in the two passes, and not on the tree.
+    pub(crate) fn sweeps_the_chain(&self) -> bool {
+        self.two_passes
+    }
+
+    /// What taking the entries `taking` names out of the calc chain `part`
+    /// comes to, streaming the chain once, however many times it is asked.
+    pub(crate) fn unchained(&mut self, part: &str, taking: &[(u32, Taken)]) -> Result<Unchained> {
+        if let Some((asked, unchained)) = &self.unchained
+            && asked == taking
+        {
+            return Ok(*unchained);
+        }
+        let unchained = self
+            .package
+            .streamed(part, |stored| calc_chain::streamed(stored, taking, None))
+            .and_then(|unchained| unchained)
+            .map_err(|err| err.within(part))?;
+        self.unchained = Some((taking.to_vec(), unchained));
+        Ok(unchained)
     }
 
     /// The cell and part a target names.
@@ -823,17 +912,21 @@ impl<R: Read + Seek> Opened<R> {
     }
 
     /// Read `part`, a worksheet part the first pass walked, as the batch
-    /// leaves it, `splices` being what the batch wants of it: the part as
-    /// stored with them applied as it passes, as the second pass will write
-    /// it, read by the walker, or whole by the tree where the walker hands it
-    /// back. The part is read again for this, and never held whole but
-    /// there.
+    /// leaves it, `splices` and `sweeps` being what the batch wants of it:
+    /// the part as stored with the splices applied as it passes and each
+    /// cell a sweep empties read as the sweep leaves it, as the second pass
+    /// will write it, read by the walker; or whole by the tree, written as
+    /// the second pass writes it, where the walker hands it back. The part is
+    /// read again for this, and never held whole but there.
     pub fn walk_as_left<V: Reading>(
         &mut self,
         part: &str,
         splices: &[Splice],
-        mut reading: V,
+        sweeps: &[Sweep],
+        reading: V,
     ) -> Result<V::Out> {
+        let ranges = Sweep::ranges(sweeps)?;
+        let mut reading = Emptying::new(reading, ranges.iter().map(|(area, _)| *area).collect());
         let planned = match self.skeleton(part) {
             Some(skeleton) => skeleton.planned(splices)?,
             None => {
@@ -862,12 +955,16 @@ impl<R: Read + Seek> Opened<R> {
             }
             Walked::Tree => {
                 let text = self.package.streamed(part, |stored| {
-                    let mut text = String::new();
-                    Spliced::new(stored, &planned)
-                        .read_to_string(&mut text)
-                        .map(|_| text)
-                })?;
-                reading.tree(&worksheet::parsed(&text.map_err(cannot)?)?)
+                    let mut text = Vec::new();
+                    two_passes::swept(Spliced::new(stored, &planned), &ranges, &mut |bytes| {
+                        text.extend_from_slice(bytes);
+                        Ok(())
+                    })
+                    .and_then(|()| {
+                        String::from_utf8(text).map_err(|err| Error::internal(err.to_string()))
+                    })
+                })??;
+                reading.tree(&worksheet::parsed(&text)?)
             }
         }
         .map_err(|err| err.within(part))
@@ -1330,12 +1427,18 @@ fn withdraw_an_emptied_calc_chain<R: Read + Seek>(
     let Some(part) = opened.calc_chain() else {
         return Ok(());
     };
-    let Some(PartEdit::Splice(splices)) = wanted.of_part(&part) else {
-        return Ok(());
+    let left = match wanted.of_part(&part) {
+        Some(PartEdit::Splice(splices)) => opened.read_part(&part, |xml| {
+            calc_chain::entries_in(&splice::apply(xml, splices)?)
+        })?,
+        // Swept as it streams, the chain is streamed once to count what is
+        // left, and never held (ADR-0012).
+        Some(edit @ PartEdit::Sweep { .. }) => {
+            let taking = Sweep::entries(edit.sweeps(), edit.splices())?;
+            opened.unchained(&part, &taking)?.remaining
+        }
+        _ => return Ok(()),
     };
-    let left = opened.read_part(&part, |xml| {
-        calc_chain::entries_in(&splice::apply(xml, splices)?)
-    })?;
     if left > 0 {
         return Ok(());
     }
@@ -1635,8 +1738,9 @@ fn no_such_property<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Error
     ))
 }
 
-/// The edit that takes the cell `at` names out of the calc chain, where the
-/// package holds one that mentions it.
+/// The edit that takes the entries of `taken` on `sheet` out of the calc
+/// chain, where the package holds one: a formula one write replaced, or the
+/// formulas a range clear took out.
 ///
 /// The chain is a cache of the order the formulas were last calculated in, so
 /// an entry for a cell that no longer holds a formula is an inconsistency
@@ -1644,17 +1748,34 @@ fn no_such_property<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Error
 /// and a workbook that gives the sheet no number gives the chain no way to
 /// name it: rather than guess at which entry is which, the chain is left as it
 /// is, because a wrong entry removed is worse than a stale one kept.
-fn uncalculated<R: Read + Seek>(
+///
+/// In the two passes the chain is swept as it streams, every write's entries
+/// in one pass over it, and never read whole (ADR-0012); whether it mentions
+/// them is found then. On the tree it is read once, and spliced, and a chain
+/// that does not mention them is not edited at all.
+pub(crate) fn uncalculated<R: Read + Seek>(
     opened: &mut Opened<R>,
-    at: &Resolution,
+    sheet: &str,
+    taken: Taken,
 ) -> Result<Option<(String, PartEdit)>> {
-    let (Some(part), Some(sheet)) = (opened.calc_chain(), opened.sheet_number(&at.address.sheet))
-    else {
+    let (Some(part), Some(number)) = (opened.calc_chain(), opened.sheet_number(sheet)) else {
         return Ok(None);
     };
-    let removal = opened.read_part(&part, |xml| {
-        calc_chain::without(xml, sheet, at.address.cell)
-    })?;
+    if opened.sweeps_the_chain() {
+        let sweep = Sweep::Entries {
+            sheet: number,
+            taken,
+        };
+        return Ok(Some((
+            part,
+            PartEdit::Sweep {
+                sweeps: vec![sweep],
+                splices: Vec::new(),
+            },
+        )));
+    }
+    let taking = [(number, taken)];
+    let removal = opened.read_part(&part, |xml| calc_chain::without_all(xml, &taking))?;
     Ok(match removal.splices.is_empty() {
         true => None,
         false => Some((part, PartEdit::Splice(removal.splices))),

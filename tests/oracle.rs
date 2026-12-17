@@ -55,6 +55,9 @@
 //! and all; an array formula with its spill cells; a calc chain thinned on
 //! two sheets by one range clear each; and a chain emptied by a range clear.
 //!
+//! Then a single-cell dynamic array replaced by a value (#113), its cell left
+//! without the `cm` that pointed at the metadata part's record for it.
+//!
 //! Then the fixed operation set of [`support::corpus`] over every fixture,
 //! and over every corpus package where there is a corpus. That set is what
 //! the byte-preservation suite in `corpus.rs` puts a whole package through;
@@ -83,8 +86,8 @@ use support::corpus;
 use support::library::op;
 use support::library::{envelope, under_json};
 use support::workspace::{
-    ARRAY_OVER_E1_G1, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS, Workspace, built, copy_of,
-    fixture,
+    ARRAY_OVER_E1_G1, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
+    Workspace, built, copy_of, fixture,
 };
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
@@ -763,6 +766,44 @@ fn a_whole_array_formula_cleared_by_a_range_opens_clean() {
     );
 
     assert_verdict(&path, Verdict::Clean, "a whole array formula cleared");
+}
+
+/// #113: a single-cell dynamic array replaced by `set --replace-formula`,
+/// its cell left holding the value and no `cm`, while the metadata part keeps
+/// the record nothing points at any more. No fixture holds a dynamic array,
+/// so the feature fixture's `E1` is made one, as Excel 365 writes it, and
+/// Excel is asked about that package first.
+#[test]
+#[ignore = "drives Excel"]
+fn a_replaced_dynamic_array_opens_clean() {
+    let path = built("oracle-dynamic-array", |workspace| {
+        let mut edits = vec![(
+            SHEET1,
+            r#"<c r="E1"><f>A1*2</f><v>2</v></c>"#,
+            r#"<c r="E1" cm="1"><f t="array" ref="E1">A1*2</f><v>2</v></c>"#,
+        )];
+        edits.extend(DYNAMIC_ARRAY_METADATA);
+        workspace.feature_edited("dynamic.xlsx", &edits)
+    });
+    assert_verdict(&path, Verdict::Clean, "the package this case starts from");
+
+    verb::set(
+        &path,
+        "Inputs!E1",
+        WriteType::Number,
+        "7",
+        true,
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    )
+    .expect("a dynamic array replaced must land");
+    assert!(
+        part_text(&path, SHEET1).contains(r#"<c r="E1"><v>7</v></c>"#),
+        "the cell must be left its value and no cm for this to be the case it is"
+    );
+
+    assert_verdict(&path, Verdict::Clean, "a dynamic array replaced by a value");
 }
 
 /// #106: one range clear on each of two sheets, in one batch, thinning the

@@ -1010,11 +1010,25 @@ pub fn formula_of(node: Node, at: Cell) -> Result<Option<Formula>> {
 
 /// The splices that put `written` into the cell element `node`.
 ///
-/// Two at most, and both inside the element: the type attribute the value
-/// needs, added, changed or taken away, and everything between the tags. Every
-/// other attribute the cell carries is left where it is, because nothing here
-/// touches a byte outside those two places. So a cleared cell keeps its style,
-/// and a cell already saying what it is asked for takes no splice at all.
+/// Three at most, and all inside the element: the type attribute the value
+/// needs, added, changed or taken away; the cell metadata attribute `cm`,
+/// taken away where the cell held a formula; and everything between the tags.
+/// Every other attribute the cell carries is left where it is, because nothing
+/// here touches a byte outside those places. So a cleared cell keeps its
+/// style, and a cell already saying what it is asked for takes no splice at
+/// all.
+///
+/// This is the one place the cell element a write leaves is worked out: a
+/// single cell's write and the sweep's rule, on the two passes and on the
+/// tree, all come here, and none touches a cell's attributes besides. Since
+/// everything between the tags is replaced, a formula the cell held always
+/// goes, and `cm` goes with it (#113). Excel writes `cm` only on a cell
+/// holding a formula, pointing at the record in the metadata part that says
+/// the formula is a dynamic array, and a cell left pointing there with no
+/// formula is a shape Excel never writes. A cell carrying `cm` without a
+/// formula keeps it: nothing here takes away what a write did not change.
+/// The metadata part itself is not touched: its record is shared by every
+/// cell pointing at it.
 ///
 /// `source` must be the text the node's document was parsed from.
 pub fn value_splices(node: Node<'_, '_>, source: &str, written: &Written) -> Result<Vec<Splice>> {
@@ -1024,6 +1038,9 @@ pub fn value_splices(node: Node<'_, '_>, source: &str, written: &Written) -> Res
     // not yet declare goes in after whichever of the first two it carries.
     if let Some(splice) = element.attribute_splice("t", written.declares(), &["r", "s"]) {
         splices.push(splice);
+    }
+    if children(node, "f").next().is_some() {
+        splices.extend(element.attribute_splice("cm", None, &[]));
     }
     splices.extend(written.between(&element));
     Ok(splices)

@@ -34,6 +34,7 @@ pub mod calc_chain;
 pub mod calculation;
 pub mod cells;
 pub mod crash;
+pub mod csv;
 pub mod date;
 pub mod declared;
 pub mod diff;

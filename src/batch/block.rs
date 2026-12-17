@@ -239,9 +239,9 @@ pub(super) fn written<R: Read + Seek>(
             (census, shape, Some(tree))
         }
     };
-    let tables = match shape.tables.is_empty() {
+    let tables = match shape.table_parts.is_empty() {
         true => Vec::new(),
-        false => tables::read(opened.package(), &at.part, &shape.tables)?,
+        false => tables::read(opened.package(), &at.part, &shape.table_parts)?,
     };
     refused(&census, &shape, &tables, &at, area, licensed).map_err(|err| err.within(&at.part))?;
 
@@ -289,7 +289,7 @@ pub(super) fn written<R: Read + Seek>(
 struct Shape {
     arrays: ArrayFormulas,
     merged: Vec<Area>,
-    tables: Vec<String>,
+    table_parts: Vec<String>,
     sheet_data: bool,
     insertions: Insertions,
 }
@@ -307,7 +307,7 @@ impl Shape {
         Ok(Shape {
             arrays: ArrayFormulas::of(document),
             merged: worksheet::merged_areas(document, sheet_name)?,
-            tables: tables::declared(document)?,
+            table_parts: tables::declared(document)?,
             sheet_data: sheet.sheet_data().is_some(),
             insertions: Insertions {
                 prefix,
@@ -328,7 +328,8 @@ impl Shape {
 /// value in a sheet with no sheet data to put it in, as a single cell's write
 /// of it is refused. The one home of a block's own refusals of its range.
 ///
-/// A table's totals row is not its header, and is written like its body.
+/// A table's totals row is not asked about: it is not the header, and a
+/// block over it is written as one over the body is.
 fn refused(
     census: &Census,
     shape: &Shape,

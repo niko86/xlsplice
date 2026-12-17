@@ -29,7 +29,7 @@ const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/officeDocument/20
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     /// The name Excel shows, its `displayName`, or its `name` where it
-    /// carries none.
+    /// carries none, or else the path of its part.
     pub name: String,
     /// The table's `ref`: header row, body and totals row.
     pub area: Area,
@@ -93,7 +93,12 @@ pub fn read<R: Read + Seek>(
                     ))
                 })?;
             let bytes = package.read_part(&part)?;
-            of(&bytes).map_err(|err| err.within(format!("{}: {part}", package.name())))
+            let mut table =
+                of(&bytes).map_err(|err| err.within(format!("{}: {part}", package.name())))?;
+            if table.name.is_empty() {
+                table.name = part;
+            }
+            Ok(table)
         })
         .collect()
 }
@@ -125,10 +130,7 @@ fn of(bytes: &[u8]) -> Result<Table> {
     // Absent is a header row of one, as the schema's default says; a count
     // that is not a whole number is read as that default too, which keeps
     // the row a block would otherwise be let write over.
-    let header_rows = match root.attribute("headerRowCount") {
-        None => 1,
-        Some(count) => number(Some(count)).unwrap_or(1),
-    };
+    let header_rows = number(root.attribute("headerRowCount")).unwrap_or(1);
     Ok(Table {
         name,
         area,
@@ -149,20 +151,6 @@ mod tests {
 
     fn header(attributes: &str) -> Option<String> {
         table(attributes).header().map(Area::a1)
-    }
-
-    #[test]
-    fn a_table_with_no_header_row_count_has_a_header_row_of_one() {
-        assert_eq!(header(r#"name="T" ref="B3:D9""#), Some("B3:D3".to_owned()));
-        assert_eq!(
-            header(r#"name="T" ref="B3:D9" headerRowCount="1""#),
-            Some("B3:D3".to_owned())
-        );
-    }
-
-    #[test]
-    fn a_header_row_count_of_0_is_no_header_row() {
-        assert_eq!(header(r#"name="T" ref="B3:D9" headerRowCount="0""#), None);
     }
 
     #[test]

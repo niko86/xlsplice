@@ -262,9 +262,18 @@ _operation_ into the _range_ whose top-left cell the write names. Each field is
 the single-cell write of its cell under the block's _write type_, and an empty
 field, quoted or not, is the single-cell clear of its cell, so the block says
 what its whole range holds afterwards. A block over a formula is held to the
-rules a range clear is. Not the range itself, which is cells where a block is
-values.
+rules a range clear is, and one covering only part of a _merged area_, or any
+cell of a _table_'s header row, is refused. Not the range itself, which is
+cells where a block is values.
 _Avoid_: fill, paste, grid, table
+
+**Table**:
+A rectangle of a sheet Excel treats as a table, declared in a table part of its
+own that the worksheet part relates to. Its `ref` covers its header row, which
+names its columns, then its body, then any totals row; the header is one row
+unless the table part says how many, and 0 is none. Not the shared string
+table, and not a data table, which is a kind of formula.
+_Avoid_: list object, structured range
 
 **Date system**:
 Which day a workbook counts its date _serials_ from, declared by `date1904` in

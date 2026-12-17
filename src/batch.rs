@@ -1067,7 +1067,9 @@ impl<R: Read + Seek> Opened<R> {
     }
 
     /// The package itself, for the declarations a part removed has to be
-    /// taken out of. Nothing else reaches past this into the container.
+    /// taken out of, and for the table parts a _block_'s guard reads
+    /// ([`crate::tables::read`]). Nothing else reaches past this into the
+    /// container.
     fn package(&mut self) -> &mut Package<R> {
         &mut self.package
     }

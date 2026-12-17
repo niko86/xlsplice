@@ -207,7 +207,7 @@ fn both_ways(path: &Path, by_tree: &Path, batch: &Batch, what: &str) -> xlsplice
 /// A block is the single-cell write of every field (#121), held over every
 /// fixture.
 #[test]
-fn a_block_is_its_cells_written_one_at_a_time_over_every_fixture() {
+fn a_block_is_the_batch_of_its_cells_written_over_every_fixture() {
     for name in [
         "plain.xlsx",
         "macros.xlsm",
@@ -220,7 +220,7 @@ fn a_block_is_its_cells_written_one_at_a_time_over_every_fixture() {
 
 /// The same, over the real templates, with what came of each counted.
 #[test]
-fn a_block_is_its_cells_written_one_at_a_time_over_every_corpus_package() {
+fn a_block_is_the_batch_of_its_cells_written_over_every_corpus_package() {
     let Some(packages) = corpus::packages() else {
         return;
     };
@@ -230,8 +230,8 @@ fn a_block_is_its_cells_written_one_at_a_time_over_every_corpus_package() {
         came_to[writes_as_its_cells(package) as usize] += 1;
     }
     eprintln!(
-        "the corpus: {} block(s) came to their cells written one at a time, {} were refused \
-         as one of their cells was, and {} package(s) held no cell to start from",
+        "the corpus: {} block(s) came to the batch of single-cell writes they stand for, {} \
+         were refused as that batch was, and {} package(s) held no cell to start from",
         came_to[CameTo::Matched as usize],
         came_to[CameTo::RefusedAlike as usize],
         came_to[CameTo::Nowhere as usize]

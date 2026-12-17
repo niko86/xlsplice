@@ -187,7 +187,7 @@ pub(super) fn cleared<R: Read + Seek>(
         }),
         at: Some(at),
         parts,
-        into_new_rows: Vec::new(),
+        insertions: Vec::new(),
         block: None,
     })
 }

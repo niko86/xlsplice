@@ -87,10 +87,11 @@ _Avoid_: ref, coordinate, location
 
 **Range**:
 A rectangle of cells on one sheet named by two corners, `Sheet!D10:CI1000000`:
-what a clear can be pointed at instead of one cell. Only an address names one
-for a write; a defined name that refers to a rectangle still resolves to its
-_anchor_. Not the range a _shared formula_'s master carries, which is advisory.
-_Avoid_: block, area, selection
+what a clear can be pointed at instead of one cell, and what a _block_ is
+written into. Only an address names one for a write; a defined name that
+refers to a rectangle still resolves to its _anchor_. Not the range a _shared
+formula_'s master carries, which is advisory.
+_Avoid_: area, selection
 
 **Defined name**:
 A workbook- or sheet-scoped name declared in the workbook part that refers to a cell or range.
@@ -219,8 +220,8 @@ _Avoid_: unique formula, formula pattern, template formula
 ### Writing
 
 **Operation**:
-One thing a command does to a package: writing a cell, clearing one or a
-_range_ of them, setting a
+One thing a command does to a package: writing a cell or a _block_, clearing
+one cell or a _range_ of them, setting a
 property, setting the calculate-on-load flag. Named by what it does, not by the
 verb that carried it.
 _Avoid_: action, change, edit
@@ -247,11 +248,22 @@ _Avoid_: summary, result, log
 
 **Write type**:
 What a write says a value is to become in the cell: `number`, `text`, `bool`
-or `date`. Not a _stored type_, which is how the cell then spells it: a write
-type of `text` is stored as `inlineStr`, and one of `number` declares no type
-at all. A `date` is a `number` too, under whatever format the cell already
-carries.
+or `date`, and, for a _block_ alone, `auto`, which is a `number` where the
+value reads as one and `text` otherwise, and never a `bool` or a `date`. Not a
+_stored type_, which is how the cell then spells it: a write type of `text` is
+stored as `inlineStr`, and one of `number` declares no type at all. A `date`
+is a `number` too, under whatever format the cell already carries.
 _Avoid_: value type, data type
+
+**Block**:
+A rectangle of values read from a CSV file, one per field, written by one
+_operation_ into the _range_ whose top-left cell the write names. Each field is
+the single-cell write of its cell under the block's _write type_, and an empty
+field, quoted or not, is the single-cell clear of its cell, so the block says
+what its whole range holds afterwards. A block over a formula is held to the
+rules a range clear is. Not the range itself, which is cells where a block is
+values.
+_Avoid_: fill, paste, grid, table
 
 **Date system**:
 Which day a workbook counts its date _serials_ from, declared by `date1904` in

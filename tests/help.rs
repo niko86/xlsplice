@@ -24,6 +24,7 @@ use xlsplice::help::Topic;
 const PACKAGE: &str = "book.xlsx";
 const OTHER: &str = "other.xlsx";
 const BATCH: &str = "batch.json";
+const VALUES: &str = "values.csv";
 
 /// A directory holding everything the examples name.
 fn stage(label: &str) -> Workspace {
@@ -37,6 +38,8 @@ fn stage(label: &str) -> Workspace {
         BATCH,
         br#"[{"op": "set", "target": "Inputs!A1", "type": "number", "value": "42"}]"#,
     );
+    // A block's values, for two cells the staged sheet holds from B2.
+    workspace.file(VALUES, b"7,S-001\n");
     workspace
 }
 

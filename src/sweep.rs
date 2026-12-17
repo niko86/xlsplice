@@ -5,10 +5,15 @@
 //! a cell, it is more than a write may hold. So it is held once, as one rule
 //! for the range, and the rule is applied to each cell as the part streams
 //! past, the cell's new text worked out from the cell itself. The rule is
-//! [`rule`]: the clear of one cell element, by the same functions a single
-//! cell's clear goes through ([`formula_of`] and [`value_splices`]), so the
-//! two cannot come to differ. The first of ADR-0012's two passes applies it
-//! to validate and count, and the second to write.
+//! [`rule`]: the write of one value into one cell element, by the same
+//! functions a single cell's write goes through ([`formula_of`] and
+//! [`value_splices`]), so the two cannot come to differ. A range clear's
+//! value is nothing, the clear of the cell; a _block_'s is the field of its
+//! CSV file at the cell's place, read under the block's write type, an empty
+//! field being the clear ([`Rule::Block`], [`Fields`]). The file is read a
+//! row at a time as the part's rows pass, and never held whole ([`Rows`]).
+//! The first of ADR-0012's two passes applies the rule to validate and
+//! count, and the second to write.
 //!
 //! The calc chain is swept too: the entries of the formulas a write takes
 //! out are named by sheet and cell, and filtered out as the chain passes
@@ -21,22 +26,27 @@
 //! and that is the reference the corpus suite holds the sweep to.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::PathBuf;
 
 use roxmltree::Node;
 
+use crate::batch::WriteType;
 use crate::calc_chain::Taken;
+use crate::csv::Records;
 use crate::error::{Error, Result};
 use crate::reference::{Area, Cell};
 use crate::splice::{self, Splice};
+use crate::workbook::DateSystem;
 use crate::worksheet::{self, Formula, FormulaRole, Written, formula_of, value_splices};
 
 /// One sweep of one part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sweep {
-    /// Empty every cell of `area` the worksheet part holds, as a clear of
-    /// each would: what a range clear asks of its sheet. `counted` is what
-    /// the first pass found, which the second is held to.
-    Cells { area: Area, counted: Counted },
+    /// Put the rule's value into every cell of a range the worksheet part
+    /// holds, as a write of each would: what a range clear or a block asks
+    /// of its sheet.
+    Cells(Cells),
     /// Take out of the calc chain the entries on the sheet the workbook
     /// numbers `sheet` that name `taken`: what a write taking formulas out
     /// asks of the chain.
@@ -53,7 +63,7 @@ impl Sweep {
             .iter()
             .map(|sweep| match sweep {
                 Sweep::Entries { sheet, taken } => Some((*sheet, taken.clone())),
-                Sweep::Cells { .. } => None,
+                Sweep::Cells(_) => None,
             })
             .collect();
         match taking {
@@ -66,20 +76,176 @@ impl Sweep {
         }
     }
 
-    /// The ranges `sweeps` empty, each with what the first pass counted of
-    /// it, where the part they sweep is a worksheet part: every one of them
-    /// a sweep of cells.
-    pub fn ranges(sweeps: &[Sweep]) -> Result<Vec<(Area, Counted)>> {
+    /// The ranges `sweeps` write, each with its rule and what the first pass
+    /// counted of it, where the part they sweep is a worksheet part: every
+    /// one of them a sweep of cells.
+    pub fn ranges(sweeps: &[Sweep]) -> Result<Vec<Cells>> {
         sweeps
             .iter()
             .map(|sweep| match sweep {
-                Sweep::Cells { area, counted } => Ok((*area, *counted)),
+                Sweep::Cells(cells) => Ok(cells.clone()),
                 Sweep::Entries { .. } => Err(Error::internal(
                     "a worksheet part is asked to have calc chain entries taken out".to_owned(),
                 )),
             })
             .collect()
     }
+}
+
+/// One range a worksheet part is swept in: where, by which rule, and what
+/// the first pass counted of it, which the second is held to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cells {
+    pub area: Area,
+    pub rule: Rule,
+    pub counted: Counted,
+}
+
+/// What a sweep of cells puts into each cell of its range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rule {
+    /// Nothing: the clear of each cell, which is a range clear.
+    Clear,
+    /// The field of a CSV file at the cell's place in the range, which is a
+    /// _block_; a field the file's row does not reach is empty.
+    Block(Fields),
+}
+
+impl Rule {
+    /// The rows of the file this rule reads, for a sweep of `area`, opened
+    /// at its first row; `None` for a rule that reads none.
+    pub fn rows(&self, area: Area) -> Result<Option<Rows>> {
+        match self {
+            Rule::Clear => Ok(None),
+            Rule::Block(fields) => Rows::open(fields.clone(), area).map(Some),
+        }
+    }
+}
+
+/// A block's CSV file, and how its fields are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fields {
+    /// The file, as the caller named it.
+    pub csv: PathBuf,
+    /// The write type every field is read under.
+    pub write_type: WriteType,
+    /// The workbook's date system, which a date is read against.
+    pub dates: DateSystem,
+}
+
+impl Fields {
+    /// What the field `text` puts in its cell: nothing where it is empty,
+    /// which is the clear of the cell, and otherwise its value under the
+    /// write type, as a single `set` of it would read it.
+    pub fn written(&self, text: &str) -> Result<Written> {
+        match text.is_empty() {
+            true => Ok(Written::Nothing),
+            false => self.write_type.read(text, self.dates),
+        }
+    }
+}
+
+/// A block's CSV file, read a row at a time in step with the rows of the
+/// sheet it is written into, the file's first row being the range's.
+pub struct Rows {
+    records: Records<File>,
+    fields: Fields,
+    area: Area,
+    /// The sheet row the file's next row is bound for.
+    next: u32,
+    /// The sheet row the file's row last read is bound for, and its fields.
+    current: Option<(u32, Vec<String>)>,
+}
+
+impl Rows {
+    /// The file `fields` names, read for the range `area`.
+    pub fn open(fields: Fields, area: Area) -> Result<Self> {
+        let area = area.top_left_first();
+        Ok(Rows {
+            records: Records::open(&fields.csv)?,
+            next: area.anchor().row(),
+            current: None,
+            fields,
+            area,
+        })
+    }
+
+    /// Read on to the file's row bound for sheet row `row`, handing
+    /// `passed` every row of the file read on the way that is bound for a
+    /// row before it, with the row it is bound for. A row the file does not
+    /// reach is a row of empty fields.
+    pub fn to(&mut self, row: u32, mut passed: impl FnMut(u32, &[String])) -> Result<()> {
+        if let Some((at, _)) = &self.current
+            && *at > row
+        {
+            return Err(Error::internal(format!(
+                "the rows of {} are read for sheet row {row} after row {at}",
+                self.records.name()
+            )));
+        }
+        while self.next <= row && self.next <= self.area.far_corner().row() {
+            let record = self.records.next_record()?.unwrap_or_default();
+            let at = self.next;
+            self.next += 1;
+            match at == row {
+                true => self.current = Some((at, record)),
+                false => passed(at, &record),
+            }
+        }
+        if self.current.as_ref().is_some_and(|(at, _)| *at != row) {
+            self.current = None;
+        }
+        Ok(())
+    }
+
+    /// Read every row of the file not yet read, handing each to `passed` as
+    /// [`Rows::to`] does: what is left once the sheet has ended.
+    pub fn finish(&mut self, mut passed: impl FnMut(u32, &[String])) -> Result<()> {
+        self.current = None;
+        while self.next <= self.area.far_corner().row() {
+            let record = self.records.next_record()?.unwrap_or_default();
+            passed(self.next, &record);
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    /// What the rule puts into `cell`, of the sheet row last read to.
+    pub fn written(&self, cell: Cell) -> Result<Written> {
+        let fields = match &self.current {
+            Some((row, fields)) if *row == cell.row() => fields.as_slice(),
+            _ => &[],
+        };
+        let column = cell.column() - self.area.anchor().column();
+        let field = fields.get(column as usize).map_or("", String::as_str);
+        self.fields.written(field)
+    }
+
+    /// The fields of sheet row `row`, where the file's row bound for it is
+    /// the one last read.
+    pub fn current(&self, row: u32) -> Option<&[String]> {
+        self.current
+            .as_ref()
+            .filter(|(at, _)| *at == row)
+            .map(|(_, fields)| fields.as_slice())
+    }
+}
+
+/// The first cell of sheet row `row`, in a block over `area` whose file's
+/// row bound for it holds `fields`, that is given a value and that `held`
+/// says the sheet does not hold: a cell a block would have to put in.
+fn first_missing(
+    area: Area,
+    row: u32,
+    fields: &[String],
+    held: impl Fn(Cell) -> bool,
+) -> Option<Cell> {
+    fields
+        .iter()
+        .zip(area.top_left_first().anchor().column()..)
+        .filter(|(field, _)| !field.is_empty())
+        .filter_map(|(_, column)| Cell::new(column, row))
+        .find(|cell| !held(*cell))
 }
 
 /// What the first pass found of a range: how many cells the sheet holds in
@@ -89,55 +255,63 @@ pub struct Counted {
     /// The cell elements the sheet holds inside the range.
     pub held: usize,
     /// How many of them the rule changes: a cell carrying only its style
-    /// was already empty.
+    /// cleared, or one given the value it already holds, is not changed.
     pub cells: usize,
-    /// How many of them hold a formula, each of which the clear takes out.
+    /// How many of the cells changed were given a value rather than
+    /// cleared: none, for a range clear.
+    pub values: usize,
+    /// How many of them hold a formula, each of which the rule takes out.
     pub formulas: usize,
 }
 
 impl Counted {
     /// One more cell element of the range, as [`rule`] found it: what both
     /// passes count, so that the second is held to the first.
-    pub fn add(&mut self, emptied: &Emptied) {
+    pub fn add(&mut self, ruled: &Ruled) {
         self.held += 1;
-        self.cells += usize::from(emptied.changes);
-        self.formulas += usize::from(emptied.formula.is_some());
+        self.cells += usize::from(ruled.changes);
+        self.values += usize::from(ruled.changes && ruled.value);
+        self.formulas += usize::from(ruled.formula.is_some());
     }
 }
 
 /// What the rule makes of one cell element: the formula it held, which goes,
-/// and the element's text as the clear leaves it.
+/// and the element's text as the write leaves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Emptied {
+pub struct Ruled {
     /// The formula the cell held, if it held one.
     pub formula: Option<Formula>,
-    /// The splices that empty it, byte ranges of the text it was read from.
+    /// The splices that write it, byte ranges of the text it was read from.
     pub splices: Vec<Splice>,
     /// Whether they change a byte: a cell carrying only its style was
-    /// already empty.
+    /// already empty, and a cell may already hold the value written.
     pub changes: bool,
+    /// Whether a value was written, rather than the cell cleared.
+    pub value: bool,
 }
 
-/// The sweep's rule: the clear of the cell element `node`, at `at`, whose
-/// document was parsed from `source`.
+/// The sweep's rule: `written` put into the cell element `node`, at `at`,
+/// whose document was parsed from `source`.
 ///
-/// What a single-cell clear does to the cell it names, and nothing more: the
+/// What a single-cell write does to the cell it names, and nothing more: the
 /// formula is read, so that the write can be held to its licence and the
 /// formula's calc chain entry taken out with it, and the value, the type and
-/// the formula go, the element and its style staying (ADR-0011).
-pub fn rule(node: Node, source: &str, at: Cell) -> Result<Emptied> {
+/// the formula are replaced by what is written, the element and its style
+/// staying. Written as nothing, it is the single-cell clear (ADR-0011).
+pub fn rule(node: Node, source: &str, at: Cell, written: &Written) -> Result<Ruled> {
     let formula = formula_of(node, at)?;
-    let splices = value_splices(node, source, &Written::Nothing)?;
-    Ok(Emptied {
+    let splices = value_splices(node, source, written)?;
+    Ok(Ruled {
         formula,
         changes: splices.iter().any(|splice| splice.changes(source)),
         splices,
+        value: written != &Written::Nothing,
     })
 }
 
-/// The cell elements `cells` of one row, each with the cell it is and its
-/// text as the part spells it, put through [`rule`], with each one's text as
-/// the clear leaves it.
+/// The cell elements `cells` of one row, each with the cell it is, its text
+/// as the part spells it and what is written into it, put through [`rule`],
+/// with each one's text as the write leaves it.
 ///
 /// The elements are parsed as one small document under `root`, the start tag
 /// of the worksheet part's root element as the part spells it, so that every
@@ -146,16 +320,16 @@ pub fn rule(node: Node, source: &str, at: Cell) -> Result<Emptied> {
 /// Excel wrote, and is parsed once for the row's cells. A row whose elements
 /// do not parse so, such as one using a prefix declared on the row itself, is
 /// not one the sweep can read, and fails.
-pub fn emptied_row(root: &str, cells: &[(Cell, &str)]) -> Result<Vec<(Emptied, String)>> {
+pub fn ruled_row(root: &str, cells: &[(Cell, &str, Written)]) -> Result<Vec<(Ruled, String)>> {
     let name = root_name(root).ok_or_else(|| {
         Error::internal(format!("'{root}' is not the start tag of a root element"))
     })?;
     let mut text = String::with_capacity(
-        root.len() + cells.iter().map(|(_, cell)| cell.len()).sum::<usize>() + name.len() + 3,
+        root.len() + cells.iter().map(|(_, cell, _)| cell.len()).sum::<usize>() + name.len() + 3,
     );
     text.push_str(root);
     let mut starts = Vec::with_capacity(cells.len());
-    for (_, cell) in cells {
+    for (_, cell, _) in cells {
         starts.push(text.len());
         text.push_str(cell);
     }
@@ -179,9 +353,9 @@ pub fn emptied_row(root: &str, cells: &[(Cell, &str)]) -> Result<Vec<(Emptied, S
         .iter()
         .zip(elements)
         .zip(starts)
-        .map(|(((at, cell), node), start)| {
-            let emptied = rule(node, &text, *at)?;
-            let moved: Vec<Splice> = emptied
+        .map(|(((at, cell, written), node), start)| {
+            let ruled = rule(node, &text, *at, written)?;
+            let moved: Vec<Splice> = ruled
                 .splices
                 .iter()
                 .map(|splice| {
@@ -194,7 +368,7 @@ pub fn emptied_row(root: &str, cells: &[(Cell, &str)]) -> Result<Vec<(Emptied, S
                 })
                 .collect();
             let left = splice::apply(cell, &moved)?;
-            Ok((emptied, left))
+            Ok((ruled, left))
         })
         .collect()
 }
@@ -219,6 +393,10 @@ fn root_name(tag: &str) -> Option<&str> {
 pub struct Census {
     /// What the range holds, counted.
     pub counted: Counted,
+    /// The first cell of the range, in row order, that the sheet does not
+    /// hold and the rule writes a value into: none for a range clear, which
+    /// puts no cell in.
+    pub missing: Option<Cell>,
     /// The first cell in the range holding a formula, in part order.
     pub first_formula: Option<Cell>,
     /// Each shared formula's master inside the range, in part order, with
@@ -233,15 +411,32 @@ pub struct Census {
 
 impl Census {
     /// A cell element of the range, as [`rule`] found it.
-    pub fn held(&mut self, at: Cell, emptied: &Emptied) {
-        self.counted.add(emptied);
-        let Some(formula) = &emptied.formula else {
+    pub fn held(&mut self, at: Cell, ruled: &Ruled) {
+        self.counted.add(ruled);
+        let Some(formula) = &ruled.formula else {
             return;
         };
         self.first_formula.get_or_insert(at);
         self.formulas.add(at);
         if formula.role == FormulaRole::SharedMaster {
             self.masters.push((at, formula.clone()));
+        }
+    }
+
+    /// Sheet row `row` of a block over `area`, whose file's row bound for it
+    /// holds `fields` and of whose cells `held` says which the sheet holds:
+    /// the first cell it gives a value and the sheet does not hold, kept
+    /// where none was found before. Rows are met in order, so the first
+    /// found is the first in row order.
+    pub fn missing_in(
+        &mut self,
+        area: Area,
+        row: u32,
+        fields: &[String],
+        held: impl Fn(Cell) -> bool,
+    ) {
+        if self.missing.is_none() {
+            self.missing = first_missing(area, row, fields, held);
         }
     }
 
@@ -280,20 +475,21 @@ impl Outside {
     }
 
     /// The cells as a cut names them: every one where there are few, the
-    /// first and how many where there are more.
-    pub fn spelled(&self) -> String {
+    /// first and how many where there are more. `noun` is what made the
+    /// cut, a range or a block.
+    pub fn spelled(&self, noun: &str) -> String {
         let listed: Vec<String> = self.first.iter().map(Cell::to_string).collect();
         match listed.split_last() {
             Some((only, [])) if self.count == 1 => {
-                format!("the one cell it leaves outside the range is {only}")
+                format!("the one cell it leaves outside the {noun} is {only}")
             }
             Some((last, rest)) if self.count == listed.len() as u64 => format!(
-                "the {} cells it leaves outside the range are {} and {last}",
+                "the {} cells it leaves outside the {noun} are {} and {last}",
                 self.count,
                 rest.join(", ")
             ),
             _ => format!(
-                "it leaves {} cells outside the range, the first {}",
+                "it leaves {} cells outside the {noun}, the first {}",
                 self.count,
                 listed.first().map_or("", String::as_str)
             ),
@@ -466,15 +662,20 @@ mod tests {
     fn a_row_is_emptied_cell_by_cell_under_the_parts_root() {
         let root = r#"<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:q="urn:q">"#;
         let cells = [
-            (at("A1"), r#"<x:c r="A1" s="3" t="s"><x:v>4</x:v></x:c>"#),
-            (at("B1"), r#"<x:c r="B1" s="2"/>"#),
+            (
+                at("A1"),
+                r#"<x:c r="A1" s="3" t="s"><x:v>4</x:v></x:c>"#,
+                Written::Nothing,
+            ),
+            (at("B1"), r#"<x:c r="B1" s="2"/>"#, Written::Nothing),
             (
                 at("C1"),
                 r#"<x:c r="C1" q:a="1"><x:f t="shared" ref="C1:C9" si="0">A1&amp;B1</x:f><x:v>1</x:v></x:c>"#,
+                Written::Nothing,
             ),
         ];
 
-        let emptied = emptied_row(root, &cells).expect("the row reads");
+        let emptied = ruled_row(root, &cells).expect("the row reads");
 
         let left: Vec<&str> = emptied.iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(

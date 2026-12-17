@@ -112,6 +112,25 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
             other,
             exit_code,
         } => verb::difference(&file, &other, exit_code, &trace),
+        // clap gives one of VALUE and `--csv`, never both and never neither.
+        Command::Set {
+            file,
+            target,
+            value,
+            csv: Some(csv),
+            kind,
+            formulas,
+            landing,
+        } if value.is_none() => verb::block(
+            &file,
+            &target,
+            kind,
+            &csv,
+            formulas.replace_formula,
+            &landing.destination(),
+            landing.dry_run,
+            &trace,
+        ),
         Command::Set {
             file,
             target,
@@ -119,11 +138,12 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
             kind,
             formulas,
             landing,
+            ..
         } => verb::set(
             &file,
             &target,
             kind,
-            &value,
+            value.as_deref().unwrap_or_default(),
             formulas.replace_formula,
             &landing.destination(),
             landing.dry_run,

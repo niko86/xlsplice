@@ -6,10 +6,12 @@
 //! row a row put in goes in front of, and the rows that carry an array
 //! formula or a data table, whose spill cells hold no formula of their own,
 //! so that a guard asking the whole sheet about them is answered. A range
-//! clear keeps none of the rows it spans: it is a _sweep_ ([`crate::sweep`]),
-//! and what it needs of the sheet, each cell of the range put through the
-//! sweep's rule and each shared formula's members outside it, is counted as
-//! the rows pass, into its [`Census`]. With the sheet data's own
+//! clear or a _block_ keeps none of the rows it spans: it is a _sweep_
+//! ([`crate::sweep`]), and what it needs of the sheet, each cell of the range
+//! put through the sweep's rule, each shared formula's members outside it,
+//! and for a block the first cell it gives a value that the sheet does not
+//! hold, is counted as the rows pass, into its [`Census`], a block's file
+//! being read a row at a time beside them. With the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
 //! path reads exactly as it reads a whole part, by the tree. So every
@@ -57,7 +59,7 @@ use crate::error::{Error, Result};
 use crate::package::Through;
 use crate::reference::{Area, Cell};
 use crate::splice::Splice;
-use crate::sweep::{self, Census, Counted};
+use crate::sweep::{self, Cells, Census, Rows, Rule};
 use crate::walk::{self, CellElement, Piece, Reading, RowElement, Visit, Walked};
 use crate::worksheet;
 
@@ -69,8 +71,9 @@ pub struct Keep {
     rows: BTreeSet<u32>,
     /// Rows the first row above is wanted of.
     above: BTreeSet<u32>,
-    /// The ranges cleared, each counted into a census of its own.
-    ranges: Vec<Area>,
+    /// The ranges swept, each with its rule, each counted into a census of
+    /// its own.
+    ranges: Vec<(Area, Rule)>,
 }
 
 impl Keep {
@@ -82,10 +85,10 @@ impl Keep {
         self.above.insert(row);
     }
 
-    /// A clear of `area`: no row is kept for it, and its census is taken as
-    /// the walk passes.
-    pub fn range(&mut self, area: Area) {
-        self.ranges.push(area);
+    /// A sweep of `area` by `rule`, a range clear or a block: no row is
+    /// kept for it, and its census is taken as the walk passes.
+    pub fn range(&mut self, area: Area, rule: Rule) {
+        self.ranges.push((area, rule));
     }
 }
 
@@ -95,7 +98,7 @@ impl Keep {
 pub struct Skeleton {
     text: String,
     pieces: Vec<Kept>,
-    /// Each range cleared, and what the walk counted of it.
+    /// Each range swept, and what the walk counted of it.
     censuses: Vec<(Area, Census)>,
 }
 
@@ -130,11 +133,19 @@ pub struct Planned {
 /// cells it cannot place, and to one that declares a row without its number:
 /// the tree reads it whole and says what it always said of it.
 ///
-/// So is one holding a cell of a range cleared that the sweep's rule cannot
-/// read, or reads as wrong, such as a formula of a type there is none of:
-/// the tree reads the part whole and refuses it in the words it always did.
+/// So is one holding a cell of a range swept that the sweep's rule cannot
+/// read, or reads as wrong, such as a formula of a type there is none of,
+/// and one whose rows a block's file cannot be read beside: the tree reads
+/// the part whole and refuses it in the words it always did.
 pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
+    let rows = keep
+        .ranges
+        .iter()
+        .map(|(area, rule)| rule.rows(*area))
+        .collect::<Result<Vec<_>>>()
+        .ok()?;
     let mut keeping = Keeping {
+        rows,
         keep,
         above: keep.above.clone(),
         number: 0,
@@ -152,8 +163,24 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
     else {
         return None;
     };
+    for ((rows, (area, _)), census) in keeping
+        .rows
+        .iter_mut()
+        .zip(&keep.ranges)
+        .zip(&mut keeping.censuses)
+    {
+        if let Some(rows) = rows {
+            rows.finish(|row, fields| census.missing_in(*area, row, fields, |_| false))
+                .ok()?;
+        }
+    }
     let mut skeleton = Skeleton::of(&envelope, keeping.pieces)?;
-    skeleton.censuses = keep.ranges.iter().copied().zip(keeping.censuses).collect();
+    skeleton.censuses = keep
+        .ranges
+        .iter()
+        .map(|(area, _)| *area)
+        .zip(keeping.censuses)
+        .collect();
     for (_, census) in &mut skeleton.censuses {
         census.done();
     }
@@ -255,7 +282,7 @@ impl Skeleton {
 /// applied as it passes and every range of `ranges` swept, for the rebuild
 /// to write as it reads. Each range carries what the first pass counted of
 /// it, which the sweep is held to. `part` names it in what a failure says.
-pub fn through(part: String, planned: Vec<Planned>, ranges: Vec<(Area, Counted)>) -> Through {
+pub fn through(part: String, planned: Vec<Planned>, ranges: Vec<Cells>) -> Through {
     Box::new(move |stored, out| {
         let mut fed = Fed::new(out);
         let spliced = Spliced::new(stored, &planned);
@@ -491,9 +518,12 @@ impl<R: Read> Read for Spliced<'_, R> {
 }
 
 /// The first pass's visitor: which rows to keep, decided as each passes, and
-/// what each range cleared comes to, counted as it passes.
+/// what each range swept comes to, counted as it passes.
 struct Keeping<'k> {
     keep: &'k Keep,
+    /// For each of the keep's ranges that is a block, its file, read in step
+    /// with the rows.
+    rows: Vec<Option<Rows>>,
     /// The rows the first row above is still wanted of.
     above: BTreeSet<u32>,
     number: u32,
@@ -539,6 +569,22 @@ impl Visit for Keeping<'_> {
         let waiting = self.above.split_off(&self.number);
         let first_above = !std::mem::replace(&mut self.above, waiting).is_empty();
         self.keeping = self.keep.rows.contains(&self.number) || first_above;
+        // A block's file is read on to this row, and each row of it bound
+        // for a row the sheet does not hold is a row of cells it does not.
+        let number = self.number;
+        for ((rows, (area, _)), census) in self
+            .rows
+            .iter_mut()
+            .zip(&self.keep.ranges)
+            .zip(&mut self.censuses)
+        {
+            let Some(rows) = rows.as_mut().filter(|_| spans(*area, number)) else {
+                continue;
+            };
+            rows.to(number, |row, fields| {
+                census.missing_in(*area, row, fields, |_| false)
+            })?;
+        }
         Ok(())
     }
 
@@ -547,11 +593,16 @@ impl Visit for Keeping<'_> {
         self.column = at.column();
         self.keeping |= matches!(cell.formula_type(), Some("array" | "dataTable"));
         if let Some(group) = cell.shared_group() {
-            for (area, census) in self.keep.ranges.iter().zip(&mut self.censuses) {
+            for ((area, _), census) in self.keep.ranges.iter().zip(&mut self.censuses) {
                 census.member(*area, group, at);
             }
         }
-        if let Some(range) = self.keep.ranges.iter().position(|area| area.contains(at)) {
+        if let Some(range) = self
+            .keep
+            .ranges
+            .iter()
+            .position(|(area, _)| area.contains(at))
+        {
             self.swept.push((range, at, cell.range.clone()));
         }
         Ok(())
@@ -578,15 +629,22 @@ impl Visit for Keeping<'_> {
                 Ok(())
             }
             Piece::Row => {
+                self.missing_in_row();
                 if !self.swept.is_empty() {
                     let cells = self
                         .swept
                         .iter()
-                        .map(|(_, at, cell)| Ok((*at, within(bytes, range.start, cell)?)))
+                        .map(|(which, at, cell)| {
+                            Ok((
+                                *at,
+                                within(bytes, range.start, cell)?,
+                                written(&self.rows[*which], *at)?,
+                            ))
+                        })
                         .collect::<Result<Vec<_>>>()?;
-                    let emptied = sweep::emptied_row(&self.root, &cells)?;
-                    for ((range, at, _), (emptied, _)) in self.swept.iter().zip(emptied) {
-                        self.censuses[*range].held(*at, &emptied);
+                    let ruled = sweep::ruled_row(&self.root, &cells)?;
+                    for ((range, at, _), (ruled, _)) in self.swept.iter().zip(ruled) {
+                        self.censuses[*range].held(*at, &ruled);
                     }
                 }
                 if self.keeping {
@@ -595,6 +653,46 @@ impl Visit for Keeping<'_> {
                 Ok(())
             }
         }
+    }
+}
+
+impl Keeping<'_> {
+    /// The row open has closed: for each block spanning it, the first cell
+    /// its file gives a value that the row does not hold, where none was
+    /// found before.
+    fn missing_in_row(&mut self) {
+        let number = self.number;
+        for (which, (rows, (area, _))) in self.rows.iter().zip(&self.keep.ranges).enumerate() {
+            let census = &mut self.censuses[which];
+            let Some(fields) = rows.as_ref().and_then(|rows| rows.current(number)) else {
+                continue;
+            };
+            let mut held: Vec<u32> = self
+                .swept
+                .iter()
+                .filter(|(range, _, _)| *range == which)
+                .map(|(_, at, _)| at.column())
+                .collect();
+            held.sort_unstable();
+            census.missing_in(*area, number, fields, |cell| {
+                held.binary_search(&cell.column()).is_ok()
+            });
+        }
+    }
+}
+
+/// Whether the range `area` spans sheet row `row`.
+fn spans(area: Area, row: u32) -> bool {
+    let area = area.top_left_first();
+    (area.anchor().row()..=area.far_corner().row()).contains(&row)
+}
+
+/// What a sweep puts into `cell`: nothing for a range clear, and for a block
+/// the field its file's row, read on to the cell's row, holds there.
+fn written(rows: &Option<Rows>, cell: Cell) -> Result<worksheet::Written> {
+    match rows {
+        None => Ok(worksheet::Written::Nothing),
+        Some(rows) => rows.written(cell),
     }
 }
 
@@ -623,20 +721,25 @@ fn within<'b>(bytes: &'b [u8], from: u64, cell: &Range<u64>) -> Result<&'b str> 
 
 /// Sweep every range of `ranges` in the worksheet part `part` reads as,
 /// handing `out` the part as the sweeps leave it, a piece at a time: the
-/// second pass over a part a range is cleared in.
+/// second pass over a part a range is cleared or a block written in.
 ///
 /// The walker reads the part, and what it reads is held until it can go out:
 /// everything in front of a row goes out when the row opens, and a row
 /// holding cells of a range when it closes, each of them replaced, as it
-/// goes out, by the text the sweep's rule leaves it with ([`sweep::emptied_row`],
-/// the function the first pass counted by). So what is held is a row and
+/// goes out, by the text the sweep's rule leaves it with ([`sweep::ruled_row`],
+/// the function the first pass counted by), a block's file being read on to
+/// the row as it closes. So what is held is a row and
 /// what the walker has read ahead. Once every cell the first pass counted
 /// has passed, nothing more is held.
 ///
 /// Each range carries what the first pass counted of it. A range meeting
 /// other cells, or the rule answering otherwise, is a part that is not the
 /// one the first pass read, and fails.
-pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Result<()> {
+pub fn swept(part: impl Read, ranges: &[Cells], out: &mut Out) -> Result<()> {
+    let rows = ranges
+        .iter()
+        .map(|cells| cells.rule.rows(cells.area))
+        .collect::<Result<Vec<_>>>()?;
     let pending = RefCell::new(Pending {
         held: Vec::new(),
         start: 0,
@@ -647,13 +750,14 @@ pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Resu
     });
     let mut sweeper = Sweeper {
         ranges,
+        rows,
         pending: &pending,
         root: String::new(),
         number: 0,
         column: 0,
         row: Vec::new(),
-        met: vec![Counted::default(); ranges.len()],
-        waiting: ranges.iter().map(|(_, counted)| counted.held).sum(),
+        met: vec![Default::default(); ranges.len()],
+        waiting: ranges.iter().map(|cells| cells.counted.held).sum(),
     };
     if sweeper.waiting == 0 {
         pending.borrow_mut().holding = false;
@@ -686,11 +790,12 @@ pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Resu
     pending
         .send_all()
         .map_err(|err| Error::internal(err.to_string()))?;
-    for ((area, counted), met) in ranges.iter().zip(met) {
-        if *counted != met {
+    for (cells, met) in ranges.iter().zip(met) {
+        if cells.counted != met {
             return Err(Error::internal(format!(
-                "range {} was counted as {counted:?} and is swept as {met:?}",
-                area.a1()
+                "range {} was counted as {:?} and is swept as {met:?}",
+                cells.area.a1(),
+                cells.counted
             )));
         }
     }
@@ -793,7 +898,9 @@ impl<R: Read> Read for Holding<'_, '_, R> {
 /// The second pass's visitor: which cells are in a range, and when what is
 /// held can go out.
 struct Sweeper<'r, 's, 'o> {
-    ranges: &'r [(Area, Counted)],
+    ranges: &'r [Cells],
+    /// For each range that is a block, its file, read on as rows close.
+    rows: Vec<Option<Rows>>,
     pending: &'s RefCell<Pending<'o>>,
     root: String,
     number: u32,
@@ -801,7 +908,7 @@ struct Sweeper<'r, 's, 'o> {
     /// The cells of the row open inside a range, as [`Keeping::swept`].
     row: Vec<(usize, Cell, Range<u64>)>,
     /// What has been met of each range.
-    met: Vec<Counted>,
+    met: Vec<sweep::Counted>,
     /// How many of the cells the first pass counted have not yet passed.
     waiting: usize,
 }
@@ -821,18 +928,30 @@ impl Sweeper<'_, '_, '_> {
     fn row_swept(&mut self, range: Range<u64>) -> Result<()> {
         let io = |err: io::Error| Error::internal(err.to_string());
         let mut pending = self.pending.borrow_mut();
+        let number = self.number;
+        for (which, _, _) in &self.row {
+            if let Some(rows) = &mut self.rows[*which] {
+                rows.to(number, |_, _| {})?;
+            }
+        }
         let cells = self
             .row
             .iter()
-            .map(|(_, at, cell)| Ok((*at, pending.text(cell).map_err(io)?.to_owned())))
-            .collect::<Result<Vec<(Cell, String)>>>()?;
-        let reading: Vec<(Cell, &str)> = cells
+            .map(|(which, at, cell)| {
+                Ok((
+                    *at,
+                    pending.text(cell).map_err(io)?.to_owned(),
+                    written(&self.rows[*which], *at)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reading: Vec<(Cell, &str, worksheet::Written)> = cells
             .iter()
-            .map(|(at, text)| (*at, text.as_str()))
+            .map(|(at, text, written)| (*at, text.as_str(), written.clone()))
             .collect();
-        let emptied = sweep::emptied_row(&self.root, &reading)?;
-        for ((which, _, cell), (emptied, left)) in self.row.iter().zip(emptied) {
-            self.met[*which].add(&emptied);
+        let ruled = sweep::ruled_row(&self.root, &reading)?;
+        for ((which, _, cell), (ruled, left)) in self.row.iter().zip(ruled) {
+            self.met[*which].add(&ruled);
             pending.send(cell.start).map_err(io)?;
             (pending.out)(left.as_bytes()).map_err(io)?;
             pending.skip(cell.end).map_err(io)?;
@@ -876,7 +995,7 @@ impl Visit for Sweeper<'_, '_, '_> {
         let at = cell.address(self.column, self.number);
         let at = self.stopping(at)?;
         self.column = at.column();
-        if let Some(range) = self.ranges.iter().position(|(area, _)| area.contains(at)) {
+        if let Some(range) = self.ranges.iter().position(|cells| cells.area.contains(at)) {
             self.row.push((range, at, cell.range.clone()));
         }
         Ok(())
@@ -1034,7 +1153,7 @@ mod tests {
             r#"<c r="A6"><f t="shared" ref="A6:A9" si="0">1</f><v>6</v></c>"#,
         );
         let mut keep = Keep::default();
-        keep.range(Area::parse("A4:A6").expect("an area"));
+        keep.range(Area::parse("A4:A6").expect("an area"), Rule::Clear);
 
         let skeleton = skeleton(part.as_bytes(), &keep).expect("the walker reads the part");
 
@@ -1113,14 +1232,19 @@ mod tests {
     fn a_range_is_swept_as_it_was_counted_or_not_at_all() {
         let area = Area::parse("A4:A6").expect("an area");
         let mut keep = Keep::default();
-        keep.range(area);
+        keep.range(area, Rule::Clear);
         let counted = kept(&keep)
             .census(area)
             .expect("the range was counted")
             .counted;
         let sweep = |part: &str| {
             let mut out = Vec::new();
-            swept(part.as_bytes(), &[(area, counted)], &mut |bytes| {
+            let cells = Cells {
+                area,
+                rule: Rule::Clear,
+                counted,
+            };
+            swept(part.as_bytes(), &[cells], &mut |bytes| {
                 out.extend_from_slice(bytes);
                 Ok(())
             })
@@ -1132,6 +1256,7 @@ mod tests {
             Counted {
                 held: 2,
                 cells: 2,
+                values: 0,
                 formulas: 0
             }
         );

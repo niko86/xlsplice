@@ -29,7 +29,9 @@
 //! workbook open, so a batch is a document a caller can write as readily as
 //! the command line can build one.
 //!
-//! Two operations write a cell, `set` and `clear`. A cell the sheet does not
+//! Two operations write a cell, `set` and `clear`, and each may write many: a
+//! `clear` the cells of a _range_ ([`range`]), and a `set` a _block_, values
+//! from a CSV file over the range at its target ([`block`]). A cell the sheet does not
 //! hold is put there by a `set`, and the row it sits in with it, because a
 //! template carries an element only for the cells something is already in; a
 //! `clear` puts nothing in, because an absent cell already holds nothing. A
@@ -71,11 +73,11 @@ use crate::declared;
 use crate::error::{Error, Result};
 use crate::package::{Content, FromBytes, FromFile, Package};
 use crate::properties;
-use crate::reference::Address;
+use crate::reference::{Address, Area};
 use crate::relationships::{PACKAGE_ROOT, Relationships, SHARED_STRINGS, part_or_conventional};
 use crate::splice::{self, Splice};
 use crate::strings;
-use crate::sweep::{Census, Sweep};
+use crate::sweep::{Census, Rule, Sweep};
 use crate::target::{Resolution, resolve};
 use crate::two_passes::{self, Emptying, Keep, Skeleton, Spliced};
 use crate::unused_strings;
@@ -86,8 +88,10 @@ use crate::worksheet::{
     self, FormulaRole, Located, NewCell, Worksheet, Written, formula_of, value_splices,
 };
 
+pub use block::Block;
 pub use range::Cleared;
 
+mod block;
 mod range;
 
 /// One thing to do to a package.
@@ -98,15 +102,23 @@ mod range;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
-    /// Write a value into the cell a target names.
+    /// Write a value into the cell a target names, or a _block_ of them
+    /// from a CSV file into the range whose top-left cell it names. Exactly
+    /// one of `value` and `csv` is given.
     Set {
-        /// The cell, by address or by defined name.
+        /// The cell, by address or by defined name; a block's top-left cell.
         target: String,
         /// What the value is to become in the cell.
         #[serde(rename = "type")]
         write_type: WriteType,
         /// The value, exactly as the caller spelled it.
-        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        /// The path of the CSV file a block is read from, as the caller
+        /// spelled it, read from the current directory where it is relative,
+        /// as every path xlsplice is given is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        csv: Option<PathBuf>,
         /// Whether the caller says a formula in the cell may be replaced.
         /// Without it a cell holding one is refused, so that a mis-addressed
         /// write cannot silently destroy it; a shared formula's master is
@@ -290,12 +302,49 @@ impl Operation {
     /// two operations on one cell be refused rather than spliced.
     pub fn at<R: Read + Seek>(&self, opened: &Opened<R>) -> Result<Option<Resolution>> {
         match self {
-            Operation::Set { target, .. } => opened.resolve(target).map(Some),
+            Operation::Set {
+                target,
+                write_type,
+                value,
+                csv,
+                ..
+            } => {
+                block::asked_once(*write_type, value, csv)?;
+                opened.resolve(target).map(Some)
+            }
             Operation::Clear { target, range, .. } => range::resolved(opened, target, range),
             Operation::Calc { .. }
             | Operation::PropsSet { .. }
             | Operation::PropsUnset { .. }
             | Operation::StringsBlank => Ok(None),
+        }
+    }
+
+    /// The range this operation covers, where it is a range clear or a
+    /// block, worked out before any part is read; `None` for any other.
+    ///
+    /// `at` is what the operation answered to [`Operation::at`]. A block's
+    /// range is as wide as its file's widest row and as tall as its rows, so
+    /// the file is read here, once, for its shape, and every field is read
+    /// under the write type, so that a field the type cannot read is refused
+    /// before anything else is (see [`block::shaped`]).
+    fn area(&self, at: Option<&Resolution>, dates: DateSystem) -> Result<Option<Area>> {
+        match (self, at) {
+            (
+                Operation::Clear {
+                    range: Some(range), ..
+                },
+                _,
+            ) => range::parsed(range).map(|(_, area)| Some(area)),
+            (
+                Operation::Set {
+                    csv: Some(csv),
+                    write_type,
+                    ..
+                },
+                Some(at),
+            ) => block::shaped(&block::fields(csv, *write_type, dates), at).map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -306,13 +355,26 @@ impl Operation {
     /// The operation reads whatever parts it needs out of `opened`, which
     /// memoises them, and answers without changing anything: a batch is
     /// applied only once every operation has answered.
+    ///
+    /// `area` is the range a range clear or a block covers, as the batch
+    /// worked it out before any part was read, and `None` for any other.
     pub fn edits<R: Read + Seek>(
         &self,
         at: Option<Resolution>,
+        area: Option<Area>,
         opened: &mut Opened<R>,
     ) -> Result<Asked> {
         match self {
             Operation::Calc { full_calc_on_load } => calculated(*full_calc_on_load, opened),
+            Operation::Set {
+                write_type,
+                csv: Some(csv),
+                replace_formula,
+                ..
+            } => {
+                let fields = block::fields(csv, *write_type, opened.dates());
+                block::written(fields, at, area, *replace_formula, opened)
+            }
             Operation::Clear {
                 range: Some(range),
                 replace_formula,
@@ -351,6 +413,11 @@ impl Operation {
         };
         match write_type {
             WriteType::Text => Ok(properties::Value::Text(value.clone())),
+            WriteType::Auto => Err(Error::usage(
+                "write type auto is for a block of cells alone; a property takes number, \
+                 text, bool or date."
+                    .to_owned(),
+            )),
             WriteType::Number => match read_number(value)? {
                 Written::Number(number) => Ok(properties::Value::number(number)),
                 other => Err(Error::internal(format!("a number was read as {other:?}"))),
@@ -386,6 +453,7 @@ impl Operation {
                     at: Some(at),
                     into_a_new_row: wrote.into_a_new_row,
                     cleared: None,
+                    block: None,
                 })
             }
             None => Err(Error::internal(format!(
@@ -403,7 +471,9 @@ impl Operation {
     fn written(&self, dates: DateSystem) -> Result<Written> {
         match self {
             Operation::Set {
-                write_type, value, ..
+                write_type,
+                value: Some(value),
+                ..
             } => write_type.read(value, dates),
             Operation::Clear { .. } => Ok(Written::Nothing),
             // Only a cell-writing operation asks what it writes into a cell.
@@ -421,6 +491,7 @@ impl Operation {
 /// `text` is stored as an inline string, and one of `number` declares no type
 /// at all. `date` joins these once there is a workbook date system to read one
 /// against, which is the reason this lives here and not on the command line.
+/// `auto` is for a block alone, whose fields are not all of one type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteType {
@@ -433,15 +504,20 @@ pub enum WriteType {
     /// An ISO 8601 date or datetime, or a serial, stored as the serial the
     /// workbook's date system gives it.
     Date,
+    /// A number where the text reads as one under `number`'s rule, and text
+    /// otherwise; never a boolean or a date. Only a block takes it, since a
+    /// caller writing one value knows what it is.
+    Auto,
 }
 
 impl WriteType {
     /// Every write type, in the order a caller is offered them.
-    pub const ALL: [WriteType; 4] = [
+    pub const ALL: [WriteType; 5] = [
         WriteType::Number,
         WriteType::Text,
         WriteType::Bool,
         WriteType::Date,
+        WriteType::Auto,
     ];
 
     /// The type as a caller spells it, in a batch and after `--type`.
@@ -451,6 +527,7 @@ impl WriteType {
             WriteType::Text => "text",
             WriteType::Bool => "bool",
             WriteType::Date => "date",
+            WriteType::Auto => "auto",
         }
     }
 
@@ -472,6 +549,9 @@ impl WriteType {
                 "An ISO 8601 date or datetime, or a serial, stored as a serial in the \
                  workbook's date system"
             }
+            WriteType::Auto => {
+                "With --csv alone: a number where a field reads as one, text otherwise"
+            }
         }
     }
 
@@ -486,6 +566,7 @@ impl WriteType {
             WriteType::Text => Ok(Written::text(text)),
             WriteType::Bool => read_boolean(text),
             WriteType::Date => date::serial(text, dates).map(Written::Number),
+            WriteType::Auto => Ok(read_number(text).unwrap_or_else(|_| Written::text(text))),
         }
     }
 }
@@ -613,7 +694,7 @@ impl PartEdit {
             || self
                 .sweeps()
                 .iter()
-                .any(|sweep| matches!(sweep, Sweep::Cells { counted, .. } if counted.cells > 0))
+                .any(|sweep| matches!(sweep, Sweep::Cells(cells) if cells.counted.cells > 0))
     }
 }
 
@@ -642,6 +723,9 @@ pub struct Asked {
     /// What a range clear came to, for its report; `None` for every other
     /// operation, which reports no counts.
     pub cleared: Option<Cleared>,
+    /// What a block came to, for its report; `None` for every other
+    /// operation.
+    pub block: Option<Block>,
 }
 
 /// A package open for writing, with the models an operation reads it through.
@@ -723,9 +807,17 @@ impl<R: Read + Seek> Opened<R> {
     /// their rows, so that each is read by the first of ADR-0012's two
     /// passes. `land_at` is what each operation answered to
     /// [`Operation::at`]. Nothing is read here.
-    fn plan(&mut self, operations: &[Operation], land_at: &[Option<Resolution>]) {
+    ///
+    /// `areas` is the range each range clear or block covers.
+    fn plan(
+        &mut self,
+        operations: &[Operation],
+        land_at: &[Option<Resolution>],
+        areas: &[Option<Area>],
+    ) {
         self.two_passes = true;
-        for (operation, at) in operations.iter().zip(land_at) {
+        let dates = self.dates();
+        for ((operation, at), area) in operations.iter().zip(land_at).zip(areas) {
             let Some(at) = at else { continue };
             let Sheet::ToWalk(keep) = self
                 .sheets
@@ -734,14 +826,16 @@ impl<R: Read + Seek> Opened<R> {
             else {
                 continue;
             };
-            match operation {
-                Operation::Clear {
-                    range: Some(range), ..
-                } => {
-                    if let Ok((_, area)) = range::parsed(range) {
-                        keep.range(area);
-                    }
-                }
+            match (operation, area) {
+                (Operation::Clear { .. }, Some(area)) => keep.range(*area, Rule::Clear),
+                (
+                    Operation::Set {
+                        csv: Some(csv),
+                        write_type,
+                        ..
+                    },
+                    Some(area),
+                ) => keep.range(*area, Rule::Block(block::fields(csv, *write_type, dates))),
                 _ => keep.cell(at.address.cell.row()),
             }
         }
@@ -776,7 +870,7 @@ impl<R: Read + Seek> Opened<R> {
     /// What the first pass counted of the range `area` of `part`, walking
     /// the part now if it has not been; `None` where the part is read whole,
     /// by the tree, and the range is counted off it there.
-    pub(crate) fn census(&mut self, part: &str, area: crate::reference::Area) -> Option<Census> {
+    pub(crate) fn census(&mut self, part: &str, area: Area) -> Option<Census> {
         self.skeleton_of(part)?;
         match self.sheets.get_mut(part) {
             Some(Sheet::Walked(skeleton)) => skeleton.census(area),
@@ -926,7 +1020,7 @@ impl<R: Read + Seek> Opened<R> {
         reading: V,
     ) -> Result<V::Out> {
         let ranges = Sweep::ranges(sweeps)?;
-        let mut reading = Emptying::new(reading, ranges.iter().map(|(area, _)| *area).collect());
+        let mut reading = Emptying::new(reading, ranges.iter().map(|cells| cells.area).collect());
         let planned = match self.skeleton(part) {
             Some(skeleton) => skeleton.planned(splices)?,
             None => {
@@ -1116,6 +1210,9 @@ pub struct OperationReport {
     /// cells it emptied and formulas it took out. `None` for every other
     /// operation.
     pub cleared: Option<Cleared>,
+    /// What a block came to: the range, top-left first, and its counts.
+    /// `None` for every other operation.
+    pub block: Option<Block>,
     /// How many unused strings it blanked, or `None` for an operation that
     /// blanks none by its nature.
     pub strings: Option<usize>,
@@ -1257,11 +1354,25 @@ fn decided<R: Read + Seek>(
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
-    range::refuse_a_cell_inside_a_range(&batch.operations, &land_at)?;
+    // The range each range clear and each block covers, a block's read off
+    // its file, which is read here once for its shape and every field
+    // checked, before any part is.
+    let areas: Vec<Option<Area>> = batch
+        .operations
+        .iter()
+        .zip(&land_at)
+        .enumerate()
+        .map(|(index, (operation, at))| {
+            operation
+                .area(at.as_ref(), opened.dates())
+                .map_err(|err| err.within(operation.within(index)))
+        })
+        .collect::<Result<_>>()?;
+    range::refuse_a_cell_inside_a_range(&batch.operations, &land_at, &areas)?;
     refuse_a_repeated_cell(&land_at)?;
     refuse_a_repeated_property(&batch.operations)?;
     if write_path == WritePath::TwoPasses {
-        opened.plan(&batch.operations, &land_at);
+        opened.plan(&batch.operations, &land_at, &areas);
     }
 
     // Every operation is then asked what it wants before anything is done to
@@ -1270,11 +1381,11 @@ fn decided<R: Read + Seek>(
     let asked: Vec<Asked> = batch
         .operations
         .iter()
-        .zip(land_at)
+        .zip(land_at.into_iter().zip(areas))
         .enumerate()
-        .map(|(index, (operation, at))| {
+        .map(|(index, (operation, (at, area)))| {
             operation
-                .edits(at, opened)
+                .edits(at, area, opened)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
@@ -1367,6 +1478,7 @@ fn reports(operations: &[Operation], asked: &[Asked], applied: &Applied) -> Vec<
             address: edits.at.as_ref().map(|at| at.address.clone()),
             changed: *changed,
             cleared: edits.cleared.clone(),
+            block: edits.block.clone(),
             strings: *strings,
         })
         .collect()
@@ -1653,6 +1765,7 @@ fn calculated<R: Read + Seek>(full_calc_on_load: bool, opened: &mut Opened<R>) -
         parts: vec![(part, PartEdit::Splice(splices))],
         into_a_new_row: None,
         cleared: None,
+        block: None,
     })
 }
 
@@ -1679,6 +1792,7 @@ fn property_written<R: Read + Seek>(
             parts: vec![(part, PartEdit::Splice(splices))],
             into_a_new_row: None,
             cleared: None,
+            block: None,
         },
     })
 }
@@ -1699,6 +1813,7 @@ fn property_withdrawn<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Res
         parts: vec![(part, PartEdit::Splice(splices))],
         into_a_new_row: None,
         cleared: None,
+        block: None,
     })
 }
 
@@ -1709,6 +1824,7 @@ fn nothing_asked() -> Asked {
         parts: Vec::new(),
         into_a_new_row: None,
         cleared: None,
+        block: None,
     }
 }
 
@@ -1856,11 +1972,12 @@ mod tests {
     /// fails the test. A caller spells a write type one way whatever is
     /// reading it: `--type`, a JSON batch, and whatever a batch is written
     /// back out as.
-    const NAMES: [(WriteType, &str); 4] = [
+    const NAMES: [(WriteType, &str); 5] = [
         (WriteType::Number, "number"),
         (WriteType::Text, "text"),
         (WriteType::Bool, "bool"),
         (WriteType::Date, "date"),
+        (WriteType::Auto, "auto"),
     ];
 
     /// The 1900 system, which is what a workbook that says nothing is on: the
@@ -1916,7 +2033,8 @@ mod tests {
         let operation = Operation::Set {
             target: "Inputs!A1".to_owned(),
             write_type: WriteType::Number,
-            value: "hello".to_owned(),
+            value: Some("hello".to_owned()),
+            csv: None,
             replace_formula: false,
         };
 
@@ -1937,7 +2055,8 @@ mod tests {
         Operation::Set {
             target: target.to_owned(),
             write_type,
-            value: value.to_owned(),
+            value: Some(value.to_owned()),
+            csv: None,
             replace_formula: false,
         }
     }
@@ -1955,7 +2074,8 @@ mod tests {
                 Operation::Set {
                     target: "Total".to_owned(),
                     write_type: WriteType::Text,
-                    value: " kept ".to_owned(),
+                    value: Some(" kept ".to_owned()),
+                    csv: None,
                     replace_formula: true,
                 },
             ],
@@ -2109,12 +2229,14 @@ mod tests {
                 )],
                 into_a_new_row: None,
                 cleared: None,
+                block: None,
             },
             Asked {
                 at: None,
                 parts: vec![("xl/workbook.xml".to_owned(), PartEdit::Splice(Vec::new()))],
                 into_a_new_row: None,
                 cleared: None,
+                block: None,
             },
         ];
 
@@ -2221,7 +2343,7 @@ mod tests {
         let at = operation.at(&opened).expect("the target resolves");
 
         let err = operation
-            .edits(at, &mut opened)
+            .edits(at, None, &mut opened)
             .expect_err("that worksheet part is not valid XML");
 
         assert_eq!(err.code(), ErrorCode::Unreadable);
@@ -2249,6 +2371,7 @@ mod tests {
             parts: vec![(part.to_owned(), edit)],
             into_a_new_row: None,
             cleared: None,
+            block: None,
         }
     }
 
@@ -2494,7 +2617,8 @@ mod tests {
         let write = |target: &str| Operation::Set {
             target: target.to_owned(),
             write_type: WriteType::Number,
-            value: "7".to_owned(),
+            value: Some("7".to_owned()),
+            csv: None,
             replace_formula: false,
         };
         let (one, two) = (write("Inputs!A4"), write("Inputs!B4"));
@@ -2506,9 +2630,11 @@ mod tests {
 
         let opening = opened.reads();
         let (at_one, at_two) = (at(&one), at(&two));
-        one.edits(at_one, &mut opened).expect("A4 must be writable");
+        one.edits(at_one, None, &mut opened)
+            .expect("A4 must be writable");
         let after_one = opened.reads();
-        two.edits(at_two, &mut opened).expect("B4 must be writable");
+        two.edits(at_two, None, &mut opened)
+            .expect("B4 must be writable");
 
         assert_eq!(
             opening, 3,
@@ -2577,6 +2703,87 @@ mod tests {
             "where the tree holds it whole"
         );
         assert!(two_passes == tree, "and the two write the same bytes");
+    }
+
+    /// A block in a CSV file of its own, under the temporary directory, over
+    /// the sheet from `target` down, licensed to replace a formula.
+    fn block_of(label: &str, target: &str, csv: &str) -> (Batch, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("xlsplice-block-{}-{label}.csv", std::process::id()));
+        std::fs::write(&path, csv).expect("the test writes its CSV");
+        let batch = Batch::of(Operation::Set {
+            target: target.to_owned(),
+            write_type: WriteType::Auto,
+            value: None,
+            csv: Some(path.clone()),
+            replace_formula: true,
+        });
+        (batch, path)
+    }
+
+    /// A block is a sweep: the worksheet part is read once, by the walk,
+    /// never whole, and copied through with the block written as it passes,
+    /// its file read beside it, rows the sheet does not hold passed over and
+    /// a formula replaced; and the two passes write the bytes the tree does.
+    #[test]
+    fn a_block_is_swept_by_the_two_passes_and_written_as_the_tree_writes_it() {
+        let (batch, csv) = block_of("swept", "Inputs!A1", "x\n\n\n5\n");
+        let written = |write_path: WritePath| {
+            let mut opened = opened(&[]);
+            let opening = opened.reads();
+            let (_, applied) =
+                decided(&mut opened, &batch, write_path).expect("the batch is decided");
+            let reads = opened.reads() - opening;
+            let whole = opened.package.holds_text(SHEET_PART);
+            let streamed = matches!(applied.content.get(SHEET_PART), Some(Content::Through(_)));
+            let mut out = std::io::Cursor::new(Vec::new());
+            opened
+                .package
+                .rebuild(&applied.content, &mut out)
+                .expect("the package is written");
+            (reads, whole, streamed, out.into_inner())
+        };
+
+        let (reads, whole, streamed, two_passes) = written(WritePath::TwoPasses);
+        let (.., tree) = written(WritePath::Tree);
+        std::fs::remove_file(csv).expect("the CSV goes");
+
+        assert_eq!(reads, 1, "the worksheet part, once");
+        assert!(!whole && streamed, "never whole, and copied through");
+        assert!(two_passes == tree, "and the two write the same bytes");
+        let sheet = crate::package::Package::of(two_passes)
+            .and_then(|mut package| package.read_part_text(SHEET_PART).map(str::to_owned))
+            .expect("the sheet reads");
+        assert!(
+            sheet.contains(r#"<c r="A1" t="inlineStr"><is><t>x</t></is></c>"#)
+                && sheet.contains(r#"<c r="A4"><v>5</v></c>"#),
+            "{sheet}"
+        );
+    }
+
+    /// A block giving a value to a cell the sheet does not hold is refused,
+    /// naming the first in row order, by both passes and by the tree alike:
+    /// a row the sheet does not hold, and a cell missing from a row it does.
+    #[test]
+    fn a_block_reaching_a_cell_the_sheet_does_not_hold_is_refused_on_either_path() {
+        for (label, csv, missing) in [
+            ("row", "1\n2\n", "Inputs!A2"),
+            ("cell", "1\n\n\n4,5\n", "Inputs!B4"),
+            ("after", "1\n\n\n4\n5\n", "Inputs!A5"),
+        ] {
+            let (batch, path) = block_of(label, "Inputs!A1", csv);
+            for write_path in [WritePath::TwoPasses, WritePath::Tree] {
+                let Err(err) = decided(&mut opened(&[]), &batch, write_path) else {
+                    panic!("{label}: a block reaching {missing} is refused");
+                };
+                assert_eq!(err.code(), ErrorCode::NotFound, "{label}: {err}");
+                assert!(
+                    err.message().contains(&format!("no cell {missing} ")),
+                    "{label} {write_path:?}: {err}"
+                );
+            }
+            std::fs::remove_file(path).expect("the CSV goes");
+        }
     }
 
     /// A part the walker hands back to the tree is read by the tree, as
@@ -2739,6 +2946,7 @@ mod tests {
                 written: Written::text(&cell.a1()),
             }),
             cleared: None,
+            block: None,
         }
     }
 }

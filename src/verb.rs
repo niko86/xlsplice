@@ -270,7 +270,31 @@ pub fn set(
     let batch = Batch::of(Operation::Set {
         target: target.to_owned(),
         write_type,
-        value: value.to_owned(),
+        value: Some(value.to_owned()),
+        csv: None,
+        replace_formula,
+    });
+    run(file, &batch, destination, dry_run, trace)
+}
+
+/// `set --csv`: write a block of values from the CSV file `csv` into the
+/// range whose top-left cell `target` names.
+#[allow(clippy::too_many_arguments)]
+pub fn block(
+    file: &Path,
+    target: &str,
+    write_type: WriteType,
+    csv: &Path,
+    replace_formula: bool,
+    destination: &Destination,
+    dry_run: bool,
+    trace: &Trace,
+) -> crate::Result<Answer> {
+    let batch = Batch::of(Operation::Set {
+        target: target.to_owned(),
+        write_type,
+        value: None,
+        csv: Some(csv.to_owned()),
         replace_formula,
     });
     run(file, &batch, destination, dry_run, trace)

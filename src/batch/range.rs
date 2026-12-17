@@ -35,9 +35,9 @@ use crate::calc_chain::Taken;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
 use crate::splice::Splice;
-use crate::sweep::{self, Census, LISTED, Outside, Sweep};
+use crate::sweep::{self, Cells, Census, LISTED, Outside, Rule, Sweep};
 use crate::target::{Resolution, resolve_sheet};
-use crate::worksheet::{self, Worksheet};
+use crate::worksheet::{self, Worksheet, Written};
 
 /// What a range clear came to, for its report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ impl Cleared {
 }
 
 /// `Sheet!A1:B2` for the range `area` of `sheet`.
-fn spelled(sheet: &str, area: Area) -> String {
+pub(super) fn spelled(sheet: &str, area: Area) -> String {
     format!("{}!{}", quote_sheet_name(sheet), area.a1())
 }
 
@@ -158,15 +158,17 @@ pub(super) fn cleared<R: Read + Seek>(
             (census, arrays, Some(splices))
         }
     };
-    judged(&census, &arrays, &at, area, licensed).map_err(|err| err.within(&at.part))?;
+    judged(&census, &arrays, &at, area, licensed, Swept::Range)
+        .map_err(|err| err.within(&at.part))?;
 
     let edit = match splices {
         Some(splices) => PartEdit::Splice(splices),
         None => PartEdit::Sweep {
-            sweeps: vec![Sweep::Cells {
+            sweeps: vec![Sweep::Cells(Cells {
                 area,
+                rule: Rule::Clear,
                 counted: census.counted,
-            }],
+            })],
             splices: Vec::new(),
         },
     };
@@ -185,6 +187,7 @@ pub(super) fn cleared<R: Read + Seek>(
         at: Some(at),
         parts,
         into_a_new_row: None,
+        block: None,
     })
 }
 
@@ -203,7 +206,7 @@ fn counted_off_the_tree(xml: &str, area: Area) -> Result<(Census, ArrayFormulas,
     let mut census = Census::default();
     let mut splices = Vec::new();
     for (cell, node) in sheet.held_in(area)? {
-        let emptied = sweep::rule(node, xml, cell)?;
+        let emptied = sweep::rule(node, xml, cell, &Written::Nothing)?;
         census.held(cell, &emptied);
         splices.extend(emptied.splices);
     }
@@ -214,8 +217,44 @@ fn counted_off_the_tree(xml: &str, area: Area) -> Result<(Census, ArrayFormulas,
     Ok((census, ArrayFormulas::of(&document), splices))
 }
 
+/// What a sweep of cells is, for the words its refusals are made in: a
+/// range clear or a block, held to the same rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Swept {
+    Range,
+    Block,
+}
+
+impl Swept {
+    fn noun(self) -> &'static str {
+        match self {
+            Swept::Range => "range",
+            Swept::Block => "block",
+        }
+    }
+
+    /// What it does to a cell, as a refusal names it.
+    fn verb(self) -> &'static str {
+        match self {
+            Swept::Range => "clears",
+            Swept::Block => "writes",
+        }
+    }
+
+    /// What it does to the formulas it holds, licensed.
+    fn replacing(self) -> &'static str {
+        match self {
+            Swept::Range => "clear them",
+            Swept::Block => "write over them",
+        }
+    }
+}
+
 /// Refuse a range no licence lets through, or one holding a formula when the
 /// operation is not licensed to replace one.
+///
+/// A block is held to the same rules as a range clear (ADR-0011), and is
+/// refused in the same words with `swept` saying which it is.
 ///
 /// A cut, of a shared group or of an array formula or data table, and a range
 /// taking spill cells whose anchor lies outside it, which is refused as a
@@ -228,18 +267,23 @@ fn counted_off_the_tree(xml: &str, area: Area) -> Result<(Census, ArrayFormulas,
 /// formula is refused whole, naming the first and how many there are, so
 /// that a caller learns the size of what they aimed at rather than one cell
 /// of it.
-fn judged(
+pub(super) fn judged(
     census: &Census,
     arrays: &ArrayFormulas,
     at: &Resolution,
     area: Area,
     licensed: bool,
+    swept: Swept,
 ) -> Result<()> {
     let named = |cell: Cell| Address {
         sheet: at.address.sheet.clone(),
         cell,
     };
-    let range = spelled(&at.address.sheet, area.top_left_first());
+    let noun = swept.noun();
+    let range = format!(
+        "{noun} {}",
+        spelled(&at.address.sheet, area.top_left_first())
+    );
     let mut first: Option<(Cell, Error)> = None;
     let mut refuse = |at: Cell, refusal: Error| {
         if first.as_ref().is_none_or(|(held, _)| at < *held) {
@@ -252,7 +296,10 @@ fn judged(
             continue;
         }
         match area.contains(formula.anchor) {
-            true => refuse(formula.anchor, array_cut(formula, area, &range, named)),
+            true => refuse(
+                formula.anchor,
+                array_cut(formula, area, &range, noun, named),
+            ),
             false => {
                 if let Some(cell) = formula.area().overlap(area) {
                     refuse(formula.anchor, formula.refusal(&named(cell)));
@@ -273,13 +320,13 @@ fn judged(
         refuse(
             *cell,
             Error::refused(format!(
-                "range {range} cuts shared group {}, whose master is {master} with the \
+                "{range} cuts shared group {}, whose master is {master} with the \
                  formula '{}': a master goes only with every cell carrying its group, \
                  wherever in the sheet they sit, and {}. Take every one of them into the \
-                 range, or leave {master} out of it; no flag licenses a cut.",
+                 {noun}, or leave {master} out of it; no flag licenses a cut.",
                 formula.group.unwrap_or_default(),
                 formula.text,
-                left.spelled()
+                left.spelled(noun)
             )),
         );
     }
@@ -294,8 +341,9 @@ fn judged(
                 many => format!("{many} formulas, the first in {}", named(first)),
             };
             Err(Error::refused(format!(
-                "range {range} holds {how_many}; pass --replace-formula, or replace_formula: \
-                 true in a batch, to clear them and take their calc chain entries with them."
+                "{range} holds {how_many}; pass --replace-formula, or replace_formula: \
+                 true in a batch, to {} and take their calc chain entries with them.",
+                swept.replacing()
             )))
         }
         _ => Ok(()),
@@ -308,6 +356,7 @@ fn array_cut(
     formula: &ArrayFormula,
     area: Area,
     range: &str,
+    noun: &str,
     named: impl Fn(Cell) -> Address,
 ) -> Error {
     let (near, far) = (formula.area().anchor(), formula.area().far_corner());
@@ -333,41 +382,44 @@ fn array_cut(
     };
     let anchor = named(formula.anchor);
     Error::refused(format!(
-        "range {range} cuts the {}{} anchored at {anchor} over {}: it goes only with its \
-         whole ref, and {}. Take all of {}!{} into the range, or leave {anchor} out of it; \
+        "{range} cuts the {}{} anchored at {anchor} over {}: it goes only with its \
+         whole ref, and {}. Take all of {}!{} into the {noun}, or leave {anchor} out of it; \
          no flag licenses a cut.",
         formula.kind(),
         formula.named(),
         formula.area().a1(),
-        left.spelled(),
+        left.spelled(noun),
         quote_sheet_name(&anchor.sheet),
         formula.area().a1()
     ))
 }
 
-/// Refuse a batch in which another operation names a cell a range clear
-/// takes in, a second range included.
+/// Refuse a batch in which another operation names a cell a range clear or
+/// a block takes in, a second range or block included.
 ///
 /// ADR-0004's refusal of one cell named twice, extended to rectangles: a range
-/// clear is the clear of every cell in it, so a write inside it is that cell
-/// named twice. Made on what the operations resolved to, before any part is
-/// read. Two operations naming one cell each are left to the check that has
-/// always refused them, which says it in its own words.
+/// clear is the clear of every cell in it, and a block the write of every
+/// cell in it, so a write inside either is that cell named twice. Made on
+/// what the operations resolved to, and the range each covers (`areas`),
+/// before any part is read. Two operations naming one cell each are left to
+/// the check that has always refused them, which says it in its own words.
 pub(super) fn refuse_a_cell_inside_a_range(
     operations: &[Operation],
     land_at: &[Option<Resolution>],
+    areas: &[Option<Area>],
 ) -> Result<()> {
-    let spans: Vec<Option<(&Resolution, Option<Area>)>> = operations
+    // Where each operation lands, and the range it covers, if it covers one.
+    type Span<'a> = Option<(&'a Resolution, Option<(Area, Swept)>)>;
+    let spans: Vec<Span> = operations
         .iter()
         .zip(land_at)
-        .map(|(operation, at)| {
-            let range = match operation {
-                Operation::Clear {
-                    range: Some(range), ..
-                } => parsed(range).ok().map(|(_, area)| area),
-                _ => None,
+        .zip(areas)
+        .map(|((operation, at), area)| {
+            let swept = match operation {
+                Operation::Set { .. } => Swept::Block,
+                _ => Swept::Range,
             };
-            at.as_ref().map(|at| (at, range))
+            at.as_ref().map(|at| (at, area.map(|area| (area, swept))))
         })
         .collect();
     for (later, one) in spans.iter().enumerate() {
@@ -378,11 +430,11 @@ pub(super) fn refuse_a_cell_inside_a_range(
             let Some((other, other_range)) = other else {
                 continue;
             };
-            let Some(range) = other_range.or(*one_range) else {
+            let Some((range, swept)) = other_range.or(*one_range) else {
                 continue;
             };
-            let area = |at: &Resolution, range: &Option<Area>| {
-                range.unwrap_or_else(|| Area::from(at.address.cell))
+            let area = |at: &Resolution, range: &Option<(Area, Swept)>| {
+                range.map_or_else(|| Area::from(at.address.cell), |(area, _)| area)
             };
             let Some(shared) = (other.part == one.part)
                 .then(|| area(other, other_range).overlap(area(one, one_range)))
@@ -392,13 +444,15 @@ pub(super) fn refuse_a_cell_inside_a_range(
             };
             return Err(Error::usage(format!(
                 "the operations at index {earlier} and {later} both name cell {}, which the \
-                 range {} clears; a batch is applied to the package as it was read, so one \
+                 {} {} {}; a batch is applied to the package as it was read, so one \
                  cell cannot be asked two things at once. Give each cell to one operation.",
                 Address {
                     sheet: one.address.sheet.clone(),
                     cell: shared,
                 },
-                spelled(&one.address.sheet, range.top_left_first())
+                swept.noun(),
+                spelled(&one.address.sheet, range.top_left_first()),
+                swept.verb()
             )));
         }
     }

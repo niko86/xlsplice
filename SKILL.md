@@ -167,6 +167,7 @@ xlsplice set --type number -- book.xlsx Inputs!A1 42
 xlsplice set --type text -- book.xlsx Inputs!A2 hello
 xlsplice set --type bool -- book.xlsx Inputs!A3 true
 xlsplice set --type date -- book.xlsx Inputs!A4 2026-09-13
+xlsplice set --type auto --csv values.csv -- book.xlsx Inputs!B2
 xlsplice clear -- book.xlsx Inputs!A1
 xlsplice clear -- book.xlsx Inputs!B2:D9
 xlsplice props set --type text -- book.xlsx Stamp.Text hydrated
@@ -202,6 +203,20 @@ resolves to its anchor, even one that refers to a rectangle. The report gives
 the range where a cell would go, top-left first, and counts `cells` emptied and
 `formulas` taken out; every operation in a report holding a range clear carries
 the two, null where it is not one.
+
+`set --csv PATH` in place of a value writes a block: the CSV file's values, a
+row of it to a row of the sheet and a field to a cell, into the range whose
+top-left cell is the target. The file is comma-separated UTF-8 with no header
+row, a quoted field may hold commas, quotes and line breaks, and a short row is
+read as padded with empty fields. Each field is the `set` of its cell under
+`--type`, or under `--type auto`, for a block alone, a number where it reads as
+one and text otherwise; an empty field is the `clear` of its cell. Every cell
+the block gives a value must already be in the sheet, or the block is refused
+with exit 3 naming the first that is not. A block over a formula is held to the
+rules a range clear is, and a block sets nothing on the workbook: put a `calc
+--full-calc-on-load` in the same batch for that. The report gives the range
+where a cell would go, and counts `cells` changed, `written` with a value,
+`cleared` by an empty field, `inserted` and `formulas` replaced.
 
 A shared formula holds the cells that carry its group, which `get` reports as
 `group`. The master's `range` is advisory and is reported as stored: it may name
@@ -241,6 +256,7 @@ made of it:
 [
   {"op": "set", "target": "Inputs!A1", "type": "number", "value": "42"},
   {"op": "set", "target": "Inputs!A2", "type": "text", "value": "hello"},
+  {"op": "set", "target": "Inputs!B2", "type": "auto", "csv": "values.csv"},
   {"op": "clear", "target": "Inputs!A3"},
   {"op": "clear", "range": "Inputs!C1:D9"},
   {"op": "props.set", "name": "Run.At", "type": "date", "value": "2026-09-13"},
@@ -259,7 +275,8 @@ Pass `-` instead of a path to read the batch from stdin.
 A batch is a set of edits over the package as it was read, not a sequence over
 a document that changes under it. One cell cannot be named twice, and neither
 can one document property: the batch is refused whole rather than one write
-silently winning. A cell inside a range being cleared counts as named.
+silently winning. A cell inside a range being cleared, or a block being
+written, counts as named.
 
 ## Exit codes
 
@@ -287,5 +304,6 @@ or renumbered: treat one you do not recognise as a failure and read
 Read `ok`, not the presence of a field. Changes are additive: ignore a field
 or an `error.code` you do not recognise, and do not depend on field order. A
 field that does not apply is `null` rather than absent; `cells` and `formulas`
-are there only in a report holding a range clear, and `strings` only in one
+are there only in a report holding a range clear or a block, `written`,
+`cleared` and `inserted` only in one holding a block, and `strings` only in one
 holding a `strings.blank`, `null` on its other entries.

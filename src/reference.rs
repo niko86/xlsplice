@@ -160,6 +160,17 @@ impl Area {
     }
 }
 
+impl Area {
+    /// The area from the top-left cell `from` to the bottom-right cell `to`,
+    /// written as one cell alone where the two are one.
+    pub fn spanning(from: Cell, to: Cell) -> Self {
+        Area {
+            from,
+            to: (to != from).then_some(to),
+        }
+    }
+}
+
 impl From<Cell> for Area {
     /// The area of one cell, written alone.
     fn from(cell: Cell) -> Self {

@@ -86,8 +86,8 @@ pub struct Formulas {
     /// formula's master is refused even with this, because overwriting it
     /// orphans the rest of its range, and so is every cell of an array
     /// formula or data table over more than one cell, which goes only whole.
-    /// A range clear takes either whole, when it holds every cell carrying
-    /// the master's group or the whole of the array's ref.
+    /// A range clear or a block takes either whole, when it holds every
+    /// cell carrying the master's group or the whole of the array's ref.
     #[arg(long)]
     pub replace_formula: bool,
 }
@@ -264,11 +264,14 @@ pub enum Command {
         sheets: Vec<String>,
     },
 
-    /// Write a value into one cell, named by an address or a defined name.
+    /// Write a value into one cell, named by an address or a defined name,
+    /// or a block of values from a CSV file into the cells from it.
     ///
-    /// The cell must already be there, and must not hold a formula. Every
-    /// part of the package outside the cell is copied byte for byte.
-    #[command(after_help = "Example:\n  xlsplice set book.xlsx Inputs!A1 42 --type number")]
+    /// The cell must not hold a formula. Every part of the package outside
+    /// the cell is copied byte for byte.
+    #[command(
+        after_help = "Examples:\n  xlsplice set book.xlsx Inputs!A1 42 --type number\n  xlsplice set book.xlsx Inputs!B2 --csv values.csv --type auto"
+    )]
     Set {
         /// The package to write. Written in place unless `--out` is given.
         #[arg(value_name = "FILE")]
@@ -276,16 +279,32 @@ pub enum Command {
 
         /// The cell to write: `Sheet!A1`, a workbook-scoped defined name, or
         /// `Sheet!Name` for one scoped to a sheet. A name resolves to its
-        /// anchor.
+        /// anchor. With `--csv`, the block's top-left cell.
         #[arg(value_name = "TARGET")]
         target: String,
 
-        /// The value, read according to `--type`.
-        #[arg(value_name = "VALUE")]
-        value: String,
+        /// The value, read according to `--type`. Not given with `--csv`.
+        #[arg(value_name = "VALUE", required_unless_present = "csv")]
+        value: Option<String>,
 
-        /// How to read VALUE and store it: a number, text written as an
-        /// inline string, or a boolean.
+        /// Write a block: the values of this CSV file, a row of it to a row
+        /// of the sheet and a field to a cell, into the range whose top-left
+        /// cell is TARGET, in place of VALUE. Comma-separated, UTF-8, with
+        /// no header row; a quoted field may hold commas, quotes and line
+        /// breaks. Each field is the write of its cell under `--type`, and
+        /// an empty field clears its cell, keeping its style; a short row
+        /// is read as padded with empty fields. Every cell the block gives
+        /// a value must already be in the sheet. A block over a formula is
+        /// held to the rules a range clear is. A block sets nothing on the
+        /// workbook: for full calculation when it is next opened, run
+        /// `calc --full-calc-on-load` in the same batch with `apply`.
+        #[arg(long, value_name = "PATH", conflicts_with = "value")]
+        csv: Option<PathBuf>,
+
+        /// How to read VALUE, or each field of the CSV file, and store it: a
+        /// number, text written as an inline string, a boolean or a date;
+        /// with `--csv` alone, `auto`, a number where a field reads as one
+        /// and text otherwise.
         #[arg(long = "type", value_name = "TYPE", value_parser = write_type())]
         kind: WriteType,
 

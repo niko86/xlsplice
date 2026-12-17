@@ -27,7 +27,8 @@ pub mod op {
         Operation::Set {
             target: target.to_owned(),
             write_type,
-            value: value.to_owned(),
+            value: Some(value.to_owned()),
+            csv: None,
             replace_formula: false,
         }
     }
@@ -75,11 +76,13 @@ pub mod op {
                 target,
                 write_type,
                 value,
+                csv,
                 ..
             } => Operation::Set {
                 target,
                 write_type,
                 value,
+                csv,
                 replace_formula: true,
             },
             Operation::Clear { target, range, .. } => Operation::Clear {

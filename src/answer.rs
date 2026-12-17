@@ -29,7 +29,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
 
-use crate::batch::{Cleared, OperationReport, Report};
+use crate::batch::{OperationReport, Report};
 use crate::cells::{CellReport, ReadCell, SheetReport, Value};
 use crate::diff::{Difference, PartStatus};
 use crate::envelope::{Envelope, JsonStyle};
@@ -1247,19 +1247,28 @@ struct OperationEntry {
     address: Option<String>,
     /// The cell in A1 form, or `null` for an operation that names no cell.
     cell: Option<String>,
-    /// How many cells a range clear emptied. Carried by every entry of a
-    /// report holding a range clear, `null` on the others, so that every
-    /// member of the list carries the keys the others do; absent from a
-    /// report holding none, which is every report written before there were
-    /// range clears, written as it always was.
+    /// How many cells a range clear emptied, or a block changed. Carried by
+    /// every entry of a report holding a range clear or a block, `null` on
+    /// the others, so that every member of the list carries the keys the
+    /// others do; absent from a report holding neither, which is every
+    /// report written before there were range clears, written as it always
+    /// was.
     #[serde(skip_serializing_if = "Option::is_none")]
     cells: Option<Option<usize>>,
     /// Whether the operation changed a byte. A write of the value already
     /// there did not.
     changed: bool,
-    /// How many formulas a range clear took out, carried as `cells` is.
+    /// How many cells a block cleared by an empty field, carried by every
+    /// entry of a report holding a block, `null` on the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleared: Option<Option<usize>>,
+    /// How many formulas a range clear took out, or a block replaced,
+    /// carried as `cells` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     formulas: Option<Option<usize>>,
+    /// How many cells a block put in, carried as `cleared` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inserted: Option<Option<usize>>,
     /// The defined name the operand went through, in the package's own
     /// spelling, or `null` when the operand was an address.
     name: Option<String>,
@@ -1275,6 +1284,9 @@ struct OperationEntry {
     /// differently for its being here.
     #[serde(skip_serializing_if = "Option::is_none")]
     strings: Option<Option<usize>>,
+    /// How many cells a block wrote a value into, carried as `cleared` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<Option<usize>>,
 }
 
 #[derive(Serialize)]
@@ -1291,33 +1303,53 @@ struct PartsEntry {
 /// operations were given. What the envelope says about the parts and the
 /// output path has no row of its own: the stable interface is `--json`.
 impl OperationEntry {
-    /// `ranged` is whether the report holds a range clear, and so whether
-    /// every entry carries its counts; `blanking` is whether it holds a
-    /// `strings.blank`, and so whether every entry carries `strings`.
+    /// `ranged` is whether the report holds a range clear or a block, and
+    /// so whether every entry carries `cells` and `formulas`; `blocked` is
+    /// whether it holds a block, and so whether every entry carries a
+    /// block's counts; `blanking` is whether it holds a `strings.blank`, and
+    /// so whether every entry carries `strings`.
     ///
-    /// A range clear is reported by its range, top-left first, where a cell
-    /// would be, in the address column and the cell column alike, so that its
-    /// row is as wide as any other.
-    fn of(operation: &OperationReport, ranged: bool, blanking: bool) -> Self {
+    /// A range clear or a block is reported by its range, top-left first,
+    /// where a cell would be, in the address column and the cell column
+    /// alike, so that its row is as wide as any other.
+    fn of(operation: &OperationReport, ranged: bool, blocked: bool, blanking: bool) -> Self {
         let at = operation.address.as_ref();
         let cleared = operation.cleared.as_ref();
-        let counts = |count: fn(&Cleared) -> usize| ranged.then(|| cleared.map(count));
+        let block = operation.block.as_ref();
+        let range = match (cleared, block) {
+            (Some(cleared), _) => Some((cleared.address(), cleared.area)),
+            (_, Some(block)) => Some((block.address(), block.area)),
+            _ => None,
+        };
+        let counted = |count: Option<usize>| ranged.then_some(count);
+        let of_block = |count: fn(&crate::batch::Block) -> usize| blocked.then(|| block.map(count));
         OperationEntry {
-            address: match cleared {
-                Some(cleared) => Some(cleared.address()),
+            address: match &range {
+                Some((address, _)) => Some(address.clone()),
                 None => at.map(ToString::to_string),
             },
-            cell: match cleared {
-                Some(cleared) => Some(cleared.area.a1()),
+            cell: match range {
+                Some((_, area)) => Some(area.a1()),
                 None => at.map(|address| address.cell.a1()),
             },
-            cells: counts(|cleared| cleared.cells),
+            cells: counted(
+                cleared
+                    .map(|cleared| cleared.cells)
+                    .or(block.map(crate::batch::Block::cells)),
+            ),
             changed: operation.changed,
-            formulas: counts(|cleared| cleared.formulas),
+            cleared: of_block(|block| block.cleared),
+            formulas: counted(
+                cleared
+                    .map(|cleared| cleared.formulas)
+                    .or(block.map(|block| block.formulas)),
+            ),
+            inserted: of_block(|block| block.inserted),
             name: operation.name.clone(),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
             strings: blanking.then_some(operation.strings),
+            written: of_block(|block| block.written),
         }
     }
 }
@@ -1335,11 +1367,14 @@ impl Entry<4> for OperationEntry {
             cell: _,
             cells: _,
             changed,
+            cleared: _,
             formulas: _,
+            inserted: _,
             name,
             sheet: _,
             target,
             strings: _,
+            written: _,
         } = self;
         [
             target.clone().unwrap_or_default(),
@@ -1351,14 +1386,19 @@ impl Entry<4> for OperationEntry {
 }
 
 pub fn written(report: &Report) -> Result<Answer> {
-    // A report holding a range clear carries its counts on every entry, in
-    // the envelope alone. A report holding a `strings.blank` carries
-    // `strings` on every entry and in a column of its own. One holding
-    // neither is laid out exactly as it was before there were counts.
-    let ranged = report
+    // A report holding a range clear or a block carries its counts on every
+    // entry, in the envelope alone. A report holding a `strings.blank`
+    // carries `strings` on every entry and in a column of its own. One
+    // holding none is laid out exactly as it was before there were counts.
+    let blocked = report
         .operations
         .iter()
-        .any(|operation| operation.cleared.is_some());
+        .any(|operation| operation.block.is_some());
+    let ranged = blocked
+        || report
+            .operations
+            .iter()
+            .any(|operation| operation.cleared.is_some());
     let blanking = report
         .operations
         .iter()
@@ -1368,7 +1408,7 @@ pub fn written(report: &Report) -> Result<Answer> {
         operations: report
             .operations
             .iter()
-            .map(|operation| OperationEntry::of(operation, ranged, blanking))
+            .map(|operation| OperationEntry::of(operation, ranged, blocked, blanking))
             .collect(),
         output: report.output.display().to_string(),
         parts: PartsEntry {

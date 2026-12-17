@@ -35,9 +35,12 @@ use support::container::{
     SHEET1, SHEET2, SHEET3, assert_nothing_outside, assert_same_bytes, assert_same_parts, compare,
 };
 use support::corpus::{self, Case};
+use support::library::{envelope, under_json};
 use support::workspace::Workspace;
-use xlsplice::batch::{self, Batch, Destination, Operation, Report, WritePath};
-use xlsplice::reference::{Cell, MAX_COLUMN, MAX_ROW};
+use xlsplice::batch::{self, Batch, Destination, Operation, Report, WritePath, WriteType};
+use xlsplice::cells::Filter;
+use xlsplice::reference::{Area, Cell, MAX_COLUMN, MAX_ROW, unquote_sheet_name};
+use xlsplice::verb::{self, Trace};
 
 /// The fixtures run everywhere, corpus or no corpus, which is what says the
 /// machinery here still works on a machine that has never seen a template.
@@ -99,15 +102,16 @@ fn a_range_clear_is_its_cells_cleared_one_at_a_time_over_every_corpus_package() 
     eprintln!(
         "the corpus: {} range clear(s) came to their cells cleared one at a time, {} were \
          refused as one of their cells was, and {} package(s) held no cell to start from",
-        came_to[RangeClear::Matched as usize],
-        came_to[RangeClear::RefusedAlike as usize],
-        came_to[RangeClear::Nowhere as usize]
+        came_to[CameTo::Matched as usize],
+        came_to[CameTo::RefusedAlike as usize],
+        came_to[CameTo::Nowhere as usize]
     );
 }
 
-/// What came of putting a range clear beside its cells cleared one at a time.
+/// What came of putting a range clear or a block beside its cells done one at
+/// a time.
 #[derive(Clone, Copy)]
-enum RangeClear {
+enum CameTo {
     /// Both landed, as the same parts.
     Matched,
     /// One of the cells was refused, and the range was refused the same way.
@@ -123,9 +127,9 @@ enum RangeClear {
 ///
 /// The block starts at the cell the fixed set writes over, the first holding
 /// no formula, so that it reaches into what the sheet holds.
-fn clears_as_its_cells(package: &Path) -> RangeClear {
+fn clears_as_its_cells(package: &Path) -> CameTo {
     let Some(present) = corpus::writable(package).and_then(|writable| writable.present) else {
-        return RangeClear::Nowhere;
+        return CameTo::Nowhere;
     };
     let (sheet, cell) = present
         .rsplit_once('!')
@@ -154,19 +158,7 @@ fn clears_as_its_cells(package: &Path) -> RangeClear {
         ),
     );
     let what = format!("{}: {sheet}!{from}:{to}", package.display());
-
-    // Each write goes through the two passes and, on a copy of its own,
-    // through the tree, which must come to the same thing.
-    let both = |path: &Path, by_tree: &Path, batch: &Batch| {
-        let out = batch::run(path, batch, &Destination::InPlace, false);
-        let reference = corpus::run_by(by_tree, batch, WritePath::Tree);
-        match (&out, &reference) {
-            (Ok(_), Ok(_)) => assert_written_alike(by_tree, path, &what),
-            (Err(err), Err(by_tree)) => assert_eq!(err.code(), by_tree.code(), "{what}: {err}"),
-            _ => panic!("{what}: the two passes came to {out:?} and the tree to {reference:?}"),
-        }
-        out
-    };
+    let both = |path: &Path, by_tree: &Path, batch: &Batch| both_ways(path, by_tree, batch, &what);
 
     let range = licensed(None, Some(format!("{sheet}!{from}:{to}")));
     let ranged_out = both(&ranged, &ranged_by_tree, &range);
@@ -185,15 +177,194 @@ fn clears_as_its_cells(package: &Path) -> RangeClear {
     match (ranged_out, refused) {
         (Ok(_), None) => {
             assert_same_parts(&singly, &ranged);
-            RangeClear::Matched
+            CameTo::Matched
         }
         (Err(err), Some(code)) => {
             assert_eq!(err.code(), code, "{what}: {err}");
             assert_same_bytes(package, &ranged);
-            RangeClear::RefusedAlike
+            CameTo::RefusedAlike
         }
         (ranged, refused) => panic!(
             "{what}: the range came to {ranged:?} and its cells one at a time to {refused:?}"
+        ),
+    }
+}
+
+/// Apply `batch` to `path` in place by the two passes, and to `by_tree`, a
+/// copy of the same package, by the tree: the two must come to the same
+/// thing, the same bytes or a refusal with the same code.
+fn both_ways(path: &Path, by_tree: &Path, batch: &Batch, what: &str) -> xlsplice::Result<Report> {
+    let out = batch::run(path, batch, &Destination::InPlace, false);
+    let reference = corpus::run_by(by_tree, batch, WritePath::Tree);
+    match (&out, &reference) {
+        (Ok(_), Ok(_)) => assert_written_alike(by_tree, path, what),
+        (Err(err), Err(by_tree)) => assert_eq!(err.code(), by_tree.code(), "{what}: {err}"),
+        _ => panic!("{what}: the two passes came to {out:?} and the tree to {reference:?}"),
+    }
+    out
+}
+
+/// A block is the single-cell write of every field (#121), held over every
+/// fixture.
+#[test]
+fn a_block_is_its_cells_written_one_at_a_time_over_every_fixture() {
+    for name in [
+        "plain.xlsx",
+        "macros.xlsm",
+        "feature.xlsx",
+        "dated-row.xlsx",
+    ] {
+        writes_as_its_cells(&support::workspace::fixture(name));
+    }
+}
+
+/// The same, over the real templates, with what came of each counted.
+#[test]
+fn a_block_is_its_cells_written_one_at_a_time_over_every_corpus_package() {
+    let Some(packages) = corpus::packages() else {
+        return;
+    };
+
+    let mut came_to = [0; 3];
+    for package in &packages {
+        came_to[writes_as_its_cells(package) as usize] += 1;
+    }
+    eprintln!(
+        "the corpus: {} block(s) came to their cells written one at a time, {} were refused \
+         as one of their cells was, and {} package(s) held no cell to start from",
+        came_to[CameTo::Matched as usize],
+        came_to[CameTo::RefusedAlike as usize],
+        came_to[CameTo::Nowhere as usize]
+    );
+}
+
+/// Write a block of three by three cells, licensed to replace formulas, on
+/// one copy of `package`, and the same cells one invocation at a time on
+/// another: the two must come to the same parts, or, where a cell is
+/// refused, the block must be refused with the same code and write nothing.
+///
+/// The block starts where the range clear's does. Its file gives a value to
+/// each cell `cells` reads a value in, a number and a text in turn, read
+/// under `auto`, and an empty field to every other cell, so that it writes
+/// over what the sheet holds and clears the rest; a cell the sheet does not
+/// hold is given no value, since a block does not yet put one in.
+fn writes_as_its_cells(package: &Path) -> CameTo {
+    let Some(present) = corpus::writable(package).and_then(|writable| writable.present) else {
+        return CameTo::Nowhere;
+    };
+    let (sheet, cell) = present
+        .rsplit_once('!')
+        .expect("an address names its sheet");
+    let from = Cell::parse(cell).expect("an address names a cell");
+    let to = Cell::new(
+        (from.column() + 2).min(MAX_COLUMN),
+        (from.row() + 2).min(MAX_ROW),
+    )
+    .expect("a cell on the grid");
+    let area = Area::spanning(from, to);
+    let read = under_json(verb::cells_filtered(
+        package,
+        &[unquote_sheet_name(sheet)],
+        &Filter {
+            areas: vec![area],
+            ..Filter::default()
+        },
+        &Trace::Off,
+    ));
+    assert_eq!(read.exit, 0, "{}", read.stdout);
+    let valued: Vec<String> = envelope(&read)["sheets"][0]["cells"]
+        .as_array()
+        .map(|cells| {
+            cells
+                .iter()
+                .filter_map(|cell| cell["cell"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (by_block, by_cell) = (Workspace::new("by-block"), Workspace::new("by-cell"));
+    let (blocked, singly) = (by_block.copy_from(package), by_cell.copy_from(package));
+    let by_tree = Workspace::new("by-tree");
+    let (blocked_by_tree, singly_by_tree) = (
+        by_tree.copy_from(package),
+        by_tree.file(
+            "singly.xlsx",
+            &std::fs::read(package).expect("the package reads"),
+        ),
+    );
+    let what = format!("{}: block {sheet}!{}", package.display(), area.a1());
+
+    // What each cell is given, row by row: a number or a text where the
+    // sheet holds a value, and nothing elsewhere.
+    let mut singles = Vec::new();
+    let mut text = String::new();
+    for row in from.row()..=to.row() {
+        let mut fields = Vec::new();
+        for column in from.column()..=to.column() {
+            let cell = Cell::new(column, row).expect("a cell on the grid");
+            let target = format!("{sheet}!{cell}");
+            let (field, single) = match valued.contains(&cell.a1()) {
+                false => (
+                    String::new(),
+                    Operation::Clear {
+                        target: Some(target),
+                        range: None,
+                        replace_formula: true,
+                    },
+                ),
+                true => {
+                    let (field, write_type) = match (column + row) % 2 {
+                        0 => ("7.5", WriteType::Number),
+                        _ => ("S-001", WriteType::Text),
+                    };
+                    (
+                        field.to_owned(),
+                        Operation::Set {
+                            target,
+                            write_type,
+                            value: Some(field.to_owned()),
+                            csv: None,
+                            replace_formula: true,
+                        },
+                    )
+                }
+            };
+            fields.push(field);
+            singles.push(single);
+        }
+        text.push_str(&fields.join(","));
+        text.push('\n');
+    }
+    let csv = by_block.file("block.csv", text.as_bytes());
+    let block = Batch::of(Operation::Set {
+        target: present.clone(),
+        write_type: WriteType::Auto,
+        value: None,
+        csv: Some(csv.display().to_string()),
+        replace_formula: true,
+    });
+
+    let blocked_out = both_ways(&blocked, &blocked_by_tree, &block, &what);
+    let mut refused = None;
+    for single in singles {
+        if let Err(err) = both_ways(&singly, &singly_by_tree, &Batch::of(single), &what) {
+            refused = Some(err.code());
+            break;
+        }
+    }
+
+    match (blocked_out, refused) {
+        (Ok(_), None) => {
+            assert_same_parts(&singly, &blocked);
+            CameTo::Matched
+        }
+        (Err(err), Some(code)) => {
+            assert_eq!(err.code(), code, "{what}: {err}");
+            assert_same_bytes(package, &blocked);
+            CameTo::RefusedAlike
+        }
+        (blocked, refused) => panic!(
+            "{what}: the block came to {blocked:?} and its cells one at a time to {refused:?}"
         ),
     }
 }

@@ -96,7 +96,8 @@ are additive, so a consumer must:
 A field that does not apply is null rather than absent, so every member of a
 list carries the keys the others carry. A key a later version adds for one
 kind of operation is the one exception: \"cells\" and \"formulas\", a range
-clear's counts, and \"strings\", a `strings.blank`'s, are on every operation's
+clear's or a block's counts, \"written\", \"cleared\" and \"inserted\", a
+block's, and \"strings\", a `strings.blank`'s, are on every operation's
 entry of a report holding that kind, null where they do not apply, and on none
 of a report holding none.
 
@@ -109,6 +110,7 @@ operation it came from by its place in the array.
 
   [
     {{\"op\": \"set\", \"target\": \"Inputs!A1\", \"type\": \"number\", \"value\": \"42\"}},
+    {{\"op\": \"set\", \"target\": \"Inputs!A2\", \"type\": \"auto\", \"csv\": \"values.csv\"}},
     {{\"op\": \"clear\", \"target\": \"Inputs!B1\"}},
     {{\"op\": \"clear\", \"range\": \"Inputs!C1:D9\"}},
     {{\"op\": \"props.set\", \"name\": \"Run.At\", \"type\": \"date\", \"value\": \"2026-09-13\"}},
@@ -143,12 +145,25 @@ would go, and two counts: \"cells\" emptied and \"formulas\" taken out. Every
 entry of a report holding a range clear carries the two, null where it is not
 one.
 
+A `set` gives either a \"value\" or a \"csv\", the path of a CSV file, and not
+both. With \"csv\" it writes a block: the file's values, a row of it to a row
+of the sheet and a field to a cell, into the range whose top-left cell is its
+target. Each field is the set of its cell under the type, or under \"auto\" a
+number where it reads as one and text otherwise, and an empty field is the
+clear of its cell; a short row is read as padded with empty fields. Every cell
+the block gives a value must already be in the sheet. A block over a formula is
+held to the rules a range clear is, and sets nothing on the workbook: a
+\"calc\" in the same batch sets full calculation on load. Its entry in the
+report gives its range where a cell would go, \"cells\" changed, \"written\"
+with a value, \"cleared\" by an empty field, \"inserted\", and \"formulas\"
+replaced, each null on every other entry.
+
 A batch is a set of edits over the package as it was read, not a sequence over
 a document that changes under it. So one cell cannot be named twice, and
 neither can one document property: two operations on one thing are two answers
 to one question rather than a first write and a second, and the batch is
-refused whole with exit {usage}. A cell inside a range being cleared counts as
-named by the clear.
+refused whole with exit {usage}. A cell inside a range being cleared, or a
+block being written, counts as named by it.
 
 A `strings.blank` empties every shared string no cell refers to once the rest
 of the batch is done, so a string a `clear` or a `set` in the same batch stops

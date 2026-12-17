@@ -19,6 +19,7 @@ use support::library::op::{blanking, clearing, writing};
 use support::workspace::{self, Workspace};
 use xlsplice::ErrorCode;
 use xlsplice::batch::{self, Batch, Destination, WritePath, WriteType};
+use xlsplice::reference::Cell;
 
 /// The first pass read one package and the second finds another where it
 /// was: the second pass's edits are byte ranges of a part that is no longer
@@ -125,7 +126,7 @@ fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
     let workspace = Workspace::new("far-larger");
     let path = workspace.dir().join("far-larger.xlsx");
     let rows = 1_000_000;
-    let written = far_larger(&path, rows, 1, false).expect("the package is written");
+    let written = far_larger(&path, rows, 12, 1, false).expect("the package is written");
     assert!(written > 2 * LIMIT, "{written} bytes of sheet XML");
     let target = format!("Large!A{}", rows / 2);
     let package = path.to_str().expect("a temporary path is text");
@@ -151,7 +152,7 @@ fn a_range_clear_of_shared_formulas_filled_down_a_million_rows_peaks_under_200_m
     let workspace = Workspace::new("filled-down");
     let path = workspace.dir().join("filled-down.xlsx");
     let rows = 1_000_000;
-    let written = far_larger(&path, rows, 3, true).expect("the package is written");
+    let written = far_larger(&path, rows, 12, 3, true).expect("the package is written");
     assert!(written > 2 * LIMIT, "{written} bytes of sheet XML");
     let package = path.to_str().expect("a temporary path is text");
     let range = format!("Large!M1:N{rows}");
@@ -178,6 +179,57 @@ fn a_range_clear_of_shared_formulas_filled_down_a_million_rows_peaks_under_200_m
         "only O is left holding a formula: {cells}"
     );
     assert_eq!(cells[0]["cell"], format!("O{}", rows / 2), "{cells}");
+}
+
+/// The same limit for a block (#121): a sheet built here holding 100,000
+/// rows of 80 numbers, written over by a block of 100,000 rows of 80 numbers
+/// from a CSV file, which is read in both passes and never held whole.
+#[test]
+#[ignore = "builds 100,000 rows of 80 cells and a CSV file of as many, which takes minutes in \
+            a debug build: cargo test --release --test two_passes -- --ignored"]
+fn a_block_of_100_000_rows_of_80_numbers_peaks_under_200_mb() {
+    let workspace = Workspace::new("block");
+    let path = workspace.dir().join("block.xlsx");
+    let (rows, columns) = (100_000, 80);
+    let written = far_larger(&path, rows, columns, 0, false).expect("the package is written");
+    let csv = workspace.dir().join("block.csv");
+    let mut file = BufWriter::new(File::create(&csv).expect("the CSV is created"));
+    let mut line = String::new();
+    for r in 1..=rows {
+        line.clear();
+        for column in 1..=columns {
+            if column > 1 {
+                line.push(',');
+            }
+            line.push_str(&format!("{}.5", r + column));
+        }
+        line.push('\n');
+        file.write_all(line.as_bytes()).expect("the CSV is written");
+    }
+    file.flush().expect("the CSV is written");
+    let package = path.to_str().expect("a temporary path is text");
+    let values = csv.to_str().expect("a temporary path is text");
+
+    let started = std::time::Instant::now();
+    let peak = peak_of(&[
+        "set", package, "Large!A1", "--csv", values, "--type", "number",
+    ]);
+
+    eprintln!(
+        "a block of {rows} rows of {columns} numbers over {written} bytes of sheet XML peaked at \
+         {peak} bytes and took {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    assert!(peak < LIMIT, "the block peaked at {peak} bytes");
+    let middle = format!("Large!CB{}", rows / 2);
+    let got = binary::run(&["get", package, &middle, "--json"]);
+    assert_eq!(exit_code(&got), 0);
+    assert_eq!(
+        json(&got)["cells"][0]["value"],
+        f64::from(rows / 2 + 80) + 0.5,
+        "{}",
+        json(&got)
+    );
 }
 
 /// Run the binary with `args` under `/usr/bin/time`, and answer the peak of
@@ -215,13 +267,19 @@ fn peak_of(args: &[&str]) -> u64 {
         .unwrap_or_else(|| panic!("/usr/bin/time reports a peak: {report}"))
 }
 
-/// Write a package of one sheet, Large, of `rows` rows of twelve numbers
-/// and `formulas` columns from M on of shared formulas, each filled down the
+/// Write a package of one sheet, Large, of `rows` rows of `numbers` numbers
+/// and `formulas` columns after them of shared formulas, each filled down the
 /// whole sheet as one group, into the container as it is made, and say how
 /// many bytes of sheet XML it holds. Where `chained`, a calc chain names
 /// every formula, a row at a time, the first entry alone naming its sheet,
 /// as Excel writes a chain of one sheet.
-fn far_larger(path: &Path, rows: u32, formulas: u32, chained: bool) -> std::io::Result<u64> {
+fn far_larger(
+    path: &Path,
+    rows: u32,
+    numbers: u32,
+    formulas: u32,
+    chained: bool,
+) -> std::io::Result<u64> {
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
@@ -239,7 +297,12 @@ fn far_larger(path: &Path, rows: u32, formulas: u32, chained: bool) -> std::io::
         ),
         false => (String::new(), String::new()),
     };
-    let columns: Vec<char> = ('M'..='Z').take(formulas as usize).collect();
+    let letters = |column: u32| {
+        let cell = Cell::new(column, 1).expect("a column on the grid").a1();
+        cell.trim_end_matches('1').to_owned()
+    };
+    let columns: Vec<String> = (numbers + 1..=numbers + formulas).map(letters).collect();
+    let number_columns: Vec<String> = (1..=numbers).map(letters).collect();
     for (part, text) in [
         (
             "[Content_Types].xml",
@@ -280,7 +343,7 @@ fn far_larger(path: &Path, rows: u32, formulas: u32, chained: bool) -> std::io::
     for r in 1..=rows {
         row.clear();
         row.push_str(&format!(r#"<row r="{r}">"#));
-        for column in 'A'..='L' {
+        for column in &number_columns {
             row.push_str(&format!(r#"<c r="{column}{r}"><v>{r}.25</v></c>"#));
         }
         for (group, column) in columns.iter().enumerate() {

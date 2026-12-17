@@ -139,6 +139,7 @@ fn an_operation_naming_no_cell_reports_a_null_address_and_one_naming_one_does_no
                 }),
                 changed: true,
                 cleared: None,
+                block: None,
                 strings: None,
             },
             OperationReport {
@@ -147,6 +148,7 @@ fn an_operation_naming_no_cell_reports_a_null_address_and_one_naming_one_does_no
                 address: None,
                 changed: true,
                 cleared: None,
+                block: None,
                 strings: None,
             },
         ],

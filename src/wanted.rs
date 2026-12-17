@@ -281,7 +281,7 @@ impl Wanted<'_> {
         }
         let ranges: Vec<_> = Sweep::ranges(sweeps)?
             .into_iter()
-            .filter(|(_, counted)| counted.cells > 0)
+            .filter(|cells| cells.counted.cells > 0)
             .collect();
         let spliced = opened.read_part(part, |xml| {
             let landed = splice::apply(xml, splices)? != xml;
@@ -374,6 +374,7 @@ mod tests {
                 .collect(),
             into_a_new_row: None,
             cleared: None,
+            block: None,
         }
     }
 

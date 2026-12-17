@@ -3,11 +3,13 @@
 //!
 //! The first pass walks the part once and keeps of it only the rows a write
 //! lands in: every row a write names, the first row above each, which is the
-//! row a row put in goes in front of, every row a range clear spans, and the
-//! rows that carry what a guard asks the whole sheet about (an array formula
-//! or data table, whose spill cells hold no formula of their own; and, where
-//! a range is cleared, every member of a shared formula, since whether the
-//! range takes a group whole turns on all of them). With the sheet data's own
+//! row a row put in goes in front of, and the rows that carry an array
+//! formula or a data table, whose spill cells hold no formula of their own,
+//! so that a guard asking the whole sheet about them is answered. A range
+//! clear keeps none of the rows it spans: it is a _sweep_ ([`crate::sweep`]),
+//! and what it needs of the sheet, each cell of the range put through the
+//! sweep's rule and each shared formula's members outside it, is counted as
+//! the rows pass, into its [`Census`]. With the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
 //! path reads exactly as it reads a whole part, by the tree. So every
@@ -23,9 +25,12 @@
 //!
 //! The second pass copies the part through into the rebuilt package and
 //! applies the moved splices as the bytes pass: [`Spliced`] is the one place
-//! that is done. It decides nothing. It checks that the bytes each splice
-//! replaces are the bytes the first pass saw there, and fails as `internal`
-//! where they are not or where the part ends before a splice was reached; the
+//! that is done. Where a range is swept, the walker reads what [`Spliced`]
+//! gives, and each cell of the range is written as the sweep's rule leaves
+//! it as it passes ([`swept`]). It decides nothing. It checks that the bytes
+//! each splice replaces are the bytes the first pass saw there, and that the
+//! sweep met the cells the first pass counted, and fails as `internal` where
+//! they are not or where the part ends before a splice was reached; the
 //! package, for its own part, holds the part to the CRC-32 and size the first
 //! pass read it with ([`crate::package::Package::rebuild`]).
 //!
@@ -41,15 +46,19 @@
 //! and which a skeleton joining its rows end to end does not hold. Excel
 //! numbers every row and writes nothing between them.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
+use roxmltree::Document;
+
 use crate::error::{Error, Result};
 use crate::package::Through;
-use crate::reference::Area;
+use crate::reference::{Area, Cell};
 use crate::splice::Splice;
-use crate::walk::{self, CellElement, Piece, RowElement, Visit, Walked};
+use crate::sweep::{self, Census, Counted};
+use crate::walk::{self, CellElement, Piece, Reading, RowElement, Visit, Walked};
 use crate::worksheet;
 
 /// Which rows of one worksheet part the first pass keeps, from what the
@@ -58,13 +67,10 @@ use crate::worksheet;
 pub struct Keep {
     /// Rows a write names a cell in.
     rows: BTreeSet<u32>,
-    /// The first rows of each range clear and the last, both included.
-    spans: Vec<(u32, u32)>,
     /// Rows the first row above is wanted of.
     above: BTreeSet<u32>,
-    /// Whether a range is cleared, so that every shared formula's members are
-    /// wanted.
-    shared: bool,
+    /// The ranges cleared, each counted into a census of its own.
+    ranges: Vec<Area>,
 }
 
 impl Keep {
@@ -76,20 +82,10 @@ impl Keep {
         self.above.insert(row);
     }
 
-    /// A clear of `area`: every row it spans, and every row holding a member
-    /// of a shared formula.
+    /// A clear of `area`: no row is kept for it, and its census is taken as
+    /// the walk passes.
     pub fn range(&mut self, area: Area) {
-        self.spans
-            .push((area.anchor().row(), area.far_corner().row()));
-        self.shared = true;
-    }
-
-    fn names(&self, row: u32) -> bool {
-        self.rows.contains(&row)
-            || self
-                .spans
-                .iter()
-                .any(|(first, last)| (*first..=*last).contains(&row))
+        self.ranges.push(area);
     }
 }
 
@@ -99,6 +95,8 @@ impl Keep {
 pub struct Skeleton {
     text: String,
     pieces: Vec<Kept>,
+    /// Each range cleared, and what the walk counted of it.
+    censuses: Vec<(Area, Census)>,
 }
 
 /// One piece of a skeleton: where it starts in the skeleton and in the part,
@@ -131,6 +129,10 @@ pub struct Planned {
 /// `None` is also the answer to a part the walker reads but whose rows or
 /// cells it cannot place, and to one that declares a row without its number:
 /// the tree reads it whole and says what it always said of it.
+///
+/// So is one holding a cell of a range cleared that the sweep's rule cannot
+/// read, or reads as wrong, such as a formula of a type there is none of:
+/// the tree reads the part whole and refuses it in the words it always did.
 pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
     let mut keeping = Keeping {
         keep,
@@ -139,6 +141,9 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         column: 0,
         keeping: false,
         pieces: Vec::new(),
+        root: String::new(),
+        censuses: vec![Census::default(); keep.ranges.len()],
+        swept: Vec::new(),
     };
     let Ok(Walked::Done {
         envelope,
@@ -147,7 +152,12 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
     else {
         return None;
     };
-    Skeleton::of(&envelope, keeping.pieces)
+    let mut skeleton = Skeleton::of(&envelope, keeping.pieces)?;
+    skeleton.censuses = keep.ranges.iter().copied().zip(keeping.censuses).collect();
+    for (_, census) in &mut skeleton.censuses {
+        census.done();
+    }
+    Some(skeleton)
 }
 
 impl Skeleton {
@@ -176,7 +186,18 @@ impl Skeleton {
         // The walker reads only what the tree's parser would take, so this
         // parses; were it not to, the tree is what says why.
         worksheet::parsed(&text).ok()?;
-        Some(Skeleton { text, pieces })
+        Some(Skeleton {
+            text,
+            pieces,
+            censuses: Vec::new(),
+        })
+    }
+
+    /// What the walk counted of the range `area`, taken out: each range is
+    /// one operation's, which asks for it once.
+    pub fn census(&mut self, area: Area) -> Option<Census> {
+        let at = self.censuses.iter().position(|(range, _)| *range == area)?;
+        Some(self.censuses.swap_remove(at).1)
     }
 
     /// The skeleton's text, which the write path reads as it would the
@@ -231,16 +252,26 @@ impl Skeleton {
 }
 
 /// The second pass over a worksheet part: the part as stored, `planned`
-/// applied as it passes, for the rebuild to write as it reads. `part` names
-/// it in what a failure says.
-pub fn through(part: String, planned: Vec<Planned>) -> Through {
+/// applied as it passes and every range of `ranges` swept, for the rebuild
+/// to write as it reads. Each range carries what the first pass counted of
+/// it, which the sweep is held to. `part` names it in what a failure says.
+pub fn through(part: String, planned: Vec<Planned>, ranges: Vec<(Area, Counted)>) -> Through {
     Box::new(move |stored, out| {
-        fed(&mut Spliced::new(stored, &planned), out).map_err(|err| {
-            Error::internal(format!(
-                "{part}: the second pass over it met what the first did not: {err}. \
-                 Nothing was written."
-            ))
-        })
+        let mut fed = Fed::new(out);
+        let spliced = Spliced::new(stored, &planned);
+        let written = match ranges.is_empty() {
+            true => copied(spliced, &mut fed).map_err(|err| err.to_string()),
+            false => swept(spliced, &ranges, &mut |bytes| fed.push(bytes))
+                .map_err(|err| err.message().to_owned()),
+        };
+        written
+            .and_then(|()| fed.finish().map_err(|err| err.to_string()))
+            .map_err(|err| {
+                Error::internal(format!(
+                    "{part}: the second pass over it met what the first did not: {err}. \
+                     Nothing was written."
+                ))
+            })
     })
 }
 
@@ -263,49 +294,82 @@ pub fn through(part: String, planned: Vec<Planned>) -> Through {
 /// 64 KiB came out of the compressor other than the same part written
 /// whole, once it was more than about 100 KB long; one call took in
 /// 33,816,576 bytes of a part of one repeated byte; and a part fed through
-/// [`fed`] with this floor came out the same as one written whole, where
+/// [`Fed`] with this floor came out the same as one written whole, where
 /// the same with a floor of 1 or 8 MiB did not. The corpus suite holds every
 /// write to the tree's bytes, which is what says this still holds after the
 /// container crate moves.
 const LEAST: usize = 34 << 20;
 
-/// What the buffer grows to: [`LEAST`], and a quarter more, so that moving
-/// what is left of it to its front is done once for every quarter read.
-const ROOM: usize = LEAST + LEAST / 4;
+/// What a pass hands the part it writes to, a piece at a time.
+pub type Out<'o> = dyn FnMut(&[u8]) -> io::Result<()> + 'o;
 
-/// Copy `from` into `out`, offering `out` everything left of it on every
-/// call or at least [`LEAST`] bytes, as one `write_all` of the whole would.
-/// The buffer grows only as far as the part needs it to, up to [`ROOM`].
-fn fed(from: &mut impl Read, out: &mut dyn Write) -> io::Result<()> {
-    let mut buffer = vec![0; 64 << 10];
-    let (mut start, mut filled, mut ended) = (0, 0, false);
+/// Everything `from` holds, handed to `fed` as it is read.
+fn copied(mut from: impl Read, fed: &mut Fed) -> io::Result<()> {
+    let mut chunk = vec![0; 64 << 10];
     loop {
-        while !ended && filled - start < LEAST {
-            if filled == buffer.len() {
-                match buffer.len() < ROOM {
-                    true => buffer.resize((buffer.len() * 2).min(ROOM), 0),
-                    false => {
-                        buffer.copy_within(start..filled, 0);
-                        filled -= start;
-                        start = 0;
-                    }
-                }
-            }
-            match from.read(&mut buffer[filled..]) {
-                Ok(0) => ended = true,
-                Ok(read) => filled += read,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
-            }
-        }
-        if start == filled {
-            return Ok(());
-        }
-        match out.write(&buffer[start..filled]) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(wrote) => start += wrote,
+        match from.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(read) => fed.push(&chunk[..read])?,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
+        }
+    }
+}
+
+/// What a part is written into on its way to the compressor: held until
+/// [`LEAST`] bytes are waiting, then offered all of them, so that every call
+/// goes as one `write_all` of the whole part would have made it, however
+/// the part arrived. What is held is at most [`LEAST`] and a quarter more,
+/// with what arrived last.
+pub struct Fed<'o> {
+    out: &'o mut dyn Write,
+    buffer: Vec<u8>,
+    /// How much of the buffer the compressor has taken.
+    start: usize,
+}
+
+impl<'o> Fed<'o> {
+    pub fn new(out: &'o mut dyn Write) -> Self {
+        Fed {
+            out,
+            buffer: Vec::with_capacity(64 << 10),
+            start: 0,
+        }
+    }
+
+    /// `bytes`, next in the part.
+    pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        // Moving what is left to the front is done once for every quarter
+        // of [`LEAST`] taken.
+        if self.start > LEAST / 4 {
+            self.buffer.drain(..self.start);
+            self.start = 0;
+        }
+        self.buffer.extend_from_slice(bytes);
+        while self.buffer.len() - self.start >= LEAST {
+            self.offer()?;
+        }
+        Ok(())
+    }
+
+    /// The part has ended: everything left is offered, as the end of one
+    /// `write_all` offers it.
+    pub fn finish(mut self) -> io::Result<()> {
+        while self.start < self.buffer.len() {
+            self.offer()?;
+        }
+        Ok(())
+    }
+
+    fn offer(&mut self) -> io::Result<()> {
+        match self.out.write(&self.buffer[self.start..]) {
+            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+            Ok(wrote) => {
+                self.start += wrote;
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(()),
+            Err(err) => Err(err),
         }
     }
 }
@@ -426,7 +490,8 @@ impl<R: Read> Read for Spliced<'_, R> {
     }
 }
 
-/// The first pass's visitor: which rows to keep, decided as each passes.
+/// The first pass's visitor: which rows to keep, decided as each passes, and
+/// what each range cleared comes to, counted as it passes.
 struct Keeping<'k> {
     keep: &'k Keep,
     /// The rows the first row above is still wanted of.
@@ -436,6 +501,14 @@ struct Keeping<'k> {
     /// Whether the row open is kept.
     keeping: bool,
     pieces: Vec<(u64, Vec<u8>)>,
+    /// The start tag of the part's root element, which the cells of a range
+    /// are read under.
+    root: String,
+    /// One census for each of the keep's ranges, in the same order.
+    censuses: Vec<Census>,
+    /// The cells of the row open inside a range: which range, which cell,
+    /// and where its element sits in the part.
+    swept: Vec<(usize, Cell, Range<u64>)>,
 }
 
 impl Visit for Keeping<'_> {
@@ -447,6 +520,11 @@ impl Visit for Keeping<'_> {
         true
     }
 
+    fn root(&mut self, tag: &[u8]) -> Result<()> {
+        self.root = root_tag(tag)?;
+        Ok(())
+    }
+
     fn row(&mut self, row: &RowElement) -> Result<()> {
         if row.r.is_none() {
             return Err(Error::internal(
@@ -455,22 +533,27 @@ impl Visit for Keeping<'_> {
         }
         self.number = row.number(self.number)?;
         self.column = 0;
+        self.swept.clear();
         // Every row still waiting for the first row above it that is below
         // this one has found it: this one.
         let waiting = self.above.split_off(&self.number);
         let first_above = !std::mem::replace(&mut self.above, waiting).is_empty();
-        self.keeping = self.keep.names(self.number) || first_above;
+        self.keeping = self.keep.rows.contains(&self.number) || first_above;
         Ok(())
     }
 
     fn cell(&mut self, cell: &mut CellElement) -> Result<()> {
         let at = cell.address(self.column, self.number)?;
         self.column = at.column();
-        self.keeping |= match cell.formula_type() {
-            Some("array" | "dataTable") => true,
-            Some("shared") => self.keep.shared,
-            _ => false,
-        };
+        self.keeping |= matches!(cell.formula_type(), Some("array" | "dataTable"));
+        if let Some(group) = cell.shared_group() {
+            for (area, census) in self.keep.ranges.iter().zip(&mut self.censuses) {
+                census.member(*area, group, at);
+            }
+        }
+        if let Some(range) = self.keep.ranges.iter().position(|area| area.contains(at)) {
+            self.swept.push((range, at, cell.range.clone()));
+        }
         Ok(())
     }
 
@@ -495,6 +578,17 @@ impl Visit for Keeping<'_> {
                 Ok(())
             }
             Piece::Row => {
+                if !self.swept.is_empty() {
+                    let cells = self
+                        .swept
+                        .iter()
+                        .map(|(_, at, cell)| Ok((*at, within(bytes, range.start, cell)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    let emptied = sweep::emptied_row(&self.root, &cells)?;
+                    for ((range, at, _), (emptied, _)) in self.swept.iter().zip(emptied) {
+                        self.censuses[*range].held(*at, &emptied);
+                    }
+                }
                 if self.keeping {
                     self.pieces.push((range.start, bytes.to_vec()));
                 }
@@ -504,11 +598,382 @@ impl Visit for Keeping<'_> {
     }
 }
 
+/// The start tag of the part's root element, as text.
+fn root_tag(tag: &[u8]) -> Result<String> {
+    String::from_utf8(tag.to_vec())
+        .map_err(|_| Error::internal("a root element's start tag is not text".to_owned()))
+}
+
+/// The text of the element at `cell`, a range of the part, out of `bytes`,
+/// which are the part's from `from` on.
+fn within<'b>(bytes: &'b [u8], from: u64, cell: &Range<u64>) -> Result<&'b str> {
+    let start = usize::try_from(cell.start - from).ok();
+    let end = usize::try_from(cell.end - from).ok();
+    start
+        .zip(end)
+        .and_then(|(start, end)| bytes.get(start..end))
+        .and_then(|cell| std::str::from_utf8(cell).ok())
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "a cell over {}..{} is not text the walker holds",
+                cell.start, cell.end
+            ))
+        })
+}
+
+/// Sweep every range of `ranges` in the worksheet part `part` reads as,
+/// handing `out` the part as the sweeps leave it, a piece at a time: the
+/// second pass over a part a range is cleared in.
+///
+/// The walker reads the part, and what it reads is held until it is settled:
+/// everything in front of a row is settled when the row opens, and a row
+/// holding cells of a range when it closes, each of them replaced, as it
+/// goes out, by the text the sweep's rule leaves it with ([`sweep::emptied_row`],
+/// the function the first pass counted by). So what is held is a row and
+/// what the walker has read ahead. Once every cell the first pass counted
+/// has passed, nothing more is held.
+///
+/// Each range carries what the first pass counted of it. A range meeting
+/// other cells, or the rule answering otherwise, is a part that is not the
+/// one the first pass read, and fails.
+pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Result<()> {
+    let settling = RefCell::new(Settling {
+        held: Vec::new(),
+        start: 0,
+        at: 0,
+        holding: true,
+        out,
+        failed: None,
+    });
+    let mut sweeper = Sweeper {
+        ranges,
+        settling: &settling,
+        root: String::new(),
+        number: 0,
+        column: 0,
+        row: Vec::new(),
+        met: vec![Counted::default(); ranges.len()],
+        waiting: ranges.iter().map(|(_, counted)| counted.held).sum(),
+    };
+    if sweeper.waiting == 0 {
+        settling.borrow_mut().holding = false;
+    }
+    let walked = walk::walk(
+        Holding {
+            inner: part,
+            settling: &settling,
+        },
+        &mut sweeper,
+    );
+    let met = std::mem::take(&mut sweeper.met);
+    let mut settling = settling.into_inner();
+    if let Some(failed) = settling.failed.take() {
+        return Err(failed);
+    }
+    let unreadable = |why: String| Error::internal(why);
+    match walked {
+        Ok(Walked::Done { failure: None, .. }) => {}
+        Ok(Walked::Done {
+            failure: Some(failure),
+            ..
+        }) => return Err(failure),
+        Ok(Walked::Tree) => {
+            return Err(unreadable(
+                "the walker no longer reads the part as the first pass did".to_owned(),
+            ));
+        }
+        Err(err) => return Err(unreadable(err.to_string())),
+    }
+    settling
+        .settle_all()
+        .map_err(|err| unreadable(err.to_string()))?;
+    for ((area, counted), met) in ranges.iter().zip(met) {
+        if *counted != met {
+            return Err(unreadable(format!(
+                "range {} was counted as {counted:?} and is swept as {met:?}",
+                area.a1()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The bytes the walker has read and the second pass has not yet settled,
+/// shared between the reader the walker reads through and the visitor it
+/// reports to.
+struct Settling<'o> {
+    held: Vec<u8>,
+    /// How much of `held` has gone out.
+    start: usize,
+    /// Where in the part the first byte not yet gone out sits.
+    at: u64,
+    /// Whether bytes are held as they arrive, or go straight out.
+    holding: bool,
+    out: &'o mut Out<'o>,
+    /// What went wrong, once something has: the walk is then stopped.
+    failed: Option<Error>,
+}
+
+impl Settling<'_> {
+    /// Bytes the walker has just read.
+    fn arrived(&mut self, bytes: &[u8]) -> io::Result<()> {
+        // Moving what is held to the front is done once for every megabyte
+        // gone out.
+        if self.start > 1 << 20 {
+            self.held.drain(..self.start);
+            self.start = 0;
+        }
+        self.held.extend_from_slice(bytes);
+        match self.holding {
+            true => Ok(()),
+            false => self.settle_all(),
+        }
+    }
+
+    /// Everything in front of `to`, a place in the part, goes out.
+    fn settle(&mut self, to: u64) -> io::Result<()> {
+        let count = self.count(to)?;
+        (self.out)(&self.held[self.start..self.start + count])?;
+        self.start += count;
+        self.at = to;
+        Ok(())
+    }
+
+    /// Everything in front of `to` is passed over, and does not go out.
+    fn pass(&mut self, to: u64) -> io::Result<()> {
+        self.start += self.count(to)?;
+        self.at = to;
+        Ok(())
+    }
+
+    fn count(&self, to: u64) -> io::Result<usize> {
+        to.checked_sub(self.at)
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| self.start + count <= self.held.len())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("byte {to} of the part is not held"),
+                )
+            })
+    }
+
+    /// The text of the part over `range`, which is held.
+    fn text(&self, range: &Range<u64>) -> io::Result<&str> {
+        let start = self.start + self.count(range.start)?;
+        let end = self.start + self.count(range.end)?;
+        std::str::from_utf8(&self.held[start..end])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    fn settle_all(&mut self) -> io::Result<()> {
+        let end = self.at + (self.held.len() - self.start) as u64;
+        self.settle(end)
+    }
+}
+
+/// What the walker reads the part through: every byte it reads is held for
+/// the second pass to settle.
+struct Holding<'s, 'o, R> {
+    inner: R,
+    settling: &'s RefCell<Settling<'o>>,
+}
+
+impl<R: Read> Read for Holding<'_, '_, R> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let mut settling = self.settling.borrow_mut();
+        if let Some(failed) = &settling.failed {
+            return Err(io::Error::other(failed.message().to_owned()));
+        }
+        let read = self.inner.read(into)?;
+        settling.arrived(&into[..read])?;
+        Ok(read)
+    }
+}
+
+/// The second pass's visitor: which cells are in a range, and when what is
+/// held can go out.
+struct Sweeper<'r, 's, 'o> {
+    ranges: &'r [(Area, Counted)],
+    settling: &'s RefCell<Settling<'o>>,
+    root: String,
+    number: u32,
+    column: u32,
+    /// The cells of the row open inside a range, as [`Keeping::swept`].
+    row: Vec<(usize, Cell, Range<u64>)>,
+    /// What has been met of each range.
+    met: Vec<Counted>,
+    /// How many of the cells the first pass counted have not yet passed.
+    waiting: usize,
+}
+
+impl Sweeper<'_, '_, '_> {
+    /// `result`, and if it failed, the walk stopped.
+    fn stopping<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(err) = &result {
+            let mut settling = self.settling.borrow_mut();
+            settling.failed.get_or_insert_with(|| err.clone());
+        }
+        result
+    }
+
+    /// The row that has just closed, over `range`, written out with its
+    /// cells inside a range swept.
+    fn row_swept(&mut self, range: Range<u64>) -> Result<()> {
+        let io = |err: io::Error| Error::internal(err.to_string());
+        let mut settling = self.settling.borrow_mut();
+        let cells = self
+            .row
+            .iter()
+            .map(|(_, at, cell)| Ok((*at, settling.text(cell).map_err(io)?.to_owned())))
+            .collect::<Result<Vec<(Cell, String)>>>()?;
+        let reading: Vec<(Cell, &str)> = cells
+            .iter()
+            .map(|(at, text)| (*at, text.as_str()))
+            .collect();
+        let emptied = sweep::emptied_row(&self.root, &reading)?;
+        for ((which, _, cell), (emptied, left)) in self.row.iter().zip(emptied) {
+            let met = &mut self.met[*which];
+            met.held += 1;
+            met.cells += usize::from(emptied.changes);
+            met.formulas += usize::from(emptied.formula.is_some());
+            settling.settle(cell.start).map_err(io)?;
+            (settling.out)(left.as_bytes()).map_err(io)?;
+            settling.pass(cell.end).map_err(io)?;
+        }
+        settling.settle(range.end).map_err(io)?;
+        self.waiting = self.waiting.saturating_sub(self.row.len());
+        self.row.clear();
+        if self.waiting == 0 {
+            settling.holding = false;
+            settling.settle_all().map_err(io)?;
+        }
+        Ok(())
+    }
+}
+
+impl Visit for Sweeper<'_, '_, '_> {
+    fn wants_cells(&self) -> bool {
+        self.waiting > 0
+    }
+
+    fn root(&mut self, tag: &[u8]) -> Result<()> {
+        let tag = root_tag(tag);
+        self.root = self.stopping(tag)?;
+        Ok(())
+    }
+
+    fn row(&mut self, row: &RowElement) -> Result<()> {
+        let number = row.number(self.number);
+        self.number = self.stopping(number)?;
+        self.column = 0;
+        self.row.clear();
+        let settled = self
+            .settling
+            .borrow_mut()
+            .settle(row.start)
+            .map_err(|err| Error::internal(err.to_string()));
+        self.stopping(settled)
+    }
+
+    fn cell(&mut self, cell: &mut CellElement) -> Result<()> {
+        let at = cell.address(self.column, self.number);
+        let at = self.stopping(at)?;
+        self.column = at.column();
+        if let Some(range) = self.ranges.iter().position(|(area, _)| area.contains(at)) {
+            self.row.push((range, at, cell.range.clone()));
+        }
+        Ok(())
+    }
+
+    fn row_end(&mut self, range: Range<u64>) -> Result<()> {
+        if self.row.is_empty() {
+            return Ok(());
+        }
+        let swept = self.row_swept(range);
+        self.stopping(swept)
+    }
+}
+
+/// A reading of a worksheet part as the sweeps of `ranges` leave it, made
+/// of the part with its sweeps not yet applied: each cell inside one of the
+/// ranges is reported to `inner` as the sweep's rule leaves it, holding its
+/// address and its style and nothing else ([`CellElement::empty`]). What
+/// the batch reads again of a part it sweeps, such as the shared strings its
+/// cells still refer to, without holding it.
+pub struct Emptying<V> {
+    inner: V,
+    ranges: Vec<Area>,
+    number: u32,
+    column: u32,
+}
+
+impl<V> Emptying<V> {
+    pub fn new(inner: V, ranges: Vec<Area>) -> Self {
+        Emptying {
+            inner,
+            ranges,
+            number: 0,
+            column: 0,
+        }
+    }
+}
+
+impl<V: Visit> Visit for Emptying<V> {
+    fn wants_cells(&self) -> bool {
+        self.inner.wants_cells()
+    }
+
+    fn root(&mut self, tag: &[u8]) -> Result<()> {
+        self.inner.root(tag)
+    }
+
+    fn row(&mut self, row: &RowElement) -> Result<()> {
+        self.number = row.number(self.number)?;
+        self.column = 0;
+        self.inner.row(row)
+    }
+
+    fn cell(&mut self, cell: &mut CellElement) -> Result<()> {
+        let at = cell.address(self.column, self.number)?;
+        self.column = at.column();
+        if self.ranges.iter().any(|area| area.contains(at)) {
+            cell.empty();
+        }
+        self.inner.cell(cell)
+    }
+
+    fn row_end(&mut self, range: Range<u64>) -> Result<()> {
+        self.inner.row_end(range)
+    }
+
+    fn keeps(&self) -> bool {
+        self.inner.keeps()
+    }
+
+    fn kept(&mut self, piece: Piece, range: Range<u64>, bytes: &[u8]) -> Result<()> {
+        self.inner.kept(piece, range, bytes)
+    }
+}
+
+impl<V: Reading> Reading for Emptying<V> {
+    type Out = V::Out;
+
+    fn finish(self, envelope: &Document) -> Result<V::Out> {
+        self.inner.finish(envelope)
+    }
+
+    fn tree(&self, document: &Document) -> Result<V::Out> {
+        self.inner.tree(document)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::error::ErrorCode;
+    use crate::sweep::Counted;
 
     /// A worksheet part with an envelope section on either side of its
     /// sheet data, the one after it longer than everything before it, as an
@@ -564,6 +1029,24 @@ mod tests {
         );
     }
 
+    /// A range clear keeps none of the rows it spans, and none of a shared
+    /// formula's members: what it needs of them is counted as they pass.
+    #[test]
+    fn a_range_clear_keeps_none_of_its_rows() {
+        let part = PART.replace(
+            r#"<c r="A6"><v>6</v></c>"#,
+            r#"<c r="A6"><f t="shared" ref="A6:A9" si="0">1</f><v>6</v></c>"#,
+        );
+        let mut keep = Keep::default();
+        keep.range(Area::parse("A4:A6").expect("an area"));
+
+        let skeleton = skeleton(part.as_bytes(), &keep).expect("the walker reads the part");
+
+        let text = skeleton.text();
+        assert!(!text.contains(r#"<row r="4">"#), "{text}");
+        assert!(!text.contains(r#"<row r="6">"#), "{text}");
+    }
+
     #[test]
     fn a_splice_of_a_kept_row_lands_where_the_row_is_in_the_part() {
         let mut keep = Keep::default();
@@ -612,17 +1095,58 @@ mod tests {
         let mut out = Vec::new();
 
         let other = PART.replace("<v>4</v>", "<v>5</v>");
-        let changed =
-            through("sheet.xml".to_owned(), planned.clone())(&mut other.as_bytes(), &mut out)
-                .expect_err("the bytes planned over are not there");
+        let changed = through("sheet.xml".to_owned(), planned.clone(), Vec::new())(
+            &mut other.as_bytes(),
+            &mut out,
+        )
+        .expect_err("the bytes planned over are not there");
         let short = &PART[..PART.find(r#"<row r="4">"#).expect("row 4")];
-        let ended = through("sheet.xml".to_owned(), planned)(&mut short.as_bytes(), &mut out)
-            .expect_err("the part ends before the edit");
+        let ended =
+            through("sheet.xml".to_owned(), planned, Vec::new())(&mut short.as_bytes(), &mut out)
+                .expect_err("the part ends before the edit");
 
         for err in [changed, ended] {
             assert_eq!(err.code(), ErrorCode::Internal, "{err}");
             assert!(err.message().starts_with("sheet.xml: "), "{err}");
         }
+    }
+
+    /// The second pass sweeps a range as the first pass counted it, and a
+    /// part in which it meets other cells is not the part that was counted.
+    #[test]
+    fn a_range_is_swept_as_it_was_counted_or_not_at_all() {
+        let area = Area::parse("A4:A6").expect("an area");
+        let mut keep = Keep::default();
+        keep.range(area);
+        let counted = kept(&keep)
+            .census(area)
+            .expect("the range was counted")
+            .counted;
+        let sweep = |part: &str| {
+            let mut out = Vec::new();
+            swept(part.as_bytes(), &[(area, counted)], &mut |bytes| {
+                out.extend_from_slice(bytes);
+                Ok(())
+            })
+            .map(|()| String::from_utf8(out).expect("text"))
+        };
+
+        assert_eq!(
+            counted,
+            Counted {
+                held: 2,
+                cells: 2,
+                formulas: 0
+            }
+        );
+        assert_eq!(
+            sweep(PART).expect("the part is the one counted"),
+            PART.replace(r#"<c r="A4"><v>4</v></c>"#, r#"<c r="A4"/>"#)
+                .replace(r#"<c r="A6"><v>6</v></c>"#, r#"<c r="A6"/>"#)
+        );
+        let other = PART.replace(r#"<c r="A6"><v>6</v></c>"#, r#"<c r="A6"/>"#);
+        let err = sweep(&other).expect_err("A6 is already empty in this part");
+        assert_eq!(err.code(), ErrorCode::Internal, "{err}");
     }
 
     /// Splices that do not land inside what was kept were not worked out

@@ -32,8 +32,9 @@ _Avoid_: change, patch, mutation
 **Sweep**:
 A _part edit_ that names cells rather than bytes: one rule applied to every
 cell of a _range_ as the part streams past, each cell's new text worked out
-from the cell itself. Held once for the range, however many cells it covers,
-where splices are held one per place they land.
+from the cell itself; or to every _calc chain_ entry naming a cell whose
+formula a write took out. Held once for the range, however many cells it
+covers, where splices are held one per place they land.
 _Avoid_: bulk splice, pattern edit, fill
 
 **Target**:

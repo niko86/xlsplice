@@ -2,10 +2,14 @@
 //!
 //! What a range clear does is defined by what a clear of one cell does, so
 //! nothing here decides anything about a cell (ADR-0011). Each cell the sheet
-//! holds inside the range is handed to the same guard and the same splice a
-//! single-cell clear goes through, and keeps its element and its style; a
-//! cell the sheet does not hold is not put in, and no row is put in or taken
-//! out. What a range adds is what one cell cannot need: refusing a range
+//! holds inside the range is put through the sweep's rule
+//! ([`crate::sweep::rule`]), the functions a single-cell clear goes through,
+//! and keeps its element and its style; a cell the sheet does not hold is
+//! not put in, and no row is put in or taken out. Where the part is written
+//! in two passes the range is a _sweep_, applied to each cell as the part
+//! streams past, and what the guards need of the sheet is counted by the
+//! first pass (ADR-0012); where the tree reads the part it is a splice a
+//! cell, worked out by the same rule and judged by the same function. What a range adds is what one cell cannot need: refusing a range
 //! holding formulas whole rather than at its first formula, taking every
 //! formula's calc chain entry out in one pass over the chain, refusing a batch
 //! that names a cell the range takes in, and counting what it did.
@@ -23,19 +27,17 @@
 //! anchor, even one that refers to a rectangle, so a `clear` a caller already
 //! runs through a name never reaches further than it did.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 
-use roxmltree::{Document, Node};
-
-use super::{Asked, Opened, Operation, PartEdit, formula_to_replace};
+use super::{Asked, Opened, Operation, PartEdit};
 use crate::array_formulas::{ArrayFormula, ArrayFormulas};
-use crate::calc_chain;
+use crate::calc_chain::{self, Taken};
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
 use crate::splice::Splice;
+use crate::sweep::{self, Census, LISTED, Outside, Runs, Sweep};
 use crate::target::{Resolution, resolve_sheet};
-use crate::worksheet::{self, FormulaRole, Worksheet, Written, formula_of, value_splices};
+use crate::worksheet::{self, Worksheet};
 
 /// What a range clear came to, for its report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +125,12 @@ pub(super) fn resolved<R: Read + Seek>(
 ///
 /// `at` is what [`resolved`] answered: the range's top-left cell and the part
 /// the range is in.
+///
+/// Where the first pass walked the part, the range is a sweep, and what it
+/// needs of the sheet is the census the walk took of it (ADR-0012); where the
+/// tree reads the part, the same census is taken off the tree, and the range
+/// is a splice a cell. Either way the census is judged here, by the one
+/// function, so the two paths refuse alike and count alike.
 pub(super) fn cleared<R: Read + Seek>(
     range: &str,
     at: Option<Resolution>,
@@ -135,17 +143,43 @@ pub(super) fn cleared<R: Read + Seek>(
         ));
     };
     let (_, area) = parsed(range)?;
-    let emptied = opened.read_part(&at.part, |xml| emptied(xml, &at, area, licensed))?;
-    let mut parts = vec![(at.part.clone(), PartEdit::Splice(emptied.splices))];
-    if !emptied.replaced.is_empty() {
-        parts.extend(uncalculated(opened, &at.address.sheet, &emptied.replaced)?);
+    let (census, arrays, splices) = match opened.census(&at.part, area) {
+        Some(census) => {
+            let arrays = opened.read_part(&at.part, |xml| {
+                let document = worksheet::parsed(xml)?;
+                Worksheet::of(&document)?;
+                Ok(ArrayFormulas::of(&document))
+            })?;
+            (census, arrays, None)
+        }
+        None => {
+            let (census, arrays, splices) =
+                opened.read_part(&at.part, |xml| counted_off_the_tree(xml, area))?;
+            (census, arrays, Some(splices))
+        }
+    };
+    judged(&census, &arrays, &at, area, licensed).map_err(|err| err.within(&at.part))?;
+
+    let edit = match splices {
+        Some(splices) => PartEdit::Splice(splices),
+        None => PartEdit::Sweep {
+            sweeps: vec![Sweep::Cells {
+                area,
+                counted: census.counted,
+            }],
+            splices: Vec::new(),
+        },
+    };
+    let mut parts = vec![(at.part.clone(), edit)];
+    if census.counted.formulas > 0 {
+        parts.extend(uncalculated(opened, &at.address.sheet, census.formulas)?);
     }
     Ok(Asked {
         cleared: Some(Cleared {
             sheet: at.address.sheet.clone(),
             area: area.top_left_first(),
-            cells: emptied.cells,
-            formulas: emptied.replaced.len(),
+            cells: census.counted.cells,
+            formulas: census.counted.formulas,
         }),
         at: Some(at),
         parts,
@@ -153,133 +187,58 @@ pub(super) fn cleared<R: Read + Seek>(
     })
 }
 
-/// What emptying the cells of a range came to.
-struct Emptied {
-    /// Every splice, of every cell.
-    splices: Vec<Splice>,
-    /// How many cells a splice changed.
-    cells: usize,
-    /// The cells whose formula went, whose calc chain entries go with them.
-    replaced: BTreeSet<Cell>,
-}
-
-/// The splices that empty every cell of `area` the part whose text is `xml`
-/// holds.
+/// The census of `area` taken off the tree of the part whose text is `xml`,
+/// the array formulas and data tables the part holds, and the splices that
+/// empty every cell of the range: a range clear of a part the tree reads.
 ///
-/// A cut, and a range taking spill cells without their anchor, are refused
-/// first, with the licence or without, because no licence reaches either.
-/// Then, without the licence, a range holding any formula is refused whole,
-/// naming the first and how many there are, so that a caller learns the size
-/// of what they aimed at rather than one cell of it. With it, each cell goes
-/// through the guard a single-cell clear goes through, except the master of a
-/// group the range takes whole, which that guard refuses on its own and a
-/// range takes out with the rest of its group.
-fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emptied> {
+/// Each cell the range holds goes through the sweep's rule, the function the
+/// first pass puts each through as it walks a part. A group's members are
+/// every cell carrying its `si`, found by one walk of the whole sheet, made
+/// only when the range holds a master; the range a master carries is never
+/// read.
+fn counted_off_the_tree(xml: &str, area: Area) -> Result<(Census, ArrayFormulas, Vec<Splice>)> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
-    let held = sheet.held_in(area)?;
+    let mut census = Census::default();
+    let mut splices = Vec::new();
+    for (cell, node) in sheet.held_in(area)? {
+        let emptied = sweep::rule(node, xml, cell)?;
+        census.held(cell, &emptied);
+        splices.extend(emptied.splices);
+    }
+    if !census.masters.is_empty() {
+        sheet.shared_members(|group, cell| census.member(area, group, cell))?;
+    }
+    census.done();
+    Ok((census, ArrayFormulas::of(&document), splices))
+}
+
+/// Refuse a range no licence lets through, or one holding a formula when the
+/// operation is not licensed to replace one.
+///
+/// A cut, of a shared group or of an array formula or data table, and a range
+/// taking spill cells whose anchor lies outside it, which is refused as a
+/// single-cell write to one is (#100): a spill cell holds only a cached
+/// value, where a child outside its master's reach is a formula of its own
+/// and is cleared. Where a range does more than one of these, the refusal
+/// names the formula whose master or anchor comes first. A master goes with
+/// its group when no member of the group lies outside the range, which is
+/// what the census counted. Then, without the licence, a range holding any
+/// formula is refused whole, naming the first and how many there are, so
+/// that a caller learns the size of what they aimed at rather than one cell
+/// of it.
+fn judged(
+    census: &Census,
+    arrays: &ArrayFormulas,
+    at: &Resolution,
+    area: Area,
+    licensed: bool,
+) -> Result<()> {
     let named = |cell: Cell| Address {
         sheet: at.address.sheet.clone(),
         cell,
     };
     let range = spelled(&at.address.sheet, area.top_left_first());
-
-    let whole = masters_taken_whole(&document, &sheet, &held, area, &range, named)?;
-    if !licensed {
-        refuse_any_formula(&held, &range, named)?;
-    }
-
-    let mut splices = Vec::new();
-    let mut cells = 0;
-    let mut replaced = BTreeSet::new();
-    for (cell, node) in held {
-        let one = Resolution {
-            target: at.target.clone(),
-            name: None,
-            address: named(cell),
-            part: at.part.clone(),
-        };
-        if whole.contains(&cell) || formula_to_replace(node, &one, licensed)? {
-            replaced.insert(cell);
-        }
-        let emptying = value_splices(node, xml, &Written::Nothing)?;
-        if emptying.iter().any(|splice| splice.changes(xml)) {
-            cells += 1;
-        }
-        splices.extend(emptying);
-    }
-    Ok(Emptied {
-        splices,
-        cells,
-        replaced,
-    })
-}
-
-/// How many of the cells a formula holds a cut names before it only counts
-/// the rest.
-const LISTED: usize = 5;
-
-/// The cells a formula holds outside a range: how many, and the first
-/// [`LISTED`] of them in the order the part holds them.
-#[derive(Debug, Default)]
-struct Outside {
-    count: u64,
-    first: Vec<Cell>,
-}
-
-impl Outside {
-    fn add(&mut self, cell: Cell) {
-        self.count += 1;
-        if self.first.len() < LISTED {
-            self.first.push(cell);
-        }
-    }
-
-    /// The cells as a cut names them: every one where there are few, the
-    /// first and how many where there are more.
-    fn spelled(&self) -> String {
-        let listed: Vec<String> = self.first.iter().map(Cell::to_string).collect();
-        match listed.split_last() {
-            Some((only, [])) if self.count == 1 => {
-                format!("the one cell it leaves outside the range is {only}")
-            }
-            Some((last, rest)) if self.count == listed.len() as u64 => format!(
-                "the {} cells it leaves outside the range are {} and {last}",
-                self.count,
-                rest.join(", ")
-            ),
-            _ => format!(
-                "it leaves {} cells outside the range, the first {}",
-                self.count,
-                listed.first().map_or("", String::as_str)
-            ),
-        }
-    }
-}
-
-/// The masters of the shared groups `area` takes whole, which a licensed
-/// clear of it takes out with the rest of their groups; or the refusal of a
-/// range no licence lets through.
-///
-/// That is a cut, of a shared group or of an array formula or data table, or
-/// a range taking spill cells whose anchor lies outside it, which is refused
-/// as a single-cell write to one is (#100): a spill cell holds only a cached
-/// value, where a child outside its master's reach is a formula of its own
-/// and is cleared. Where a range does more than one of these, the refusal
-/// names the formula whose master or anchor the part holds first.
-///
-/// A group's members are every cell carrying its `si`, found by one walk of
-/// the whole sheet, made only when the range holds a master; the range a
-/// master carries is never read. An array formula's cells are its `ref`, read
-/// from the collection the single-cell guard asks.
-fn masters_taken_whole(
-    document: &Document,
-    sheet: &Worksheet,
-    held: &[(Cell, Node)],
-    area: Area,
-    range: &str,
-    named: impl Fn(Cell) -> Address,
-) -> Result<BTreeSet<Cell>> {
     let mut first: Option<(Cell, Error)> = None;
     let mut refuse = |at: Cell, refusal: Error| {
         if first.as_ref().is_none_or(|(held, _)| at < *held) {
@@ -287,12 +246,12 @@ fn masters_taken_whole(
         }
     };
 
-    for formula in ArrayFormulas::of(document).meeting(area) {
+    for formula in arrays.meeting(area) {
         if formula.within(area) {
             continue;
         }
         match area.contains(formula.anchor) {
-            true => refuse(formula.anchor, array_cut(formula, area, range, &named)),
+            true => refuse(formula.anchor, array_cut(formula, area, &range, named)),
             false => {
                 if let Some(cell) = formula.area().overlap(area) {
                     refuse(formula.anchor, formula.refusal(&named(cell)));
@@ -301,55 +260,44 @@ fn masters_taken_whole(
         }
     }
 
-    let mut masters = Vec::new();
-    for (cell, node) in held {
-        if let Some(formula) = formula_of(*node, *cell)?
-            && formula.role == FormulaRole::SharedMaster
-        {
-            masters.push((*cell, formula));
-        }
+    for (cell, formula) in &census.masters {
+        let Some(left) = formula
+            .group
+            .and_then(|group| census.outside.get(&group))
+            .filter(|left| left.count > 0)
+        else {
+            continue;
+        };
+        let master = named(*cell);
+        refuse(
+            *cell,
+            Error::refused(format!(
+                "range {range} cuts shared group {}, whose master is {master} with the \
+                 formula '{}': a master goes only with every cell carrying its group, \
+                 wherever in the sheet they sit, and {}. Take every one of them into the \
+                 range, or leave {master} out of it; no flag licenses a cut.",
+                formula.group.unwrap_or_default(),
+                formula.text,
+                left.spelled()
+            )),
+        );
     }
-    let mut outside: BTreeMap<u32, Outside> = masters
-        .iter()
-        .filter_map(|(_, formula)| Some((formula.group?, Outside::default())))
-        .collect();
-    if !outside.is_empty() {
-        sheet.shared_members(|group, cell| {
-            if !area.contains(cell)
-                && let Some(left) = outside.get_mut(&group)
-            {
-                left.add(cell);
-            }
-        })?;
+    if let Some((_, refusal)) = first {
+        return Err(refusal);
     }
 
-    let mut whole = BTreeSet::new();
-    for (cell, formula) in masters {
-        match formula.group.and_then(|group| outside.get(&group)) {
-            Some(left) if left.count > 0 => {
-                let master = named(cell);
-                refuse(
-                    cell,
-                    Error::refused(format!(
-                        "range {range} cuts shared group {}, whose master is {master} with \
-                         the formula '{}': a master goes only with every cell carrying its \
-                         group, wherever in the sheet they sit, and {}. Take every one of \
-                         them into the range, or leave {master} out of it; no flag licenses \
-                         a cut.",
-                        formula.group.unwrap_or_default(),
-                        formula.text,
-                        left.spelled()
-                    )),
-                );
-            }
-            _ => {
-                whole.insert(cell);
-            }
+    match census.first_formula {
+        Some(first) if !licensed => {
+            let how_many = match census.counted.formulas {
+                1 => format!("a formula, in {}", named(first)),
+                many => format!("{many} formulas, the first in {}", named(first)),
+            };
+            Err(Error::refused(format!(
+                "range {range} holds {how_many}; pass --replace-formula, or replace_formula: \
+                 true in a batch, to clear them and take their calc chain entries with them."
+            )))
         }
-    }
-    match first {
-        Some((_, refusal)) => Err(refusal),
-        None => Ok(whole),
+        _ => Ok(()),
     }
 }
 
@@ -396,47 +344,38 @@ fn array_cut(
     ))
 }
 
-/// Refuse a range holding a formula, unlicensed, naming the first and how
-/// many there are.
-fn refuse_any_formula(
-    held: &[(Cell, Node)],
-    range: &str,
-    named: impl Fn(Cell) -> Address,
-) -> Result<()> {
-    let mut formulas = Vec::new();
-    for (cell, node) in held {
-        if formula_of(*node, *cell)?.is_some() {
-            formulas.push(*cell);
-        }
-    }
-    let Some(first) = formulas.first() else {
-        return Ok(());
-    };
-    let how_many = match formulas.len() {
-        1 => format!("a formula, in {}", named(*first)),
-        many => format!("{many} formulas, the first in {}", named(*first)),
-    };
-    Err(Error::refused(format!(
-        "range {range} holds {how_many}; pass --replace-formula, or replace_formula: true \
-         in a batch, to clear them and take their calc chain entries with them."
-    )))
-}
-
-/// The edit that takes every one of `cells` on `sheet` out of the calc chain,
-/// read once, where the package holds one that mentions them.
+/// The edit that takes the entries of `cells` on `sheet` out of the calc
+/// chain, where the package holds one, in one pass over it.
 ///
-/// Left alone where the package holds no chain or the workbook gives the
-/// sheet no number, for the reason a single-cell clear leaves it alone: a
-/// wrong entry removed is worse than a stale one kept.
+/// In the two passes the chain is swept as it streams (ADR-0012); on the
+/// tree it is read once, and spliced. Left alone where the package holds no
+/// chain or the workbook gives the sheet no number, for the reason a
+/// single-cell clear leaves it alone: a wrong entry removed is worse than a
+/// stale one kept.
 fn uncalculated<R: Read + Seek>(
     opened: &mut Opened<R>,
     sheet: &str,
-    cells: &BTreeSet<Cell>,
+    cells: Runs,
 ) -> Result<Option<(String, PartEdit)>> {
     let (Some(part), Some(number)) = (opened.calc_chain(), opened.sheet_number(sheet)) else {
         return Ok(None);
     };
-    let removal = opened.read_part(&part, |xml| calc_chain::without_all(xml, number, cells))?;
+    let taken = Taken::Cells(cells);
+    if opened.sweeps_the_chain() {
+        let sweep = Sweep::Entries {
+            sheet: number,
+            taken,
+        };
+        return Ok(Some((
+            part,
+            PartEdit::Sweep {
+                sweeps: vec![sweep],
+                splices: Vec::new(),
+            },
+        )));
+    }
+    let taking = [(number, taken)];
+    let removal = opened.read_part(&part, |xml| calc_chain::without_all(xml, &taking))?;
     Ok(match removal.splices.is_empty() {
         true => None,
         false => Some((part, PartEdit::Splice(removal.splices))),

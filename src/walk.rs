@@ -186,6 +186,31 @@ impl CellElement {
         self.formula.attributes[0].get()
     }
 
+    /// The shared group the cell's formula carries, master or child, where
+    /// it carries one: what puts a cell in a shared formula, read as
+    /// [`crate::worksheet::Worksheet::shared_members`] reads it off a tree.
+    pub fn shared_group(&self) -> Option<u32> {
+        let [kind, _, group] = &self.formula.attributes;
+        match kind.get() {
+            Some("shared") => group.get()?.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// The cell as a clear leaves it: its address and its style, and no
+    /// type, value, inline string or formula. What a sweep makes of every
+    /// cell it empties ([`crate::sweep::rule`]), for a reading of the part as
+    /// a batch leaves it.
+    pub fn empty(&mut self) {
+        self.attributes[1].set = false;
+        self.value.set = false;
+        self.inline.set = false;
+        self.formula.text.set = false;
+        for slot in &mut self.formula.attributes {
+            slot.set = false;
+        }
+    }
+
     /// Ready for the next cell element, keeping the buffers.
     fn clear(&mut self, range: Range<u64>) {
         for slot in &mut self.attributes {
@@ -211,6 +236,12 @@ pub trait Visit {
     /// walked for its well-formedness alone.
     fn wants_cells(&self) -> bool {
         false
+    }
+
+    /// The root element has opened, and `tag` is its start tag as the part
+    /// spells it, which declares the namespaces the rest of the part uses.
+    fn root(&mut self, _tag: &[u8]) -> Result<()> {
+        Ok(())
     }
 
     /// A row element of the sheet data has opened.
@@ -482,6 +513,8 @@ impl<V: Visit> Walk<'_, V> {
                 self.root = true;
                 self.worksheet = name == "worksheet";
                 self.envelope.extend_from_slice(kept);
+                let result = self.visit.root(kept);
+                self.report(result);
             }
             2 if name == "sheetData" && self.data == Data::Before => {
                 self.data = if empty { Data::Closed } else { Data::Open };

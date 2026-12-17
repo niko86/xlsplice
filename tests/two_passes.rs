@@ -106,6 +106,10 @@ fn a_string_a_row_the_batch_does_not_write_into_refers_to_is_not_blanked() {
     assert!(!table.contains("hello"), "{table}");
 }
 
+/// ADR-0012's limit, in bytes: a write peaks under it whatever the sheet's
+/// size.
+const LIMIT: u64 = 200_000_000;
+
 /// ADR-0012's limit: a write peaks under 200 MB of memory whatever the
 /// sheet's size. A single-cell write to a sheet built here, of more than
 /// twice that much sheet XML, is run as the binary under `/usr/bin/time`,
@@ -118,15 +122,67 @@ fn a_string_a_row_the_batch_does_not_write_into_refers_to_is_not_blanked() {
 #[ignore = "builds and writes 450 MB of sheet XML, which takes minutes in a debug build: \
             cargo test --release --test two_passes -- --ignored"]
 fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
-    const LIMIT: u64 = 200_000_000;
     let workspace = Workspace::new("far-larger");
     let path = workspace.dir().join("far-larger.xlsx");
     let rows = 1_000_000;
-    let written = far_larger(&path, rows).expect("the package is written");
+    let written = far_larger(&path, rows, 1, false).expect("the package is written");
     assert!(written > 2 * LIMIT, "{written} bytes of sheet XML");
     let target = format!("Large!A{}", rows / 2);
     let package = path.to_str().expect("a temporary path is text");
 
+    let peak = peak_of(&["set", package, &target, "7", "--type", "number"]);
+
+    eprintln!("a single-cell write to {written} bytes of sheet XML peaked at {peak} bytes");
+    assert!(peak < LIMIT, "the write peaked at {peak} bytes");
+    let got = binary::run(&["get", package, &target, "--json"]);
+    assert_eq!(exit_code(&got), 0);
+    assert_eq!(json(&got)["cells"][0]["value"], 7, "{}", json(&got));
+}
+
+/// The same limit for the write #99 is about: a block of shared formulas
+/// filled down a million rows, two million formulas with their calc chain
+/// entries, cleared in one batch. The range is swept, and the chain streams,
+/// a third column of formulas left in it with every entry leaning on one
+/// taken out.
+#[test]
+#[ignore = "builds and writes 600 MB of sheet XML, which takes minutes in a debug build: \
+            cargo test --release --test two_passes -- --ignored"]
+fn a_range_clear_of_a_block_filled_down_a_million_rows_peaks_under_200_mb() {
+    let workspace = Workspace::new("filled-down");
+    let path = workspace.dir().join("filled-down.xlsx");
+    let rows = 1_000_000;
+    let written = far_larger(&path, rows, 3, true).expect("the package is written");
+    assert!(written > 2 * LIMIT, "{written} bytes of sheet XML");
+    let package = path.to_str().expect("a temporary path is text");
+    let range = format!("Large!M1:N{rows}");
+
+    let peak = peak_of(&["clear", package, &range, "--replace-formula"]);
+
+    eprintln!("a clear of {range} in {written} bytes of sheet XML peaked at {peak} bytes");
+    assert!(peak < LIMIT, "the clear peaked at {peak} bytes");
+    let middle = format!("M{}:O{}", rows / 2, rows / 2);
+    let got = binary::run(&[
+        "cells",
+        package,
+        "Large",
+        "--formulas",
+        "--ranges",
+        &middle,
+        "--json",
+    ]);
+    assert_eq!(exit_code(&got), 0, "{}", json(&got));
+    let cells = &json(&got)["sheets"][0]["cells"];
+    assert_eq!(
+        cells.as_array().map(Vec::len),
+        Some(1),
+        "only O is left holding a formula: {cells}"
+    );
+    assert_eq!(cells[0]["cell"], format!("O{}", rows / 2), "{cells}");
+}
+
+/// Run the binary with `args` under `/usr/bin/time`, and answer the peak of
+/// its resident memory, in bytes, once it has succeeded.
+fn peak_of(args: &[&str]) -> u64 {
     let (flag, unit) = match cfg!(target_os = "macos") {
         true => ("-l", 1),
         false => ("-v", 1024),
@@ -134,7 +190,7 @@ fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
     let out = Command::new("/usr/bin/time")
         .arg(flag)
         .arg(env!("CARGO_BIN_EXE_xlsplice"))
-        .args(["set", package, &target, "7", "--type", "number"])
+        .args(args)
         .output()
         .expect("/usr/bin/time runs");
 
@@ -144,7 +200,7 @@ fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report = String::from_utf8_lossy(&out.stderr);
-    let peak = report
+    report
         .lines()
         .find(|line| {
             line.to_ascii_lowercase()
@@ -156,18 +212,16 @@ fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
         })
         .and_then(|digits| digits.parse::<u64>().ok())
         .map(|peak| peak * unit)
-        .unwrap_or_else(|| panic!("/usr/bin/time reports a peak: {report}"));
-    eprintln!("a single-cell write to {written} bytes of sheet XML peaked at {peak} bytes");
-    assert!(peak < LIMIT, "the write peaked at {peak} bytes");
-    let got = binary::run(&["get", package, &target, "--json"]);
-    assert_eq!(exit_code(&got), 0);
-    assert_eq!(json(&got)["cells"][0]["value"], 7, "{}", json(&got));
+        .unwrap_or_else(|| panic!("/usr/bin/time reports a peak: {report}"))
 }
 
 /// Write a package of one sheet, Large, of `rows` rows of twelve numbers
-/// and a shared formula filled down the whole sheet, into the container as it is
-/// made, and say how many bytes of sheet XML it holds.
-fn far_larger(path: &Path, rows: u32) -> std::io::Result<u64> {
+/// and `formulas` columns from M on of shared formulas, each filled down the
+/// whole sheet as one group, into the container as it is made, and say how
+/// many bytes of sheet XML it holds. Where `chained`, a calc chain names
+/// every formula, a row at a time, the first entry alone naming its sheet,
+/// as Excel writes a chain of one sheet.
+fn far_larger(path: &Path, rows: u32, formulas: u32, chained: bool) -> std::io::Result<u64> {
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
@@ -176,11 +230,21 @@ fn far_larger(path: &Path, rows: u32) -> std::io::Result<u64> {
     const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let mut zip = ZipWriter::new(BufWriter::new(File::create(path)?));
     let options = SimpleFileOptions::default().compression_level(Some(1));
+    let (chain_type, chain_rel) = match chained {
+        true => (
+            r#"<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>"#.to_owned(),
+            format!(
+                r#"<Relationship Id="rId2" Type="{OFFICE}/calcChain" Target="calcChain.xml"/>"#
+            ),
+        ),
+        false => (String::new(), String::new()),
+    };
+    let columns: Vec<char> = ('M'..='Z').take(formulas as usize).collect();
     for (part, text) in [
         (
             "[Content_Types].xml",
             format!(
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/{SHEET1}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/{SHEET1}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>{chain_type}</Types>"#
             ),
         ),
         (
@@ -198,7 +262,7 @@ fn far_larger(path: &Path, rows: u32) -> std::io::Result<u64> {
         (
             "xl/_rels/workbook.xml.rels",
             format!(
-                r#"<Relationships xmlns="{RELATIONSHIPS}"><Relationship Id="rId1" Type="{OFFICE}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+                r#"<Relationships xmlns="{RELATIONSHIPS}"><Relationship Id="rId1" Type="{OFFICE}/worksheet" Target="worksheets/sheet1.xml"/>{chain_rel}</Relationships>"#
             ),
         ),
     ] {
@@ -219,18 +283,36 @@ fn far_larger(path: &Path, rows: u32) -> std::io::Result<u64> {
         for column in 'A'..='L' {
             row.push_str(&format!(r#"<c r="{column}{r}"><v>{r}.25</v></c>"#));
         }
-        match r {
-            1 => row.push_str(&format!(
-                r#"<c r="M1"><f t="shared" ref="M1:M{rows}" si="0">A1*2+B1</f><v>2.75</v></c>"#
-            )),
-            _ => row.push_str(&format!(
-                r#"<c r="M{r}"><f t="shared" si="0"/><v>1</v></c>"#
-            )),
+        for (group, column) in columns.iter().enumerate() {
+            match r {
+                1 => row.push_str(&format!(
+                    r#"<c r="{column}1"><f t="shared" ref="{column}1:{column}{rows}" si="{group}">A1*2+B1</f><v>2.75</v></c>"#
+                )),
+                _ => row.push_str(&format!(
+                    r#"<c r="{column}{r}"><f t="shared" si="{group}"/><v>1</v></c>"#
+                )),
+            }
         }
         row.push_str("</row>");
         put(&mut zip, &row)?;
     }
     put(&mut zip, "</sheetData></worksheet>")?;
+    if chained {
+        zip.start_file("xl/calcChain.xml", options)?;
+        zip.write_all(format!(r#"<calcChain xmlns="{NS}">"#).as_bytes())?;
+        let mut entries = String::new();
+        for r in 1..=rows {
+            entries.clear();
+            for column in &columns {
+                match (r, *column == columns[0]) {
+                    (1, true) => entries.push_str(&format!(r#"<c r="{column}1" i="1"/>"#)),
+                    _ => entries.push_str(&format!(r#"<c r="{column}{r}"/>"#)),
+                }
+            }
+            zip.write_all(entries.as_bytes())?;
+        }
+        zip.write_all(b"</calcChain>")?;
+    }
     zip.finish()?.flush()?;
     Ok(written)
 }

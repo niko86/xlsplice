@@ -298,8 +298,8 @@ fn a_report_holding_a_blank_carries_the_count_on_every_entry_and_no_other_does()
 /// A licensed range clear over a shared-string cell, with a blank in the
 /// same batch, leaves the string unused and the blank empties it; and the
 /// batch is a set over one snapshot, so the blank coming first answers the
-/// same. The range's references reach the blank through the splices the
-/// batch merged for the sheet, as a single-cell clear's do.
+/// same. The range's references reach the blank through the sweep the
+/// batch merged for the sheet, each cell it empties read as it leaves it.
 #[test]
 fn a_range_clear_and_a_blank_in_one_batch_blank_the_strings_the_range_held_in_either_order() {
     let ranged = || {

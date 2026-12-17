@@ -12,12 +12,13 @@ mod support;
 use std::path::Path;
 
 use support::container::{
-    CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK_RELS, assert_same_bytes, assert_same_parts,
-    assert_spliced, part_text,
+    CALC_CHAIN, CONTENT_TYPES, ROOT_RELS, SHEET1, SHEET2, SHEET3, WORKBOOK, WORKBOOK_RELS,
+    assert_same_bytes, assert_same_parts, assert_spliced, part_text,
 };
 use support::library::{envelope, in_text, under_json};
 use support::workspace::{
-    ARRAY_OVER_E1_G1, GROUPS_ON_TWO_SHEETS, Workspace, built, copy_from, copy_of, fixture,
+    ARRAY_OVER_E1_G1, GROUPS_ON_TWO_SHEETS, ROOT_RELS_XML, Workspace, built, copy_from, copy_of,
+    fixture, workbook_xml,
 };
 use xlsplice::batch::{Batch, Destination};
 use xlsplice::reference::Cell;
@@ -132,6 +133,104 @@ fn a_calc_chain_comes_out_of_a_range_clear_as_it_does_one_cell_at_a_time() {
             "{area}: only the range taking every entry takes the chain: {removed}"
         );
     }
+}
+
+/// A package of three sheets, One, Two and Three, numbered 1 to 3, each
+/// holding a formula in A1, B1 and C1, and a calc chain holding `entries`.
+fn three_chained(workspace: &Workspace, entries: &str) -> std::path::PathBuf {
+    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+    let sheet = format!(
+        r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1"><f>1+1</f><v>2</v></c><c r="B1"><f>2+2</f><v>4</v></c><c r="C1"><f>3+3</f><v>6</v></c></row></sheetData></worksheet>"#
+    );
+    let overrides: String = ["/xl/workbook.xml", "/xl/calcChain.xml"]
+        .iter()
+        .zip(["sheet.main", "calcChain"])
+        .map(|(part, kind)| format!(r#"<Override PartName="{part}" ContentType="{TYPE}.{kind}+xml"/>"#))
+        .chain((1..=3).map(|number| {
+            format!(
+                r#"<Override PartName="/xl/worksheets/sheet{number}.xml" ContentType="{TYPE}.worksheet+xml"/>"#
+            )
+        }))
+        .collect();
+    let types = format!(
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+    );
+    let sheets: String = ["One", "Two", "Three"]
+        .iter()
+        .zip(1..)
+        .map(|(name, number)| {
+            format!(r#"<sheet name="{name}" sheetId="{number}" r:id="rId{number}"/>"#)
+        })
+        .collect();
+    let rels: String = (1..=3)
+        .map(|number| {
+            format!(
+                r#"<Relationship Id="rId{number}" Type="{OFFICE}/worksheet" Target="worksheets/sheet{number}.xml"/>"#
+            )
+        })
+        .collect();
+    workspace.zip(
+        "three-chained.xlsx",
+        &[
+            (CONTENT_TYPES, &types),
+            (ROOT_RELS, ROOT_RELS_XML),
+            (WORKBOOK, &workbook_xml(&format!("<sheets>{sheets}</sheets>"))),
+            (
+                WORKBOOK_RELS,
+                &format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}<Relationship Id="rId4" Type="{OFFICE}/calcChain" Target="calcChain.xml"/></Relationships>"#
+                ),
+            ),
+            (SHEET1, &sheet),
+            (SHEET2, &sheet),
+            (SHEET3, &sheet),
+            (CALC_CHAIN, &format!(r#"<calcChain xmlns="{NS}">{entries}</calcChain>"#)),
+        ],
+    )
+}
+
+/// The calc chain is taken out in one pass however many sheets a batch
+/// clears on: on a chain spanning three sheets, the entries going on two of
+/// them leave each entry that leaned on them naming the sheet it was on, and
+/// the result is what clearing each cell in turn comes to.
+#[test]
+fn a_calc_chain_over_three_sheets_keeps_every_entry_on_its_sheet() {
+    let entries = concat!(
+        r#"<c r="A1" i="1"/><c r="B1"/>"#,
+        r#"<c r="A1" i="2"/><c r="B1"/><c r="C1"/>"#,
+        r#"<c r="A1" i="3"/><c r="B1"/>"#,
+        r#"<c r="C1" i="1"/><c r="C1" i="3"/>"#
+    );
+    let package = built("three-chained", |workspace| {
+        three_chained(workspace, entries)
+    });
+    let singly = built("three-chained-singly", |workspace| {
+        three_chained(workspace, entries)
+    });
+
+    let out = applied(
+        &package,
+        r#"[{"op": "clear", "range": "Two!A1:B1", "replace_formula": true},
+            {"op": "clear", "range": "Three!A1", "replace_formula": true}]"#,
+    );
+    one_cell_at_a_time(&singly, "Two", "A1:B1", true);
+    one_cell_at_a_time(&singly, "Three", "A1:A1", true);
+
+    assert_eq!(out.exit, 0, "{}", out.stdout);
+    assert_eq!(
+        part_text(&package, CALC_CHAIN),
+        concat!(
+            r#"<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<c r="A1" i="1"/><c r="B1"/>"#,
+            r#"<c r="C1" i="2"/>"#,
+            r#"<c r="B1" i="3"/>"#,
+            r#"<c r="C1" i="1"/><c r="C1" i="3"/>"#,
+            "</calcChain>"
+        )
+    );
+    assert_same_parts(&singly, &package);
 }
 
 /// A range clear's entry gives the range, top-left first, where a single
@@ -739,18 +838,20 @@ fn a_clear_naming_both_a_target_and_a_range_or_neither_is_refused() {
     assert_same_bytes(&fixture("feature.xlsx"), &package);
 }
 
-/// Found writing the test above, and not this ticket's to fix: a batch of
-/// single-cell clears whose calc chain entries sit side by side, the second
-/// naming no sheet of its own, fails with an internal error. The first clear
-/// gives the second entry the sheet it leaned on, the second takes that entry
-/// out, and the two splices overlap. One invocation a cell, or a range, is
-/// what works today.
+/// A batch of single-cell clears whose calc chain entries sit side by side,
+/// the second naming no sheet of its own, lands as the same clears one
+/// invocation a cell do (#115). Every entry the batch takes out is taken out
+/// in one pass over the chain, so the first entry's going and the second's
+/// are one answer, not two splices meeting over the second entry.
 #[test]
-#[ignore = "a batch of single-cell clears over leaning calc chain entries overlaps; reported from #105"]
 fn a_batch_of_single_cell_clears_over_leaning_chain_entries_lands() {
     let cells = r#"<c r="A1"><f>1+1</f><v>2</v></c><c r="B1"><f>2+2</f><v>4</v></c>"#;
     let entries = r#"<c r="A1" i="1"/><c r="B1"/><c r="C1" i="1"/>"#;
     let package = built("leaning", |workspace| {
+        workspace.chained_package("chained.xlsx", cells, entries)
+    });
+
+    let singly = built("leaning-singly", |workspace| {
         workspace.chained_package("chained.xlsx", cells, entries)
     });
 
@@ -759,6 +860,8 @@ fn a_batch_of_single_cell_clears_over_leaning_chain_entries_lands() {
         r#"[{"op": "clear", "target": "Inputs!A1", "replace_formula": true},
             {"op": "clear", "target": "Inputs!B1", "replace_formula": true}]"#,
     );
+    one_cell_at_a_time(&singly, "Inputs", "A1:B1", true);
 
     assert_eq!(out.exit, 0, "{}", out.stdout);
+    assert_same_parts(&singly, &package);
 }

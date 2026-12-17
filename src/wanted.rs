@@ -28,9 +28,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 
 use crate::batch::{Asked, Opened, Operation, PartEdit, Parts};
+use crate::calc_chain;
 use crate::error::{Error, Result};
 use crate::package::Content;
-use crate::splice;
+use crate::splice::{self, Splice};
+use crate::sweep::Sweep;
 use crate::two_passes;
 
 /// One of ADR-0004's batch-level answers: the open package and what the batch
@@ -170,10 +172,11 @@ impl<'a> Wanted<'a> {
     }
 
     /// Each operation that asked for `part` changed something if one of the
-    /// splices it asked for lands on a different byte than the one there.
+    /// splices it asked for lands on a different byte than the one there, or
+    /// a sweep it asked for empties a cell.
     fn credit_the_splices_that_land(&mut self, part: &str, xml: &str) {
         for (index, edit) in self.askers.get(part).into_iter().flatten() {
-            self.changed[*index] |= edit.splices().iter().any(|splice| splice.changes(xml));
+            self.changed[*index] |= edit.changes(xml);
         }
     }
 
@@ -208,9 +211,18 @@ impl<'a> Wanted<'a> {
                             Some(skeleton) => Content::Through(two_passes::through(
                                 part.clone(),
                                 skeleton.planned(&all)?,
+                                Vec::new(),
                             )),
                             None => Content::Bytes(spliced.into_bytes()),
                         };
+                        content.insert(part, holds);
+                    }
+                }
+                // Swept, a part is written by copying it through with the
+                // sweeps applied as it passes, and never held (ADR-0012).
+                PartEdit::Sweep { sweeps, splices } => {
+                    if let Some(holds) = self.swept(opened, &part, &sweeps, &splices)? {
+                        parts.changed.push(part.clone());
                         content.insert(part, holds);
                     }
                 }
@@ -242,6 +254,56 @@ impl<'a> Wanted<'a> {
             strings: self.strings,
             parts,
         })
+    }
+}
+
+impl Wanted<'_> {
+    /// What the swept part `part` is to hold, or `None` where the sweeps and
+    /// the splices change nothing in it.
+    ///
+    /// The calc chain is streamed once to count what goes, which the
+    /// settlement asking whether it is emptied has already done. A worksheet
+    /// part's splices land in its skeleton, and its sweeps change what the
+    /// first pass counted.
+    fn swept<R: Read + Seek>(
+        &mut self,
+        opened: &mut Opened<R>,
+        part: &str,
+        sweeps: &[Sweep],
+        splices: &[Splice],
+    ) -> Result<Option<Content>> {
+        if opened.calc_chain().as_deref() == Some(part) {
+            let taking = Sweep::entries(sweeps, splices)?;
+            let unchained = opened.unchained(part, &taking)?;
+            return Ok((unchained.removed > 0).then(|| {
+                Content::Through(calc_chain::through(part.to_owned(), taking, unchained))
+            }));
+        }
+        let ranges: Vec<_> = Sweep::ranges(sweeps)?
+            .into_iter()
+            .filter(|(_, counted)| counted.cells > 0)
+            .collect();
+        let spliced = opened.read_part(part, |xml| {
+            let landed = splice::apply(xml, splices)? != xml;
+            self.credit_the_splices_that_land(part, xml);
+            Ok(landed)
+        })?;
+        if !spliced && ranges.is_empty() {
+            return Ok(None);
+        }
+        let planned = match opened.skeleton(part) {
+            Some(skeleton) => skeleton.planned(splices)?,
+            None => {
+                return Err(Error::internal(format!(
+                    "part '{part}' is swept and was not walked by the first pass"
+                )));
+            }
+        };
+        Ok(Some(Content::Through(two_passes::through(
+            part.to_owned(),
+            planned,
+            ranges,
+        ))))
     }
 }
 
@@ -297,7 +359,6 @@ fn merged(part: &str, edits: &[(usize, &PartEdit)]) -> Result<PartEdit> {
 mod tests {
     use super::*;
     use crate::error::ErrorCode;
-    use crate::splice::Splice;
 
     fn splice() -> Splice {
         Splice::new(0..1, "x")

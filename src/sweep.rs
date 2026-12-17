@@ -48,7 +48,7 @@ use crate::error::{Error, Result};
 use crate::reference::{Area, Cell};
 use crate::splice::{self, Splice};
 use crate::workbook::DateSystem;
-use crate::worksheet::{self, Formula, FormulaRole, Written, formula_of, value_splices};
+use crate::worksheet::{self, Formula, FormulaRole, NewCell, Written, formula_of, value_splices};
 
 /// One sweep of one part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,8 +440,8 @@ pub fn ruled_row(root: &str, cells: &[(Cell, &str, Written)]) -> Result<Vec<(Rul
 /// Each of `cells` is named by where its element starts in `row`, with the
 /// cell it is and what is written into it; each of `missing` is a cell, the
 /// style its column's definition gives it, and what goes in it. A missing
-/// cell goes in as a single cell's write puts one into its row,
-/// by [`worksheet::cell_inserted`], styled by
+/// cell goes in as a single cell's write puts one into its row, by
+/// [`worksheet::cells_inserted`], styled by
 /// [`worksheet::style_of_an_absent_cell`], so the two cannot come to differ.
 /// The row is parsed under `root`, as [`ruled_row`] parses a row's cells, so
 /// that every prefix the part declares there means here what it means there.
@@ -471,12 +471,15 @@ pub fn inserted_into_row(
         splices.extend(one.splices.iter().cloned());
         ruled.push(one);
     }
-    for (at, column, written) in missing {
-        let style = worksheet::style_of_an_absent_cell(Some(element), *column);
-        splices.push(worksheet::cell_inserted(
-            element, &text, *at, style, written,
-        )?);
-    }
+    let putting: Vec<NewCell> = missing
+        .iter()
+        .map(|(at, column, written)| NewCell {
+            at: *at,
+            style: worksheet::style_of_an_absent_cell(Some(element), *column),
+            written: written.clone(),
+        })
+        .collect();
+    splices.extend(worksheet::cells_inserted(element, &text, &putting)?);
     let left = splice::apply(&text, &splices)?;
     let close = text.len() - root.len() - row.len();
     let left = left

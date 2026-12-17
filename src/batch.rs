@@ -2846,17 +2846,17 @@ mod tests {
     }
 
     /// A row the sheet holds written self-closing, as Excel writes a row
-    /// holding no cell that carries a format of its own, is opened to take
-    /// a cell a block puts in, which takes the row's custom format, by both
-    /// passes and by the tree alike.
+    /// holding no cell that carries a format of its own, is opened once to
+    /// take the cells a block puts in, which take the row's custom format,
+    /// by both passes and by the tree alike.
     #[test]
-    fn a_self_closing_row_is_opened_to_take_a_cell_a_block_puts_in() {
+    fn a_self_closing_row_is_opened_once_to_take_the_cells_a_block_puts_in() {
         let sheet = concat!(
             r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
             r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#,
             r#"<row r="2" s="3" customFormat="1" /></sheetData></worksheet>"#
         );
-        let (batch, path) = block_of("self-closing", "Inputs!B2", "5\n");
+        let (batch, path) = block_of("self-closing", "Inputs!B2", "5,6\n");
 
         let (two_passes, written) = rebuilt(&[(SHEET_PART, sheet)], &batch, WritePath::TwoPasses);
         let (tree, _) = rebuilt(&[(SHEET_PART, sheet)], &batch, WritePath::Tree);
@@ -2864,9 +2864,10 @@ mod tests {
 
         assert!(two_passes == tree, "the two write the same bytes");
         assert!(
-            written.contains(
-                r#"<row r="2" s="3" customFormat="1"><c r="B2" s="3"><v>5</v></c></row>"#
-            ),
+            written.contains(concat!(
+                r#"<row r="2" s="3" customFormat="1"><c r="B2" s="3"><v>5</v></c>"#,
+                r#"<c r="C2" s="3"><v>6</v></c></row>"#
+            )),
             "{written}"
         );
     }

@@ -384,18 +384,19 @@ fn counted_off_the_tree(
                 )));
             }
         };
-        for (cell, written) in missing {
-            let style = worksheet::style_of_an_absent_cell(into, sheet.column_style(cell.column()));
-            match into {
-                Some(node) => tree
-                    .splices
-                    .push(worksheet::cell_inserted(node, xml, cell, style, &written)?),
-                None => tree.new_rows.push(NewCell {
-                    at: cell,
-                    style,
-                    written,
-                }),
-            }
+        let cells: Vec<NewCell> = missing
+            .into_iter()
+            .map(|(cell, written)| NewCell {
+                at: cell,
+                style: worksheet::style_of_an_absent_cell(into, sheet.column_style(cell.column())),
+                written,
+            })
+            .collect();
+        match into {
+            Some(node) => tree
+                .splices
+                .extend(worksheet::cells_inserted(node, xml, &cells)?),
+            None => tree.new_rows.extend(cells),
         }
     }
     if !census.masters.is_empty() {

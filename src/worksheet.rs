@@ -645,6 +645,31 @@ pub fn cell_inserted(
     Ok(splice.ordered(at.column()))
 }
 
+/// The splices that put `cells` into `row`, each where [`cell_inserted`]
+/// puts it alone: what a _block_ puts into a row the sheet holds.
+///
+/// Into a row holding no element every cell goes where its first child would,
+/// and a row written self-closing, as Excel writes one holding no cell that
+/// carries a format of its own, is opened to take its first child. One
+/// splice a cell would open it once for each and overlap, so the cells of
+/// such a row go in as one splice, in column order, which is what the cells
+/// put in one at a time in column order come to.
+///
+/// `source` must be the text the row's document was parsed from.
+pub fn cells_inserted(row: Node, source: &str, cells: &[NewCell]) -> Result<Vec<Splice>> {
+    if row.children().any(|child| child.is_element()) {
+        return cells
+            .iter()
+            .map(|cell| cell_inserted(row, source, cell.at, cell.style, &cell.written))
+            .collect();
+    }
+    let written = cell_elements(cells, Element::of(row, source)?.prefix());
+    Ok(match written.is_empty() {
+        true => Vec::new(),
+        false => vec![appended(row, source, &written)?],
+    })
+}
+
 /// A cell to go into a row that is being put into the sheet.
 ///
 /// A cell going into a row that is already there is spliced straight in by
@@ -694,13 +719,22 @@ pub fn row_inserted(xml: &str, row: u32, cells: &[NewCell]) -> Result<Splice> {
 /// order whatever order they are given in, which is the order a row has to
 /// read in, and its number and nothing else on it (see [`row_inserted`]).
 pub fn row_element(row: u32, cells: &[NewCell], prefix: &str) -> String {
+    format!(
+        r#"<{prefix}row r="{row}">{}</{prefix}row>"#,
+        cell_elements(cells, prefix)
+    )
+}
+
+/// The elements of `cells`, in column order whatever order they are given
+/// in, written with the namespace prefix `prefix`.
+fn cell_elements(cells: &[NewCell], prefix: &str) -> String {
     let mut ordered: Vec<&NewCell> = cells.iter().collect();
     ordered.sort_by_key(|cell| cell.at.column());
     let mut written = String::new();
     for cell in ordered {
         written.push_str(&cell_element(cell.at, cell.style, &cell.written, prefix));
     }
-    format!(r#"<{prefix}row r="{row}">{written}</{prefix}row>"#)
+    written
 }
 
 /// The first cell of `row` in a column greater than `wanted`'s, which is the

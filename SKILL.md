@@ -210,10 +210,10 @@ top-left cell is the target. The file is comma-separated UTF-8 with no header
 row, a quoted field may hold commas, quotes and line breaks, and a short row is
 read as padded with empty fields. Each field is the `set` of its cell under
 `--type`, or under `--type auto`, for a block alone, a number where it reads as
-one and text otherwise; an empty field is the `clear` of its cell. Every cell
-the block gives a value must already be in the sheet, or the block is refused
-with exit 3 naming the first that is not. A block over a formula is held to the
-rules a range clear is, and a block sets nothing on the workbook: put a `calc
+one and text otherwise; an empty field is the `clear` of its cell. A cell the
+block gives a value that the sheet does not hold is put in, and its row with it,
+as a single `set` puts one in. A block over a formula is held to the rules a
+range clear is, and a block sets nothing on the workbook: put a `calc
 --full-calc-on-load` in the same batch for that. The report gives the range
 where a cell would go, and counts `cells` changed, `written` with a value,
 `cleared` by an empty field, `inserted` and `formulas` replaced.

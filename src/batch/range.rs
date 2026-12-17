@@ -10,23 +10,32 @@
 //! formula's calc chain entry out in one pass over the chain, refusing a batch
 //! that names a cell the range takes in, and counting what it did.
 //!
+//! And the one thing a range licenses that a cell cannot: a formula that
+//! holds more than its own cell, taken out with every cell it holds. A shared
+//! formula's master goes with its group when every cell carrying the group is
+//! inside the range, wherever the master's advisory range says the group is;
+//! an array formula or data table goes when its whole `ref` is. A range
+//! taking such a formula's master or anchor and not every cell it holds is a
+//! _cut_, and is refused, because what it left would take its formula from
+//! nothing.
+//!
 //! A range is named by an address alone. A defined name still resolves to its
 //! anchor, even one that refers to a rectangle, so a `clear` a caller already
 //! runs through a name never reaches further than it did.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 
-use roxmltree::Node;
+use roxmltree::{Document, Node};
 
 use super::{Asked, Opened, Operation, PartEdit, formula_to_replace};
-use crate::array_formulas::ArrayFormulas;
+use crate::array_formulas::{ArrayFormula, ArrayFormulas};
 use crate::calc_chain;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
 use crate::splice::Splice;
 use crate::target::{Resolution, resolve_sheet};
-use crate::worksheet::{self, Worksheet, Written, formula_of, value_splices};
+use crate::worksheet::{self, FormulaRole, Worksheet, Written, formula_of, value_splices};
 
 /// What a range clear came to, for its report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,13 +166,14 @@ struct Emptied {
 /// The splices that empty every cell of `area` the part whose text is `xml`
 /// holds.
 ///
-/// Without the licence, a range holding any formula is refused whole, naming
-/// the first and how many there are, so that a caller learns the size of what
-/// they aimed at rather than one cell of it. With it, each cell goes through
-/// the guard a single-cell clear goes through, which is what refuses a shared
-/// formula's master. Either way, a range meeting an array formula or data
-/// table over more than one cell is refused, as a clear of any of its cells
-/// is (#100), until a range taking one whole is let through (#106).
+/// A cut, and a range taking spill cells without their anchor, are refused
+/// first, with the licence or without, because no licence reaches either.
+/// Then, without the licence, a range holding any formula is refused whole,
+/// naming the first and how many there are, so that a caller learns the size
+/// of what they aimed at rather than one cell of it. With it, each cell goes
+/// through the guard a single-cell clear goes through, except the master of a
+/// group the range takes whole, which that guard refuses on its own and a
+/// range takes out with the rest of its group.
 fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emptied> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
@@ -172,22 +182,11 @@ fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emp
         sheet: at.address.sheet.clone(),
         cell,
     };
+    let range = spelled(&at.address.sheet, area.top_left_first());
 
-    // Asked first, as the single-cell clear asks it: no write lands in the
-    // cells of an array formula over more than one cell, and a clear of the
-    // first of its cells the range takes in would have been refused so.
-    if let Some(formula) = ArrayFormulas::of(&document).meeting(area).next()
-        && let Some(cell) = formula.area().overlap(area)
-    {
-        return Err(formula.refusal(&named(cell)));
-    }
-
+    let whole = masters_taken_whole(&document, &sheet, &held, area, &range, named)?;
     if !licensed {
-        refuse_any_formula(
-            &held,
-            &spelled(&at.address.sheet, area.top_left_first()),
-            named,
-        )?;
+        refuse_any_formula(&held, &range, named)?;
     }
 
     let mut splices = Vec::new();
@@ -200,7 +199,7 @@ fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emp
             address: named(cell),
             part: at.part.clone(),
         };
-        if formula_to_replace(node, &one, licensed)? {
+        if whole.contains(&cell) || formula_to_replace(node, &one, licensed)? {
             replaced.insert(cell);
         }
         let emptying = value_splices(node, xml, &Written::Nothing)?;
@@ -214,6 +213,187 @@ fn emptied(xml: &str, at: &Resolution, area: Area, licensed: bool) -> Result<Emp
         cells,
         replaced,
     })
+}
+
+/// How many of the cells a formula holds a cut names before it only counts
+/// the rest.
+const LISTED: usize = 5;
+
+/// The cells a formula holds outside a range: how many, and the first
+/// [`LISTED`] of them in the order the part holds them.
+#[derive(Debug, Default)]
+struct Outside {
+    count: u64,
+    first: Vec<Cell>,
+}
+
+impl Outside {
+    fn add(&mut self, cell: Cell) {
+        self.count += 1;
+        if self.first.len() < LISTED {
+            self.first.push(cell);
+        }
+    }
+
+    /// The cells as a cut names them: every one where there are few, the
+    /// first and how many where there are more.
+    fn spelled(&self) -> String {
+        let listed: Vec<String> = self.first.iter().map(Cell::to_string).collect();
+        match listed.split_last() {
+            Some((only, [])) if self.count == 1 => {
+                format!("the one cell it leaves outside the range is {only}")
+            }
+            Some((last, rest)) if self.count == listed.len() as u64 => format!(
+                "the {} cells it leaves outside the range are {} and {last}",
+                self.count,
+                rest.join(", ")
+            ),
+            _ => format!(
+                "it leaves {} cells outside the range, the first {}",
+                self.count,
+                listed.first().map_or("", String::as_str)
+            ),
+        }
+    }
+}
+
+/// The masters of the shared groups `area` takes whole, which a licensed
+/// clear of it takes out with the rest of their groups; or the refusal of a
+/// range no licence lets through.
+///
+/// That is a cut, of a shared group or of an array formula or data table, or
+/// a range taking spill cells whose anchor lies outside it, which is refused
+/// as a single-cell write to one is (#100): a spill cell holds only a cached
+/// value, where a child outside its master's reach is a formula of its own
+/// and is cleared. Where a range does more than one of these, the refusal
+/// names the formula whose master or anchor the part holds first.
+///
+/// A group's members are every cell carrying its `si`, found by one walk of
+/// the whole sheet, made only when the range holds a master; the range a
+/// master carries is never read. An array formula's cells are its `ref`, read
+/// from the collection the single-cell guard asks.
+fn masters_taken_whole(
+    document: &Document,
+    sheet: &Worksheet,
+    held: &[(Cell, Node)],
+    area: Area,
+    range: &str,
+    named: impl Fn(Cell) -> Address,
+) -> Result<BTreeSet<Cell>> {
+    let mut first: Option<(Cell, Error)> = None;
+    let mut refuse = |at: Cell, refusal: Error| {
+        if first.as_ref().is_none_or(|(held, _)| at < *held) {
+            first = Some((at, refusal));
+        }
+    };
+
+    for formula in ArrayFormulas::of(document).meeting(area) {
+        if formula.within(area) {
+            continue;
+        }
+        match area.contains(formula.anchor) {
+            true => refuse(formula.anchor, array_cut(formula, area, range, &named)),
+            false => {
+                if let Some(cell) = formula.area().overlap(area) {
+                    refuse(formula.anchor, formula.refusal(&named(cell)));
+                }
+            }
+        }
+    }
+
+    let mut masters = Vec::new();
+    for (cell, node) in held {
+        if let Some(formula) = formula_of(*node, *cell)?
+            && formula.role == FormulaRole::SharedMaster
+        {
+            masters.push((*cell, formula));
+        }
+    }
+    let mut outside: BTreeMap<u32, Outside> = masters
+        .iter()
+        .filter_map(|(_, formula)| Some((formula.group?, Outside::default())))
+        .collect();
+    if !outside.is_empty() {
+        sheet.shared_members(|group, cell| {
+            if !area.contains(cell)
+                && let Some(left) = outside.get_mut(&group)
+            {
+                left.add(cell);
+            }
+        })?;
+    }
+
+    let mut whole = BTreeSet::new();
+    for (cell, formula) in masters {
+        match formula.group.and_then(|group| outside.get(&group)) {
+            Some(left) if left.count > 0 => {
+                let master = named(cell);
+                refuse(
+                    cell,
+                    Error::refused(format!(
+                        "range {range} cuts shared group {}, whose master is {master} with \
+                         the formula '{}': a master goes only with every cell carrying its \
+                         group, wherever in the sheet they sit, and {}. Take every one of \
+                         them into the range, or leave {master} out of it; no flag licenses \
+                         a cut.",
+                        formula.group.unwrap_or_default(),
+                        formula.text,
+                        left.spelled()
+                    )),
+                );
+            }
+            _ => {
+                whole.insert(cell);
+            }
+        }
+    }
+    match first {
+        Some((_, refusal)) => Err(refusal),
+        None => Ok(whole),
+    }
+}
+
+/// The refusal of `range`, over `area`, taking the anchor of `formula` and
+/// not its whole `ref`.
+fn array_cut(
+    formula: &ArrayFormula,
+    area: Area,
+    range: &str,
+    named: impl Fn(Cell) -> Address,
+) -> Error {
+    let (near, far) = (formula.area().anchor(), formula.area().far_corner());
+    let size = |near: Cell, far: Cell| {
+        u64::from(far.column() - near.column() + 1) * u64::from(far.row() - near.row() + 1)
+    };
+    let inside = formula.area().overlap(area).map_or(0, |corner| {
+        let end = Cell::new(
+            far.column().min(area.far_corner().column()),
+            far.row().min(area.far_corner().row()),
+        );
+        end.map_or(0, |end| size(corner, end))
+    });
+    let left = Outside {
+        count: size(near, far) - inside,
+        first: (near.row()..=far.row())
+            .flat_map(|row| {
+                (near.column()..=far.column()).filter_map(move |column| Cell::new(column, row))
+            })
+            .filter(|cell| !area.contains(*cell))
+            .take(LISTED)
+            .collect(),
+    };
+    let anchor = named(formula.anchor);
+    Error::refused(format!(
+        "range {range} cuts the {}{} anchored at {anchor} over {}: it goes only with its \
+         whole ref, and {}. Take all of {}!{} into the range, or leave {anchor} out of it; \
+         no flag licenses a cut.",
+        formula.kind(),
+        formula.named(),
+        formula.area().a1(),
+        left.spelled(),
+        quote_sheet_name(&anchor.sheet),
+        formula.area().a1()
+    ))
 }
 
 /// Refuse a range holding a formula, unlicensed, naming the first and how

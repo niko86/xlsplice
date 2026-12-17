@@ -338,6 +338,43 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         Ok(held)
     }
 
+    /// Hand `each` every cell the sheet holds carrying a shared formula's
+    /// group, master or child, with the group, in the order the part holds
+    /// them.
+    ///
+    /// The group is what puts a cell in a shared formula, wherever the cell
+    /// sits: the range a master carries is advisory, and both over-covers
+    /// cells in no group and misses cells that are in one (see
+    /// `docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
+    /// So the members of a group are found by walking the whole sheet, once,
+    /// and never by reading the range. A formula element naming no group, or
+    /// one that is not a number, puts its cell in none. Rows and cells that do
+    /// not declare where they are follow the one before them, as
+    /// [`Worksheet::occupied`] counts them, and one that cannot be placed
+    /// fails the walk, because a member that cannot be placed cannot be said
+    /// to be inside a range or outside it.
+    pub fn shared_members(&self, mut each: impl FnMut(u32, Cell)) -> Result<()> {
+        let Some(data) = self.data else {
+            return Ok(());
+        };
+        let mut number = 0;
+        for row in children(data, "row") {
+            number = row_number(row.attribute("r"), number)?;
+            let mut column = 0;
+            for node in children(row, "c") {
+                let at = cell_address(node.attribute("r"), column, number)?;
+                column = at.column();
+                if let Some(formula) = children(node, "f").next()
+                    && formula.attribute("t") == Some("shared")
+                    && let Some(group) = formula.attribute("si").and_then(|si| si.parse().ok())
+                {
+                    each(group, at);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The cell and text of the last master of shared `group` the part holds
     /// before `cell`, in part order: the master a child at `cell` takes its
     /// formula from, as a walk of the part would have met it.

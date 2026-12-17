@@ -86,6 +86,8 @@ pub struct Formulas {
     /// formula's master is refused even with this, because overwriting it
     /// orphans the rest of its range, and so is every cell of an array
     /// formula or data table over more than one cell, which goes only whole.
+    /// A range clear takes either whole, when it holds every cell carrying
+    /// the master's group or the whole of the array's ref.
     #[arg(long)]
     pub replace_formula: bool,
 }
@@ -301,7 +303,9 @@ pub enum Command {
     /// and any inline string, which is how Excel leaves a cell whose contents
     /// were deleted. A cell holding a formula is refused. A range is the same
     /// clear done to every cell in it: a cell the sheet does not hold is not
-    /// put in, and a range holding any formula is refused whole.
+    /// put in, and a range holding any formula is refused whole. With
+    /// `--replace-formula` a range takes a shared or array formula out whole
+    /// where it holds every cell of it, and refuses one it would cut.
     #[command(
         after_help = "Examples:\n  xlsplice clear book.xlsx Inputs!A1\n  xlsplice clear book.xlsx Inputs!B2:D9"
     )]

@@ -51,6 +51,10 @@
 //! that stay, a write through a defined name into a merged anchor, and a
 //! mixed batch landing in one rebuild.
 //!
+//! Then what a range clear takes out whole (#106): a shared group, master
+//! and all; an array formula with its spill cells; a calc chain thinned on
+//! two sheets by one range clear each; and a chain emptied by a range clear.
+//!
 //! Then the fixed operation set of [`support::corpus`] over every fixture,
 //! and over every corpus package where there is a corpus. That set is what
 //! the byte-preservation suite in `corpus.rs` puts a whole package through;
@@ -78,7 +82,10 @@ use support::container::{SHEET1, WORKBOOK, part_text, parts};
 use support::corpus;
 use support::library::op;
 use support::library::{envelope, under_json};
-use support::workspace::{PROTECTION_SPELLINGS, Workspace, built, copy_of, fixture};
+use support::workspace::{
+    ARRAY_OVER_E1_G1, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS, Workspace, built, copy_of,
+    fixture,
+};
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
 use xlsplice::batch::WriteType;
@@ -695,6 +702,132 @@ fn a_cleared_cell_opens_clean() {
     );
 
     assert_verdict(&path, Verdict::Clean, "a cell cleared to its style");
+}
+
+/// Clear `range` in place with the licence to take formulas out, and say
+/// what the report says it did.
+fn range_cleared(path: &Path, range: &str) -> serde_json::Value {
+    envelope(&under_json(verb::clear(
+        path,
+        range,
+        true,
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    )))["operations"][0]
+        .clone()
+}
+
+/// #106: a range taking a shared group whole takes its master with it, and
+/// every cell of the group is left an element carrying only its style. The
+/// feature fixture's group is exactly `Inputs!E2:E5`, each cell with a calc
+/// chain entry, all four of which go.
+#[test]
+#[ignore = "drives Excel"]
+fn a_whole_shared_group_cleared_by_a_range_opens_clean() {
+    let path = copy_of("oracle-whole-group", "feature.xlsx");
+    let entry = range_cleared(&path, "Inputs!E2:E5");
+    assert_eq!(
+        entry["formulas"], 4,
+        "the whole group must have gone: {entry}"
+    );
+    let sheet = part_text(&path, SHEET1);
+    assert!(
+        sheet.contains(r#"<c r="E2"/>"#) && !sheet.contains(r#"t="shared""#),
+        "every cell of the group must be left its element alone: {sheet}"
+    );
+
+    assert_verdict(&path, Verdict::Clean, "a whole shared group cleared");
+}
+
+/// #106: an array formula taken out with its whole `ref`, its anchor and
+/// both spill cells left elements and nothing else. No fixture holds one, so
+/// the feature fixture's `E1` is made a legacy array over `E1:G1`, and Excel
+/// is asked about that package first.
+#[test]
+#[ignore = "drives Excel"]
+fn a_whole_array_formula_cleared_by_a_range_opens_clean() {
+    let path = built("oracle-whole-array", |workspace| {
+        workspace.feature_edited("arrayed.xlsx", &ARRAY_OVER_E1_G1)
+    });
+    assert_verdict(&path, Verdict::Clean, "the package this case starts from");
+
+    let entry = range_cleared(&path, "Inputs!E1:G1");
+    assert_eq!(
+        entry["cells"], 3,
+        "the anchor and both spill cells: {entry}"
+    );
+    assert!(
+        part_text(&path, SHEET1).contains(r#"<c r="E1"/><c r="F1"/><c r="G1"/>"#),
+        "the whole ref must be left elements alone for this to be the case it is"
+    );
+
+    assert_verdict(&path, Verdict::Clean, "a whole array formula cleared");
+}
+
+/// #106: one range clear on each of two sheets, in one batch, thinning the
+/// one chain both sheets' entries are in: Inputs loses its shared group and
+/// Notes its own, and each sheet keeps a plain formula and its entry, the one
+/// on Notes now naming the sheet it had leaned on. Built on the feature
+/// fixture, whose Notes sheet holds no formula, and asked about first.
+#[test]
+#[ignore = "drives Excel"]
+fn a_calc_chain_thinned_across_sheets_by_range_clears_opens_clean() {
+    let path = built("oracle-two-sheets", |workspace| {
+        workspace.feature_edited("two-sheets.xlsx", &GROUPS_ON_TWO_SHEETS)
+    });
+    assert_verdict(&path, Verdict::Clean, "the package this case starts from");
+
+    verb::run(
+        &path,
+        &Batch::parse(
+            r#"[{"op": "clear", "range": "Inputs!E2:E5", "replace_formula": true},
+                {"op": "clear", "range": "Notes!B1:B3", "replace_formula": true}]"#,
+        )
+        .expect("the case writes a batch"),
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    )
+    .expect("two range clears must land");
+    assert!(
+        part_text(&path, "xl/calcChain.xml")
+            .ends_with(r#"<c r="E1" i="1"/><c r="D1" i="1"/><c r="C1" i="2"/></calcChain>"#),
+        "the chain must keep one entry for each sheet's plain formulas"
+    );
+
+    assert_verdict(&path, Verdict::Clean, "a calc chain thinned on two sheets");
+}
+
+/// #106: a range clear taking every formula in the package takes the chain
+/// too, as the last single-cell write does in the case above it: the part,
+/// its relationship and its content-type override go. Built, and asked about
+/// first, because no fixture's chain is short enough to empty.
+#[test]
+#[ignore = "drives Excel"]
+fn a_calc_chain_emptied_by_a_range_clear_opens_clean() {
+    let workspace = Workspace::new("oracle-chain-range");
+    let path = workspace.chained_package(
+        "chained.xlsx",
+        r#"<c r="A1"><f>1+1</f><v>2</v></c><c r="B1"><f>A1*2</f><v>4</v></c>"#,
+        r#"<c r="A1" i="1"/><c r="B1"/>"#,
+    );
+    assert_verdict(&path, Verdict::Clean, "the package this case starts from");
+
+    let entry = range_cleared(&path, "Inputs!A1:B1");
+    assert_eq!(entry["formulas"], 2, "{entry}");
+    assert!(
+        !parts(&path)
+            .iter()
+            .any(|part| part.path == "xl/calcChain.xml"),
+        "the chain must have gone for this to be the case it is"
+    );
+
+    assert_verdict(
+        &path,
+        Verdict::Clean,
+        "a calc chain emptied by a range clear",
+    );
 }
 
 /// A property taken out leaves the identifiers of the ones around it where

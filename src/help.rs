@@ -134,7 +134,11 @@ refused, so a mis-addressed write cannot silently destroy a template's formula.
 A `clear` names either a \"target\", one cell, or a \"range\", a sheet and two
 corners such as Inputs!C1:D9, and not both. A range clear is the clear of every
 cell in it, and refuses a range holding any formula whole unless it carries
-\"replace_formula\": true. Its entry in the report gives the range where a cell
+\"replace_formula\": true. With it, a range takes a shared formula's master
+with its group when every cell carrying the group is inside the range, and an
+array formula or data table when its whole ref is; one that takes a master or
+an array's top-left cell and not all of the formula's cells is a cut, and is
+refused. Its entry in the report gives the range where a cell
 would go, and two counts: \"cells\" emptied and \"formulas\" taken out. Every
 entry of a report holding a range clear carries the two, null where it is not
 one.

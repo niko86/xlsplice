@@ -237,6 +237,47 @@ impl Workspace {
         )
     }
 
+    /// The feature fixture with each of `edits`, `(part, from, to)`, made:
+    /// the text `from`, which the part must hold exactly once, become `to`.
+    /// A part the fixture does not hold starts empty, so `("", text)` puts
+    /// one in.
+    ///
+    /// For the shapes of formula no fixture holds, built on a package Excel
+    /// saved rather than from nothing, so that what a test asserts of them is
+    /// asserted of everything else exactly as Excel wrote it.
+    pub fn feature_edited(&self, name: &str, edits: &[(&str, &str, &str)]) -> PathBuf {
+        let base = fixture("feature.xlsx");
+        let mut texts: Vec<(&str, String)> = Vec::new();
+        for (part, from, to) in edits {
+            let at = match texts.iter().position(|(held, _)| held == part) {
+                Some(at) => at,
+                None => {
+                    let held = super::container::parts(&base)
+                        .into_iter()
+                        .any(|held| held.path == *part);
+                    let text = match held {
+                        true => super::container::part_text(&base, part),
+                        false => String::new(),
+                    };
+                    texts.push((part, text));
+                    texts.len() - 1
+                }
+            };
+            let text = &mut texts[at].1;
+            assert_eq!(
+                text.matches(from).count(),
+                1,
+                "{part} must hold {from} once"
+            );
+            *text = text.replacen(from, to, 1);
+        }
+        let mut like = self.like(name, &base);
+        for (part, text) in &texts {
+            like = like.with_part(part, text);
+        }
+        like.written()
+    }
+
     /// The package #61 puts in front of Excel: one sheet, Protection, whose
     /// cells spell their protection each of the ways #61 lists, one cell to a
     /// row of [`PROTECTION_SPELLINGS`].
@@ -494,6 +535,38 @@ pub fn fixture(name: &str) -> PathBuf {
         .join("tests/fixtures")
         .join(name)
 }
+
+/// For [`Workspace::feature_edited`]: the plain formula in `Inputs!E1` become
+/// a legacy array formula over `E1:G1`, with `F1` and `G1` its spill cells.
+/// Its calc chain entry is E1's, as it was.
+pub const ARRAY_OVER_E1_G1: [(&str, &str, &str); 1] = [(
+    SHEET1,
+    r#"<c r="E1"><f>A1*2</f><v>2</v></c>"#,
+    r#"<c r="E1"><f t="array" ref="E1:G1">A1:C1*2</f><v>2</v></c><c r="F1"><v>0</v></c><c r="G1"><v>0</v></c>"#,
+)];
+
+/// For [`Workspace::feature_edited`]: a shared group on the Notes sheet as
+/// well as the one on Inputs, `B1:B3` beside three values, with a plain
+/// formula in `C1` over it, and calc chain entries for all four on the end
+/// of the chain, the first naming sheet 2 and the rest leaning on it.
+pub const GROUPS_ON_TWO_SHEETS: [(&str, &str, &str); 2] = [
+    (
+        SHEET2,
+        "<sheetData>",
+        concat!(
+            r#"<sheetData><row r="1"><c r="A1"><v>1</v></c>"#,
+            r#"<c r="B1"><f t="shared" ref="B1:B3" si="0">A1*2</f><v>2</v></c>"#,
+            r#"<c r="C1"><f>SUM(B1:B3)</f><v>12</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="0"/><v>4</v></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><f t="shared" si="0"/><v>6</v></c></row>"#,
+        ),
+    ),
+    (
+        CALC_CHAIN,
+        "</calcChain>",
+        r#"<c r="B1" i="2"/><c r="B2"/><c r="B3"/><c r="C1"/></calcChain>"#,
+    ),
+];
 
 /// The cells of [`Workspace::protection_spellings`], each with the question
 /// about Excel's reading of protection it settles.

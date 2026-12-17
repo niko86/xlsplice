@@ -293,9 +293,10 @@ pub enum Command {
         /// no header row; a quoted field may hold commas, quotes and line
         /// breaks. Each field is the write of its cell under `--type`, and
         /// an empty field clears its cell, keeping its style; a short row
-        /// is read as padded with empty fields. Every cell the block gives
-        /// a value must already be in the sheet. A block over a formula is
-        /// held to the rules a range clear is. A block sets nothing on the
+        /// is read as padded with empty fields. A cell the block gives a
+        /// value that the sheet does not hold is put in, and its row with it,
+        /// as a single write puts one in. A block over a formula is held to
+        /// the rules a range clear is. A block sets nothing on the
         /// workbook: for full calculation when it is next opened, run
         /// `calc --full-calc-on-load` in the same batch with `apply`.
         #[arg(long, value_name = "PATH", conflicts_with = "value")]

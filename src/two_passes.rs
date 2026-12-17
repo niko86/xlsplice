@@ -9,9 +9,10 @@
 //! clear or a _block_ keeps none of the rows it spans: it is a _sweep_
 //! ([`crate::sweep`]), and what it needs of the sheet, each cell of the range
 //! put through the sweep's rule, each shared formula's members outside it,
-//! and for a block the first cell it gives a value that the sheet does not
-//! hold, is counted as the rows pass, into its [`Census`], a block's file
-//! being read a row at a time beside them. With the sheet data's own
+//! and for a block every cell it gives a value that the sheet does not hold,
+//! each of them an _insertion_, is counted as the rows pass, into its
+//! [`Census`], a block's file being read a row at a time beside them. With
+//! the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
 //! path reads exactly as it reads a whole part, by the tree. So every
@@ -25,13 +26,30 @@
 //! in before the first row above it, or a row appended at the end of the
 //! sheet data, after every row the skeleton left out.
 //!
+//! A row another operation puts in (a single `set` of a cell the sheet does
+//! not hold) is a splice, and a block never splices a row: it puts one in
+//! only where the second pass, reading the part with every splice applied,
+//! meets no row of that number. So where both give values in one row the
+//! sheet does not hold, the second pass meets the row the splice put in and
+//! puts the block's cells into it, as into a row the sheet holds, and the row
+//! goes in once, holding both, in column order, as a batch of single-cell
+//! writes puts it in. Two blocks giving values in one such row put it in
+//! together, a row at a time.
+//!
 //! The second pass copies the part through into the rebuilt package and
 //! applies the moved splices as the bytes pass: [`Spliced`] is the one place
 //! that is done. Where a range is swept, the walker reads what [`Spliced`]
 //! gives, and each cell of the range is written as the sweep's rule leaves
-//! it as it passes ([`swept`]). It decides nothing. It checks that the bytes
-//! each splice replaces are the bytes the first pass saw there, and that the
-//! sweep met the cells the first pass counted, and fails as `internal` where
+//! it as it passes ([`swept`]). A block's insertions are written as the
+//! walker passes the place each goes: a cell into the row it is missing
+//! from as the row closes, a row the part does not hold in front of the
+//! first row of a greater number, and the rows after the last in front of
+//! the sheet data's end tag, opening the element where it is empty. The rows
+//! a block puts in are never kept in the skeleton, so a block of a hundred
+//! thousand new rows holds one at a time. The second pass decides nothing.
+//! It checks that the bytes each splice replaces are the bytes the first
+//! pass saw there, and that the sweep met the cells the first pass counted
+//! and put in the cells it counted as put in, and fails as `internal` where
 //! they are not or where the part ends before a splice was reached; the
 //! package, for its own part, holds the part to the CRC-32 and size the first
 //! pass read it with ([`crate::package::Package::rebuild`]).
@@ -53,15 +71,15 @@ use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
-use roxmltree::Document;
+use roxmltree::{Document, Node};
 
 use crate::error::{Error, Result};
 use crate::package::Through;
 use crate::reference::{Area, Cell};
-use crate::splice::Splice;
+use crate::splice::{self, Splice};
 use crate::sweep::{self, Cells, Census, Rows, Rule};
 use crate::walk::{self, CellElement, Piece, Reading, RowElement, Visit, Walked};
-use crate::worksheet;
+use crate::worksheet::{self, NewCell};
 
 /// Which rows of one worksheet part the first pass keeps, from what the
 /// batch's operations name in it.
@@ -570,7 +588,8 @@ impl Visit for Keeping<'_> {
         let first_above = !std::mem::replace(&mut self.above, waiting).is_empty();
         self.keeping = self.keep.rows.contains(&self.number) || first_above;
         // A block's file is read on to this row, and each row of it bound
-        // for a row the sheet does not hold is a row of cells it does not.
+        // for a row the sheet does not hold is a row of cells it does not,
+        // each given a value counted as put in.
         let number = self.number;
         for ((rows, (area, _)), census) in self
             .rows
@@ -657,9 +676,8 @@ impl Visit for Keeping<'_> {
 }
 
 impl Keeping<'_> {
-    /// The row open has closed: for each block spanning it, the first cell
-    /// its file gives a value that the row does not hold, where none was
-    /// found before.
+    /// The row open has closed: for each block spanning it, every cell its
+    /// file gives a value that the row does not hold, counted as put in.
     fn missing_in_row(&mut self) {
         let number = self.number;
         for (which, (rows, (area, _))) in self.rows.iter().zip(&self.keep.ranges).enumerate() {
@@ -728,13 +746,16 @@ fn within<'b>(bytes: &'b [u8], from: u64, cell: &Range<u64>) -> Result<&'b str> 
 /// holding cells of a range when it closes, each of them replaced, as it
 /// goes out, by the text the sweep's rule leaves it with ([`sweep::ruled_row`],
 /// the function the first pass counted by), a block's file being read on to
-/// the row as it closes. So what is held is a row and
-/// what the walker has read ahead. Once every cell the first pass counted
-/// has passed, nothing more is held.
+/// each row as it opens. A row a block gives a value at a cell it does not
+/// hold is written whole with the cell put in ([`sweep::inserted_into_row`]),
+/// and the rows a block puts in go out as the place each goes passes. So
+/// what is held is a row and what the walker has read ahead. Once every cell
+/// the first pass counted has passed, and every cell it counted as put in
+/// has gone out, nothing more is held.
 ///
 /// Each range carries what the first pass counted of it. A range meeting
-/// other cells, or the rule answering otherwise, is a part that is not the
-/// one the first pass read, and fails.
+/// other cells, putting in other cells, or the rule answering otherwise, is
+/// a part that is not the one the first pass read, and fails.
 pub fn swept(part: impl Read, ranges: &[Cells], out: &mut Out) -> Result<()> {
     let rows = ranges
         .iter()
@@ -748,6 +769,7 @@ pub fn swept(part: impl Read, ranges: &[Cells], out: &mut Out) -> Result<()> {
         out,
         failed: None,
     });
+    let inserting: usize = ranges.iter().map(|cells| cells.counted.inserted).sum();
     let mut sweeper = Sweeper {
         ranges,
         rows,
@@ -758,8 +780,10 @@ pub fn swept(part: impl Read, ranges: &[Cells], out: &mut Out) -> Result<()> {
         row: Vec::new(),
         met: vec![Default::default(); ranges.len()],
         waiting: ranges.iter().map(|cells| cells.counted.held).sum(),
+        inserting,
+        keeps: inserting > 0,
     };
-    if sweeper.waiting == 0 {
+    if sweeper.waiting == 0 && sweeper.inserting == 0 {
         pending.borrow_mut().holding = false;
     }
     let walked = walk::walk(
@@ -911,6 +935,13 @@ struct Sweeper<'r, 's, 'o> {
     met: Vec<sweep::Counted>,
     /// How many of the cells the first pass counted have not yet passed.
     waiting: usize,
+    /// How many of the cells the first pass counted as put in have not yet
+    /// been written.
+    inserting: usize,
+    /// Whether the sheet data's own tags are wanted as they pass: so where a
+    /// block puts cells in, since the rows it puts in after the sheet's last
+    /// go in front of its end tag, or into it where it is empty.
+    keeps: bool,
 }
 
 impl Sweeper<'_, '_, '_> {
@@ -926,14 +957,7 @@ impl Sweeper<'_, '_, '_> {
     /// The row that has just closed, over `range`, written out with its
     /// cells inside a range swept.
     fn row_swept(&mut self, range: Range<u64>) -> Result<()> {
-        let io = |err: io::Error| Error::internal(err.to_string());
         let mut pending = self.pending.borrow_mut();
-        let number = self.number;
-        for (which, _, _) in &self.row {
-            if let Some(rows) = &mut self.rows[*which] {
-                rows.to(number, |_, _| {})?;
-            }
-        }
         let cells = self
             .row
             .iter()
@@ -959,7 +983,184 @@ impl Sweeper<'_, '_, '_> {
         pending.send(range.end).map_err(io)?;
         self.waiting = self.waiting.saturating_sub(self.row.len());
         self.row.clear();
-        if self.waiting == 0 {
+        drop(pending);
+        self.settled()
+    }
+
+    /// The row that has just closed, over `range`, written out with its
+    /// cells inside a range swept and the cells `missing` put in, each with
+    /// the range it is of and what goes in it: a row the sheet holds that a
+    /// block gives a value at a cell it does not hold. The row is written by
+    /// [`sweep::inserted_into_row`], which puts a cell in as a single cell's
+    /// write does.
+    fn row_inserted(
+        &mut self,
+        range: Range<u64>,
+        missing: Vec<(usize, Cell, worksheet::Written)>,
+    ) -> Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        let row = pending.text(&range).map_err(io)?.to_owned();
+        let cells = self
+            .row
+            .iter()
+            .map(|(which, at, cell)| {
+                let start = usize::try_from(cell.start - range.start)
+                    .map_err(|err| Error::internal(err.to_string()))?;
+                Ok((*at, start, written(&self.rows[*which], *at)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let putting: Vec<(Cell, Option<u32>, worksheet::Written)> = missing
+            .iter()
+            .map(|(which, at, written)| {
+                let cells = &self.ranges[*which];
+                (
+                    *at,
+                    cells.insertions.column(cells.area, at.column()),
+                    written.clone(),
+                )
+            })
+            .collect();
+        let (ruled, left) = sweep::inserted_into_row(&self.root, &row, &cells, &putting)?;
+        for ((which, _, _), ruled) in self.row.iter().zip(&ruled) {
+            self.met[*which].add(ruled);
+        }
+        for (which, _, _) in &missing {
+            self.met[*which].inserted += 1;
+        }
+        pending.send(range.start).map_err(io)?;
+        (pending.out)(left.as_bytes()).map_err(io)?;
+        pending.skip(range.end).map_err(io)?;
+        self.waiting = self.waiting.saturating_sub(self.row.len());
+        self.inserting = self.inserting.saturating_sub(missing.len());
+        self.row.clear();
+        drop(pending);
+        self.settled()
+    }
+
+    /// Each cell of the row open, sheet row `number`, that a block gives a
+    /// value and the row does not hold, in column order within each block,
+    /// with the block it is of and what goes in it.
+    fn missing(&self) -> Result<Vec<(usize, Cell, worksheet::Written)>> {
+        let mut missing = Vec::new();
+        for (which, rows) in self.rows.iter().enumerate() {
+            let Some(rows) = rows else { continue };
+            let mut held: Vec<u32> = self
+                .row
+                .iter()
+                .filter(|(range, _, _)| *range == which)
+                .map(|(_, at, _)| at.column())
+                .collect();
+            held.sort_unstable();
+            let found = rows.missing(self.number, |cell| {
+                held.binary_search(&cell.column()).is_ok()
+            })?;
+            missing.extend(found.into_iter().map(|(at, written)| (which, at, written)));
+        }
+        Ok(missing)
+    }
+
+    /// Every row of a block's file bound for a sheet row before `until`, or
+    /// every one left where there is no `until`, written out as a row put
+    /// in, where it gives a cell a value: the rows the part does not hold,
+    /// put in front of the row the walk has come to, or in front of the
+    /// sheet data's end. The rows of every block are put in together, in
+    /// row order, so that two blocks giving values in one row the sheet does
+    /// not hold put it in once, holding the cells of both, as a batch of
+    /// single-cell writes does.
+    fn rows_before(&mut self, until: Option<u32>) -> Result<()> {
+        loop {
+            let next = self.rows.iter().flatten().filter_map(Rows::unread).min();
+            let Some(row) = next.filter(|row| until.is_none_or(|until| *row < until)) else {
+                return Ok(());
+            };
+            let mut cells = Vec::new();
+            let mut prefix = "";
+            for (which, rows) in self.rows.iter_mut().enumerate() {
+                let Some(rows) = rows.as_mut().filter(|rows| rows.unread() == Some(row)) else {
+                    continue;
+                };
+                rows.to(row, |_, _| {})?;
+                let range = &self.ranges[which];
+                for (at, written) in rows.missing(row, |_| false)? {
+                    let column = range.insertions.column(range.area, at.column());
+                    cells.push(NewCell {
+                        at,
+                        style: worksheet::style_of_an_absent_cell(None, column),
+                        written,
+                    });
+                    self.met[which].inserted += 1;
+                    prefix = &range.insertions.prefix;
+                }
+            }
+            if !cells.is_empty() {
+                let element = worksheet::row_element(row, &cells, prefix);
+                let mut pending = self.pending.borrow_mut();
+                (pending.out)(element.as_bytes()).map_err(io)?;
+                self.inserting = self.inserting.saturating_sub(cells.len());
+            }
+        }
+    }
+
+    /// Read each block's file on to sheet row `number`, the row that has
+    /// just opened, every row before it having been put in.
+    fn read_to(&mut self, number: u32) -> Result<()> {
+        for (rows, cells) in self.rows.iter_mut().zip(self.ranges) {
+            let Some(rows) = rows.as_mut().filter(|_| spans(cells.area, number)) else {
+                continue;
+            };
+            let mut passed = false;
+            rows.to(number, |_, _| passed = true)?;
+            if passed {
+                return Err(Error::internal(format!(
+                    "rows of a block before row {number} were left to be put in"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The sheet data's own tag, `bytes`, over `range`: the rows a block
+    /// puts in after the sheet's last go in front of its end tag, and into
+    /// an empty one, opened as a single cell's write opens it
+    /// ([`splice::appending`]).
+    fn sheet_data(&mut self, range: Range<u64>, bytes: &[u8]) -> Result<()> {
+        if bytes.starts_with(b"</") {
+            self.pending.borrow_mut().send(range.start).map_err(io)?;
+            self.rows_before(None)?;
+        } else if bytes.ends_with(b"/>") {
+            let tag = std::str::from_utf8(bytes)
+                .map_err(|_| Error::internal("a sheet data element is not text".to_owned()))?;
+            let text = sweep::under_root(&self.root, tag)?;
+            let document = worksheet::parsed(&text)?;
+            let data = document
+                .root_element()
+                .children()
+                .find(Node::is_element)
+                .ok_or_else(|| Error::internal("a sheet data element read as none".to_owned()))?;
+            let around = splice::appending(data, &text)?;
+            let at = |offset: usize| range.start + (offset - self.root.len()) as u64;
+            let (start, end) = (at(around.range.start), at(around.range.end));
+            {
+                let mut pending = self.pending.borrow_mut();
+                pending.send(start).map_err(io)?;
+                (pending.out)(around.before.as_bytes()).map_err(io)?;
+            }
+            self.rows_before(None)?;
+            let mut pending = self.pending.borrow_mut();
+            (pending.out)(around.after.as_bytes()).map_err(io)?;
+            pending.skip(end).map_err(io)?;
+        }
+        self.settled()
+    }
+
+    /// Once every cell the first pass counted has passed and every cell it
+    /// counted as put in has been written, nothing more is held.
+    fn settled(&self) -> Result<()> {
+        if self.waiting > 0 || self.inserting > 0 {
+            return Ok(());
+        }
+        let mut pending = self.pending.borrow_mut();
+        if pending.holding {
             pending.holding = false;
             pending.send_all().map_err(io)?;
         }
@@ -967,9 +1168,27 @@ impl Sweeper<'_, '_, '_> {
     }
 }
 
+/// A failure to send what the second pass writes, as the internal failure
+/// it is.
+fn io(err: io::Error) -> Error {
+    Error::internal(err.to_string())
+}
+
 impl Visit for Sweeper<'_, '_, '_> {
     fn wants_cells(&self) -> bool {
-        self.waiting > 0
+        self.waiting > 0 || self.inserting > 0
+    }
+
+    fn keeps(&self) -> bool {
+        self.keeps
+    }
+
+    fn kept(&mut self, piece: Piece, range: Range<u64>, bytes: &[u8]) -> Result<()> {
+        if piece != Piece::SheetData {
+            return Ok(());
+        }
+        let put = self.sheet_data(range, bytes);
+        self.stopping(put)
     }
 
     fn root(&mut self, tag: &[u8]) -> Result<()> {
@@ -983,12 +1202,14 @@ impl Visit for Sweeper<'_, '_, '_> {
         self.number = self.stopping(number)?;
         self.column = 0;
         self.row.clear();
-        let sent = self
-            .pending
-            .borrow_mut()
-            .send(row.start)
-            .map_err(|err| Error::internal(err.to_string()));
-        self.stopping(sent)
+        let sent = self.pending.borrow_mut().send(row.start).map_err(io);
+        self.stopping(sent)?;
+        let number = self.number;
+        let put = self
+            .rows_before(Some(number))
+            .and_then(|()| self.read_to(number))
+            .and_then(|()| self.settled());
+        self.stopping(put)
     }
 
     fn cell(&mut self, cell: &mut CellElement) -> Result<()> {
@@ -1002,10 +1223,13 @@ impl Visit for Sweeper<'_, '_, '_> {
     }
 
     fn row_end(&mut self, range: Range<u64>) -> Result<()> {
-        if self.row.is_empty() {
-            return Ok(());
-        }
-        let swept = self.row_swept(range);
+        let missing = self.missing();
+        let missing = self.stopping(missing)?;
+        let swept = match (self.row.is_empty(), missing.is_empty()) {
+            (true, true) => return Ok(()),
+            (_, true) => self.row_swept(range),
+            (_, false) => self.row_inserted(range, missing),
+        };
         self.stopping(swept)
     }
 }
@@ -1243,6 +1467,7 @@ mod tests {
                 area,
                 rule: Rule::Clear,
                 counted,
+                insertions: Default::default(),
             };
             swept(part.as_bytes(), &[cells], &mut |bytes| {
                 out.extend_from_slice(bytes);
@@ -1257,7 +1482,8 @@ mod tests {
                 held: 2,
                 cells: 2,
                 values: 0,
-                formulas: 0
+                formulas: 0,
+                inserted: 0
             }
         );
         assert_eq!(
@@ -1267,6 +1493,71 @@ mod tests {
         );
         let other = PART.replace(r#"<c r="A6"><v>6</v></c>"#, r#"<c r="A6"/>"#);
         let err = sweep(&other).expect_err("A6 is already empty in this part");
+        assert_eq!(err.code(), ErrorCode::Internal, "{err}");
+    }
+
+    /// The second pass puts in the cells and rows a block gives values the
+    /// sheet does not hold as the first pass counted them, each where it
+    /// goes: a cell into row 4, row 5 between rows 4 and 6, and row 10 after
+    /// the last, the empty fields over A6 and A9 clearing them. A part in
+    /// which it meets other cells, here B4 already held, is not the part
+    /// that was counted, and fails.
+    #[test]
+    fn a_block_puts_in_what_was_counted_or_nothing_at_all() {
+        let csv = std::env::temp_dir().join(format!(
+            "xlsplice-two-passes-{}-insertions.csv",
+            std::process::id()
+        ));
+        std::fs::write(&csv, "4,40\n5\n\n\n\n\n10\n").expect("the test writes its CSV");
+        let area = Area::parse("A4:B10").expect("an area");
+        let rule = Rule::Block(sweep::Fields {
+            csv: csv.clone(),
+            write_type: crate::batch::WriteType::Number,
+            dates: Default::default(),
+        });
+        let mut keep = Keep::default();
+        keep.range(area, rule.clone());
+        let counted = kept(&keep)
+            .census(area)
+            .expect("the range was counted")
+            .counted;
+        let sweep = |part: &str| {
+            let mut out = Vec::new();
+            let cells = Cells {
+                area,
+                rule: rule.clone(),
+                counted,
+                insertions: Default::default(),
+            };
+            swept(part.as_bytes(), &[cells], &mut |bytes| {
+                out.extend_from_slice(bytes);
+                Ok(())
+            })
+            .map(|()| String::from_utf8(out).expect("text"))
+        };
+
+        let written = sweep(PART);
+        let other = sweep(&PART.replace(
+            r#"<c r="A4"><v>4</v></c>"#,
+            r#"<c r="A4"><v>4</v></c><c r="B4"/>"#,
+        ));
+        std::fs::remove_file(csv).expect("the CSV goes");
+
+        assert_eq!(counted.inserted, 3, "{counted:?}");
+        assert_eq!(
+            written.expect("the part is the one counted"),
+            PART.replace(
+                r#"<c r="A4"><v>4</v></c></row>"#,
+                r#"<c r="A4"><v>4</v></c><c r="B4"><v>40</v></c></row><row r="5"><c r="A5"><v>5</v></c></row>"#,
+            )
+            .replace(r#"<c r="A6"><v>6</v></c>"#, r#"<c r="A6"/>"#)
+            .replace(r#"<c r="A9"><v>9</v></c>"#, r#"<c r="A9"/>"#)
+            .replace(
+                "</row></sheetData>",
+                r#"</row><row r="10"><c r="A10"><v>10</v></c></row></sheetData>"#
+            )
+        );
+        let err = other.expect_err("B4 is already held in this part");
         assert_eq!(err.code(), ErrorCode::Internal, "{err}");
     }
 

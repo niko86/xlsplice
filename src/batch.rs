@@ -451,7 +451,7 @@ impl Operation {
                 Ok(Asked {
                     parts,
                     at: Some(at),
-                    into_a_new_row: wrote.into_a_new_row,
+                    into_new_rows: wrote.into_new_rows,
                     cleared: None,
                     block: None,
                 })
@@ -686,15 +686,15 @@ impl PartEdit {
 
     /// Whether this edit changes a byte of the part whose text, or whose
     /// skeleton's, is `xml`: a splice landing on other bytes than are there,
-    /// or a sweep of cells the first pass found it empties. A sweep of the
-    /// calc chain is not counted here; the clear that took the formulas out
-    /// changed their cells.
+    /// or a sweep of cells the first pass found it changes or puts cells in.
+    /// A sweep of the calc chain is not counted here; the clear that took
+    /// the formulas out changed their cells.
     pub(crate) fn changes(&self, xml: &str) -> bool {
         self.splices().iter().any(|splice| splice.changes(xml))
             || self
                 .sweeps()
                 .iter()
-                .any(|sweep| matches!(sweep, Sweep::Cells(cells) if cells.counted.cells > 0))
+                .any(|sweep| matches!(sweep, Sweep::Cells(cells) if cells.counted.changes()))
     }
 }
 
@@ -712,14 +712,16 @@ pub struct Asked {
     pub at: Option<Resolution>,
     /// What each part is to have done to it, named by part path.
     pub parts: Vec<(String, PartEdit)>,
-    /// The cell this operation puts into a row the sheet does not hold, where
-    /// it does that; the part is the one [`Asked::at`] names.
+    /// The cells this operation puts into rows the sheet does not hold,
+    /// where it does that; the part is the one [`Asked::at`] names. A single
+    /// cell's write puts in one at most; a _block_ on a part the tree reads
+    /// puts in every cell it gives a value in a row the part does not hold.
     ///
-    /// The operation answers with the cell rather than with a splice, because
-    /// how many cells the new row holds is a question about the part: two
+    /// The operation answers with the cells rather than with splices, because
+    /// how many cells a new row holds is a question about the part: two
     /// operations writing cells of one absent row cannot see each other over
     /// one snapshot, so the batch puts the row in once, holding both.
-    pub into_a_new_row: Option<NewCell>,
+    pub into_new_rows: Vec<NewCell>,
     /// What a range clear came to, for its report; `None` for every other
     /// operation, which reports no counts.
     pub cleared: Option<Cleared>,
@@ -1639,7 +1641,10 @@ fn add_the_new_properties<R: Read + Seek>(
 fn put_the_new_rows_in<R: Read + Seek>(opened: &mut Opened<R>, wanted: &mut Wanted) -> Result<()> {
     let mut by_row: BTreeMap<(String, u32), Vec<(usize, NewCell)>> = BTreeMap::new();
     for (index, edits) in wanted.asked().iter().enumerate() {
-        if let (Some(at), Some(cell)) = (edits.at.as_ref(), edits.into_a_new_row.as_ref()) {
+        let Some(at) = edits.at.as_ref() else {
+            continue;
+        };
+        for cell in &edits.into_new_rows {
             by_row
                 .entry((at.part.clone(), cell.at.row()))
                 .or_default()
@@ -1713,28 +1718,33 @@ fn splices_of(xml: &str, at: &Resolution, written: &Written, licensed: bool) -> 
         // would put the row in.
         Located::InSheetData(_) => {
             return Ok(Wrote {
-                into_a_new_row: Some(NewCell {
+                into_new_rows: vec![NewCell {
                     at: cell,
                     style: sheet.style_of_an_absent_cell(cell)?,
                     written: written.clone(),
-                }),
+                }],
                 ..Wrote::default()
             });
         }
-        Located::Nowhere => {
-            return Err(Error::not_found(format!(
-                "no cell {} to write to: sheet '{}' has no sheet data element, so it holds \
-                 no rows and there is nowhere to put one. A worksheet part without one is \
-                 not a sheet Excel wrote.",
-                at.address, at.address.sheet
-            )));
-        }
+        Located::Nowhere => return Err(nowhere_to_put(&at.address)),
     };
     Ok(Wrote {
         replaced: formula_to_replace(node, at, licensed)?,
         splices: value_splices(node, xml, written)?,
-        into_a_new_row: None,
+        into_new_rows: Vec::new(),
     })
+}
+
+/// The refusal of a write giving a value to the cell `address` names, in a
+/// sheet whose part has no sheet data element: no row to put it in, and
+/// nowhere to put one. A single cell's write and a block refuse alike.
+pub(crate) fn nowhere_to_put(address: &Address) -> Error {
+    Error::not_found(format!(
+        "no cell {address} to write to: sheet '{}' has no sheet data element, so it holds \
+         no rows and there is nowhere to put one. A worksheet part without one is not a \
+         sheet Excel wrote.",
+        address.sheet
+    ))
 }
 
 /// What a write to one cell came to.
@@ -1746,8 +1756,9 @@ struct Wrote {
     /// chain entry goes too.
     replaced: bool,
     /// The cell to go into a row the sheet does not hold, where the row has
-    /// to be put in. The batch puts it in; see [`put_the_new_rows_in`].
-    into_a_new_row: Option<NewCell>,
+    /// to be put in, as the one cell of [`Asked::into_new_rows`]. The batch
+    /// puts it in; see [`put_the_new_rows_in`].
+    into_new_rows: Vec<NewCell>,
 }
 
 /// The edit that makes the workbook say whether it recalculates fully on
@@ -1763,7 +1774,7 @@ fn calculated<R: Read + Seek>(full_calc_on_load: bool, opened: &mut Opened<R>) -
     Ok(Asked {
         at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
-        into_a_new_row: None,
+        into_new_rows: Vec::new(),
         cleared: None,
         block: None,
     })
@@ -1790,7 +1801,7 @@ fn property_written<R: Read + Seek>(
         Some(splices) => Asked {
             at: None,
             parts: vec![(part, PartEdit::Splice(splices))],
-            into_a_new_row: None,
+            into_new_rows: Vec::new(),
             cleared: None,
             block: None,
         },
@@ -1811,7 +1822,7 @@ fn property_withdrawn<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Res
     Ok(Asked {
         at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
-        into_a_new_row: None,
+        into_new_rows: Vec::new(),
         cleared: None,
         block: None,
     })
@@ -1822,7 +1833,7 @@ fn nothing_asked() -> Asked {
     Asked {
         at: None,
         parts: Vec::new(),
-        into_a_new_row: None,
+        into_new_rows: Vec::new(),
         cleared: None,
         block: None,
     }
@@ -2227,14 +2238,14 @@ mod tests {
                     "xl/worksheets/sheet1.xml".to_owned(),
                     PartEdit::Splice(vec![splice()]),
                 )],
-                into_a_new_row: None,
+                into_new_rows: Vec::new(),
                 cleared: None,
                 block: None,
             },
             Asked {
                 at: None,
                 parts: vec![("xl/workbook.xml".to_owned(), PartEdit::Splice(Vec::new()))],
-                into_a_new_row: None,
+                into_new_rows: Vec::new(),
                 cleared: None,
                 block: None,
             },
@@ -2369,7 +2380,7 @@ mod tests {
         Asked {
             at: None,
             parts: vec![(part.to_owned(), edit)],
-            into_a_new_row: None,
+            into_new_rows: Vec::new(),
             cleared: None,
             block: None,
         }
@@ -2761,29 +2772,104 @@ mod tests {
         );
     }
 
-    /// A block giving a value to a cell the sheet does not hold is refused,
-    /// naming the first in row order, by both passes and by the tree alike:
-    /// a row the sheet does not hold, and a cell missing from a row it does.
+    /// The package `batch` makes of the test package with `parts` put in,
+    /// written by `write_path`, and its worksheet part's text.
+    fn rebuilt(parts: &[(&str, &str)], batch: &Batch, write_path: WritePath) -> (Vec<u8>, String) {
+        let mut opened = opened(parts);
+        let (_, applied) = decided(&mut opened, batch, write_path).expect("the batch is decided");
+        let mut out = std::io::Cursor::new(Vec::new());
+        opened
+            .package
+            .rebuild(&applied.content, &mut out)
+            .expect("the package is written");
+        let bytes = out.into_inner();
+        let sheet = crate::package::Package::of(bytes.clone())
+            .and_then(|mut package| package.read_part_text(SHEET_PART).map(str::to_owned))
+            .expect("the sheet reads");
+        (bytes, sheet)
+    }
+
+    /// A block giving values to cells the sheet does not hold puts them in,
+    /// by both passes and by the tree alike, byte for byte: a row between
+    /// two the sheet holds, a cell missing from a row it holds, a row after
+    /// its last, and a row another operation of the batch puts a cell into,
+    /// which goes in once, holding both.
     #[test]
-    fn a_block_reaching_a_cell_the_sheet_does_not_hold_is_refused_on_either_path() {
-        for (label, csv, missing) in [
-            ("row", "1\n2\n", "Inputs!A2"),
-            ("cell", "1\n\n\n4,5\n", "Inputs!B4"),
-            ("after", "1\n\n\n4\n5\n", "Inputs!A5"),
+    fn a_block_puts_cells_and_rows_in_alike_on_either_path() {
+        for (label, target, csv, other, expected) in [
+            (
+                "row",
+                "Inputs!A1",
+                "1\n2\n",
+                None,
+                r#"</row><row r="2"><c r="A2"><v>2</v></c></row><row r="4">"#,
+            ),
+            (
+                "cell",
+                "Inputs!A1",
+                "1\n\n\n4,5\n",
+                None,
+                r#"<row r="4"><c r="A4"><v>4</v></c><c r="B4"><v>5</v></c></row>"#,
+            ),
+            (
+                "after",
+                "Inputs!A1",
+                "1\n\n\n4\n5\n",
+                None,
+                r#"</row><row r="5"><c r="A5"><v>5</v></c></row></sheetData>"#,
+            ),
+            (
+                "shared",
+                "Inputs!A2",
+                "1\n2\n",
+                Some("Inputs!C2"),
+                concat!(
+                    r#"</row><row r="2"><c r="A2"><v>1</v></c><c r="C2"><v>9</v></c></row>"#,
+                    r#"<row r="3"><c r="A3"><v>2</v></c></row><row r="4">"#
+                ),
+            ),
         ] {
-            let (batch, path) = block_of(label, "Inputs!A1", csv);
-            for write_path in [WritePath::TwoPasses, WritePath::Tree] {
-                let Err(err) = decided(&mut opened(&[]), &batch, write_path) else {
-                    panic!("{label}: a block reaching {missing} is refused");
-                };
-                assert_eq!(err.code(), ErrorCode::NotFound, "{label}: {err}");
-                assert!(
-                    err.message().contains(&format!("no cell {missing} ")),
-                    "{label} {write_path:?}: {err}"
-                );
+            let (mut batch, path) = block_of(label, target, csv);
+            if let Some(other) = other {
+                batch
+                    .operations
+                    .insert(0, writing(other, WriteType::Number, "9"));
             }
+
+            let (two_passes, sheet) = rebuilt(&[], &batch, WritePath::TwoPasses);
+            let (tree, _) = rebuilt(&[], &batch, WritePath::Tree);
             std::fs::remove_file(path).expect("the CSV goes");
+
+            assert!(two_passes == tree, "{label}: the two write the same bytes");
+            assert!(sheet.contains(expected), "{label}: {sheet}");
         }
+    }
+
+    /// A row the sheet holds written self-closing, as Excel writes a row
+    /// holding no cell that carries a format of its own, is opened once to
+    /// take the cells a block puts in, which take the row's custom format,
+    /// by both passes and by the tree alike.
+    #[test]
+    fn a_self_closing_row_is_opened_once_to_take_the_cells_a_block_puts_in() {
+        let sheet = concat!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetData><row r="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="2" s="3" customFormat="1" /></sheetData></worksheet>"#
+        );
+        let (batch, path) = block_of("self-closing", "Inputs!B2", "5,6\n");
+
+        let (two_passes, written) = rebuilt(&[(SHEET_PART, sheet)], &batch, WritePath::TwoPasses);
+        let (tree, _) = rebuilt(&[(SHEET_PART, sheet)], &batch, WritePath::Tree);
+        std::fs::remove_file(path).expect("the CSV goes");
+
+        assert!(two_passes == tree, "the two write the same bytes");
+        assert!(
+            written.contains(concat!(
+                r#"<row r="2" s="3" customFormat="1"><c r="B2" s="3"><v>5</v></c>"#,
+                r#"<c r="C2" s="3"><v>6</v></c></row>"#
+            )),
+            "{written}"
+        );
     }
 
     /// A part the walker hands back to the tree is read by the tree, as
@@ -2940,11 +3026,11 @@ mod tests {
                 part: SHEET_PART.to_owned(),
             }),
             parts: Vec::new(),
-            into_a_new_row: Some(NewCell {
+            into_new_rows: vec![NewCell {
                 at: cell,
                 style: None,
                 written: Written::text(&cell.a1()),
-            }),
+            }],
             cleared: None,
             block: None,
         }

@@ -434,17 +434,20 @@ impl<'a, 'input> Worksheet<'a, 'input> {
     /// the column gives its style; failing both, the cell carries none and
     /// takes the default format, as every cell declaring no style does.
     pub fn style_of_an_absent_cell(&self, at: Cell) -> Result<Option<u32>> {
-        if let Some(row) = self.row(at.row())?
-            && truthy(row.attribute("customFormat"))
-            && let Some(style) = number(row.attribute("s"))
-        {
-            return Ok(Some(style));
-        }
-        Ok(self.column_style(at.column()))
+        Ok(style_of_an_absent_cell(
+            self.row(at.row())?,
+            self.column_style(at.column()),
+        ))
+    }
+
+    /// The sheet data element, where the part has one: what a row put in
+    /// goes into.
+    pub fn sheet_data(&self) -> Option<Node<'a, 'input>> {
+        self.data
     }
 
     /// The style the column definitions give `column`, if any covers it.
-    fn column_style(&self, column: u32) -> Option<u32> {
+    pub fn column_style(&self, column: u32) -> Option<u32> {
         let cols = self.cols?;
         children(cols, "col")
             .find(|col| {
@@ -586,6 +589,20 @@ pub(crate) fn truthy(attribute: Option<&str>) -> bool {
     matches!(attribute, Some("1" | "true"))
 }
 
+/// The style Excel would give a cell the part does not hold, in the row
+/// element `row`, where the part holds its row, under a column the column
+/// definitions give `column`: the row's, where it declares a custom format,
+/// else the column's, else none. The rule [`Worksheet::style_of_an_absent_cell`]
+/// answers by, and the one a cell a _block_ puts in is styled by as the part
+/// streams, which knows the row and its column definitions without a tree of
+/// the part.
+pub fn style_of_an_absent_cell(row: Option<Node>, column: Option<u32>) -> Option<u32> {
+    match row {
+        Some(row) if truthy(row.attribute("customFormat")) => number(row.attribute("s")).or(column),
+        _ => column,
+    }
+}
+
 /// The element for a cell the part does not hold, written the way Excel
 /// writes one: `r`, then `s`, then `t`, which is the order the schema gives
 /// its attributes.
@@ -628,6 +645,31 @@ pub fn cell_inserted(
     Ok(splice.ordered(at.column()))
 }
 
+/// The splices that put `cells` into `row`, each where [`cell_inserted`]
+/// puts it alone: what a _block_ puts into a row the sheet holds.
+///
+/// Into a row holding no element every cell goes where its first child would,
+/// and a row written self-closing, as Excel writes one holding no cell that
+/// carries a format of its own, is opened to take its first child. One
+/// splice a cell would open it once for each and overlap, so the cells of
+/// such a row go in as one splice, in column order, which is what the cells
+/// put in one at a time in column order come to.
+///
+/// `source` must be the text the row's document was parsed from.
+pub fn cells_inserted(row: Node, source: &str, cells: &[NewCell]) -> Result<Vec<Splice>> {
+    if row.children().any(|child| child.is_element()) {
+        return cells
+            .iter()
+            .map(|cell| cell_inserted(row, source, cell.at, cell.style, &cell.written))
+            .collect();
+    }
+    let written = cell_elements(cells, Element::of(row, source)?.prefix());
+    Ok(match written.is_empty() {
+        true => Vec::new(),
+        false => vec![appended(row, source, &written)?],
+    })
+}
+
 /// A cell to go into a row that is being put into the sheet.
 ///
 /// A cell going into a row that is already there is spliced straight in by
@@ -662,14 +704,7 @@ pub struct NewCell {
 pub fn row_inserted(xml: &str, row: u32, cells: &[NewCell]) -> Result<Splice> {
     let document = parsed(xml)?;
     let data = Worksheet::of(&document)?.where_a_row_goes(row)?;
-    let prefix = Element::of(data, xml)?.prefix();
-    let mut ordered: Vec<&NewCell> = cells.iter().collect();
-    ordered.sort_by_key(|cell| cell.at.column());
-    let mut written = String::new();
-    for cell in ordered {
-        written.push_str(&cell_element(cell.at, cell.style, &cell.written, prefix));
-    }
-    let element = format!(r#"<{prefix}row r="{row}">{written}</{prefix}row>"#);
+    let element = row_element(row, cells, Element::of(data, xml)?.prefix());
     let splice = match first_row_after(data, row)? {
         Some(next) => inserted_before(next, xml, &element),
         None => appended(data, xml, &element)?,
@@ -677,6 +712,29 @@ pub fn row_inserted(xml: &str, row: u32, cells: &[NewCell]) -> Result<Splice> {
     // Two rows put into one sheet go in at the same byte where both follow
     // the same row, so they order themselves by number.
     Ok(splice.ordered(row))
+}
+
+/// The element of a row numbered `row` and holding `cells`, being put into
+/// sheet data written with the namespace prefix `prefix`: its cells in column
+/// order whatever order they are given in, which is the order a row has to
+/// read in, and its number and nothing else on it (see [`row_inserted`]).
+pub fn row_element(row: u32, cells: &[NewCell], prefix: &str) -> String {
+    format!(
+        r#"<{prefix}row r="{row}">{}</{prefix}row>"#,
+        cell_elements(cells, prefix)
+    )
+}
+
+/// The elements of `cells`, in column order whatever order they are given
+/// in, written with the namespace prefix `prefix`.
+fn cell_elements(cells: &[NewCell], prefix: &str) -> String {
+    let mut ordered: Vec<&NewCell> = cells.iter().collect();
+    ordered.sort_by_key(|cell| cell.at.column());
+    let mut written = String::new();
+    for cell in ordered {
+        written.push_str(&cell_element(cell.at, cell.style, &cell.written, prefix));
+    }
+    written
 }
 
 /// The first cell of `row` in a column greater than `wanted`'s, which is the

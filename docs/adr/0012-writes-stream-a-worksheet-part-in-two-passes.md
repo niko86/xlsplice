@@ -57,3 +57,11 @@ the one other part that grows with the cells, is streamed the same way.
   parse of each row the range holds a cell in, is about a tenth of it, an
   estimate from dry runs clearing one to four columns of 875,000 rows: about
   1.2 µs a row and 0.35 µs a cell in each pass.
+- A _block_ puts in the cells and rows the sheet does not hold as the second
+  pass passes the place each goes, and never keeps them in the skeleton, so a
+  block of new rows is held a row at a time (#122). Measured 2026-12-17 on the
+  same Apple M5 by the ignored test
+  `a_block_of_100_000_rows_of_80_numbers_into_rows_the_sheet_does_not_hold_peaks_under_200_mb`
+  in `tests/two_passes.rs`, run in release: a block of 100,000 rows of 80
+  numbers from a CSV file, written below a sheet of ten rows, every row of it
+  put in, took 4.6 s for the whole command and peaked at 52.1 MB resident.

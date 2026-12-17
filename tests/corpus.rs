@@ -31,10 +31,13 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use support::container::{SHEET1, SHEET2, SHEET3, assert_nothing_outside, compare};
+use support::container::{
+    SHEET1, SHEET2, SHEET3, assert_nothing_outside, assert_same_bytes, assert_same_parts, compare,
+};
 use support::corpus::{self, Case};
 use support::workspace::Workspace;
-use xlsplice::batch::Report;
+use xlsplice::batch::{self, Batch, Destination, Operation, Report};
+use xlsplice::reference::{Cell, MAX_COLUMN, MAX_ROW};
 
 /// The fixtures run everywhere, corpus or no corpus, which is what says the
 /// machinery here still works on a machine that has never seen a template.
@@ -66,6 +69,112 @@ fn the_fixed_operation_set_holds_the_guarantee_over_every_corpus_package() {
         "the corpus: {} package(s) held the guarantee",
         packages.len()
     );
+}
+
+/// A range clear is the single-cell clear of every cell in it (ADR-0011),
+/// held over every fixture.
+#[test]
+fn a_range_clear_is_its_cells_cleared_one_at_a_time_over_every_fixture() {
+    for name in [
+        "plain.xlsx",
+        "macros.xlsm",
+        "feature.xlsx",
+        "dated-row.xlsx",
+    ] {
+        clears_as_its_cells(&support::workspace::fixture(name));
+    }
+}
+
+/// The same, over the real templates, with what came of each counted.
+#[test]
+fn a_range_clear_is_its_cells_cleared_one_at_a_time_over_every_corpus_package() {
+    let Some(packages) = corpus::packages() else {
+        return;
+    };
+
+    let mut came_to = [0; 3];
+    for package in &packages {
+        came_to[clears_as_its_cells(package) as usize] += 1;
+    }
+    eprintln!(
+        "the corpus: {} range clear(s) came to their cells cleared one at a time, {} were \
+         refused as one of their cells was, and {} package(s) held no cell to start from",
+        came_to[RangeClear::Matched as usize],
+        came_to[RangeClear::RefusedAlike as usize],
+        came_to[RangeClear::Nowhere as usize]
+    );
+}
+
+/// What came of putting a range clear beside its cells cleared one at a time.
+#[derive(Clone, Copy)]
+enum RangeClear {
+    /// Both landed, as the same parts.
+    Matched,
+    /// One of the cells was refused, and the range was refused the same way.
+    RefusedAlike,
+    /// The package offered no cell to start a range from.
+    Nowhere,
+}
+
+/// Clear a block of three by three cells, licensed to replace formulas, on
+/// one copy of `package`, and the same cells one invocation at a time on
+/// another: the two must come to the same parts, or, where a cell is refused,
+/// the range must be refused with the same code and write nothing.
+///
+/// The block starts at the cell the fixed set writes over, the first holding
+/// no formula, so that it reaches into what the sheet holds.
+fn clears_as_its_cells(package: &Path) -> RangeClear {
+    let Some(present) = corpus::writable(package).and_then(|writable| writable.present) else {
+        return RangeClear::Nowhere;
+    };
+    let (sheet, cell) = present
+        .rsplit_once('!')
+        .expect("an address names its sheet");
+    let from = Cell::parse(cell).expect("an address names a cell");
+    let to = Cell::new(
+        (from.column() + 2).min(MAX_COLUMN),
+        (from.row() + 2).min(MAX_ROW),
+    )
+    .expect("a cell on the grid");
+    let licensed = |target: Option<String>, range: Option<String>| {
+        Batch::of(Operation::Clear {
+            target,
+            range,
+            replace_formula: true,
+        })
+    };
+    let (by_range, by_cell) = (Workspace::new("by-range"), Workspace::new("by-cell"));
+    let (ranged, singly) = (by_range.copy_from(package), by_cell.copy_from(package));
+    let what = format!("{}: {sheet}!{from}:{to}", package.display());
+
+    let range = licensed(None, Some(format!("{sheet}!{from}:{to}")));
+    let ranged_out = batch::run(&ranged, &range, &Destination::InPlace, false);
+    let mut refused = None;
+    'cells: for row in from.row()..=to.row() {
+        for column in from.column()..=to.column() {
+            let cell = Cell::new(column, row).expect("a cell on the grid");
+            let one = licensed(Some(format!("{sheet}!{cell}")), None);
+            if let Err(err) = batch::run(&singly, &one, &Destination::InPlace, false) {
+                refused = Some(err.code());
+                break 'cells;
+            }
+        }
+    }
+
+    match (ranged_out, refused) {
+        (Ok(_), None) => {
+            assert_same_parts(&singly, &ranged);
+            RangeClear::Matched
+        }
+        (Err(err), Some(code)) => {
+            assert_eq!(err.code(), code, "{what}: {err}");
+            assert_same_bytes(package, &ranged);
+            RangeClear::RefusedAlike
+        }
+        (ranged, refused) => panic!(
+            "{what}: the range came to {ranged:?} and its cells one at a time to {refused:?}"
+        ),
+    }
 }
 
 /// The corpus is vendor material and the repository is not where it, or

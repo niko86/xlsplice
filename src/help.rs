@@ -95,9 +95,10 @@ are additive, so a consumer must:
 
 A field that does not apply is null rather than absent, so every member of a
 list carries the keys the others carry. A key a later version adds for one
-kind of operation is the one exception: `strings`, the count a `strings.blank`
-reports, is on every operation's entry of a report that holds one, null where
-it does not apply, and on none of a report that holds none.
+kind of operation is the one exception: \"cells\" and \"formulas\", a range
+clear's counts, and \"strings\", a `strings.blank`'s, are on every operation's
+entry of a report holding that kind, null where they do not apply, and on none
+of a report holding none.
 
 THE BATCH DOCUMENT
 
@@ -109,6 +110,7 @@ operation it came from by its place in the array.
   [
     {{\"op\": \"set\", \"target\": \"Inputs!A1\", \"type\": \"number\", \"value\": \"42\"}},
     {{\"op\": \"clear\", \"target\": \"Inputs!B1\"}},
+    {{\"op\": \"clear\", \"range\": \"Inputs!C1:D9\"}},
     {{\"op\": \"props.set\", \"name\": \"Run.At\", \"type\": \"date\", \"value\": \"2026-09-13\"}},
     {{\"op\": \"props.unset\", \"name\": \"Draft\"}},
     {{\"op\": \"calc\", \"full_calc_on_load\": true}},
@@ -129,11 +131,20 @@ A `set` or a `clear` takes an optional \"replace_formula\": true, which licenses
 dropping a formula the target cell holds. Without it a cell holding one is
 refused, so a mis-addressed write cannot silently destroy a template's formula.
 
+A `clear` names either a \"target\", one cell, or a \"range\", a sheet and two
+corners such as Inputs!C1:D9, and not both. A range clear is the clear of every
+cell in it, and refuses a range holding any formula whole unless it carries
+\"replace_formula\": true. Its entry in the report gives the range where a cell
+would go, and two counts: \"cells\" emptied and \"formulas\" taken out. Every
+entry of a report holding a range clear carries the two, null where it is not
+one.
+
 A batch is a set of edits over the package as it was read, not a sequence over
 a document that changes under it. So one cell cannot be named twice, and
 neither can one document property: two operations on one thing are two answers
 to one question rather than a first write and a second, and the batch is
-refused whole with exit {usage}.
+refused whole with exit {usage}. A cell inside a range being cleared counts as
+named by the clear.
 
 A `strings.blank` empties every shared string no cell refers to once the rest
 of the batch is done, so a string a `clear` or a `set` in the same batch stops

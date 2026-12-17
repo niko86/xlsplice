@@ -29,7 +29,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
 
-use crate::batch::{OperationReport, Report};
+use crate::batch::{Cleared, OperationReport, Report};
 use crate::cells::{CellReport, ReadCell, SheetReport, Value};
 use crate::diff::{Difference, PartStatus};
 use crate::envelope::{Envelope, JsonStyle};
@@ -1247,9 +1247,19 @@ struct OperationEntry {
     address: Option<String>,
     /// The cell in A1 form, or `null` for an operation that names no cell.
     cell: Option<String>,
+    /// How many cells a range clear emptied. Carried by every entry of a
+    /// report holding a range clear, `null` on the others, so that every
+    /// member of the list carries the keys the others do; absent from a
+    /// report holding none, which is every report written before there were
+    /// range clears, written as it always was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cells: Option<Option<usize>>,
     /// Whether the operation changed a byte. A write of the value already
     /// there did not.
     changed: bool,
+    /// How many formulas a range clear took out, carried as `cells` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formulas: Option<Option<usize>>,
     /// The defined name the operand went through, in the package's own
     /// spelling, or `null` when the operand was an address.
     name: Option<String>,
@@ -1281,16 +1291,33 @@ struct PartsEntry {
 /// operations were given. What the envelope says about the parts and the
 /// output path has no row of its own: the stable interface is `--json`.
 impl OperationEntry {
-    fn of(operation: &OperationReport, counted: bool) -> Self {
+    /// `ranged` is whether the report holds a range clear, and so whether
+    /// every entry carries its counts; `blanking` is whether it holds a
+    /// `strings.blank`, and so whether every entry carries `strings`.
+    ///
+    /// A range clear is reported by its range, top-left first, where a cell
+    /// would be, in the address column and the cell column alike, so that its
+    /// row is as wide as any other.
+    fn of(operation: &OperationReport, ranged: bool, blanking: bool) -> Self {
         let at = operation.address.as_ref();
+        let cleared = operation.cleared.as_ref();
+        let counts = |count: fn(&Cleared) -> usize| ranged.then(|| cleared.map(count));
         OperationEntry {
-            address: at.map(ToString::to_string),
-            cell: at.map(|address| address.cell.a1()),
+            address: match cleared {
+                Some(cleared) => Some(cleared.address()),
+                None => at.map(ToString::to_string),
+            },
+            cell: match cleared {
+                Some(cleared) => Some(cleared.area.a1()),
+                None => at.map(|address| address.cell.a1()),
+            },
+            cells: counts(|cleared| cleared.cells),
             changed: operation.changed,
+            formulas: counts(|cleared| cleared.formulas),
             name: operation.name.clone(),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
-            strings: counted.then_some(operation.strings),
+            strings: blanking.then_some(operation.strings),
         }
     }
 }
@@ -1306,7 +1333,9 @@ impl Entry<4> for OperationEntry {
         let OperationEntry {
             address,
             cell: _,
+            cells: _,
             changed,
+            formulas: _,
             name,
             sheet: _,
             target,
@@ -1322,19 +1351,24 @@ impl Entry<4> for OperationEntry {
 }
 
 pub fn written(report: &Report) -> Result<Answer> {
-    // A batch that blanks strings says how many, on every entry and in a
-    // column of its own; one that does not is laid out exactly as it was
-    // before there was a count.
-    let counted = report
+    // A report holding a range clear carries its counts on every entry, in
+    // the envelope alone. A report holding a `strings.blank` carries
+    // `strings` on every entry and in a column of its own. One holding
+    // neither is laid out exactly as it was before there were counts.
+    let ranged = report
         .operations
         .iter()
-        .any(|entry| entry.strings.is_some());
+        .any(|operation| operation.cleared.is_some());
+    let blanking = report
+        .operations
+        .iter()
+        .any(|operation| operation.strings.is_some());
     let payload = WriteReport {
         dry_run: report.dry_run,
         operations: report
             .operations
             .iter()
-            .map(|operation| OperationEntry::of(operation, counted))
+            .map(|operation| OperationEntry::of(operation, ranged, blanking))
             .collect(),
         output: report.output.display().to_string(),
         parts: PartsEntry {
@@ -1343,7 +1377,7 @@ pub fn written(report: &Report) -> Result<Answer> {
             removed: report.parts.removed.clone(),
         },
     };
-    match counted {
+    match blanking {
         false => Ok(Answer::table(
             payload,
             &OperationEntry::HEADERS,

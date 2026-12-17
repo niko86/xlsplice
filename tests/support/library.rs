@@ -56,7 +56,8 @@ pub mod op {
     /// One `clear` operation.
     pub fn clearing(target: &str) -> Operation {
         Operation::Clear {
-            target: target.to_owned(),
+            target: Some(target.to_owned()),
+            range: None,
             replace_formula: false,
         }
     }
@@ -81,8 +82,9 @@ pub mod op {
                 value,
                 replace_formula: true,
             },
-            Operation::Clear { target, .. } => Operation::Clear {
+            Operation::Clear { target, range, .. } => Operation::Clear {
                 target,
+                range,
                 replace_formula: true,
             },
             other => other,

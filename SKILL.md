@@ -168,6 +168,7 @@ xlsplice set --type text -- book.xlsx Inputs!A2 hello
 xlsplice set --type bool -- book.xlsx Inputs!A3 true
 xlsplice set --type date -- book.xlsx Inputs!A4 2026-09-13
 xlsplice clear -- book.xlsx Inputs!A1
+xlsplice clear -- book.xlsx Inputs!B2:D9
 xlsplice props set --type text -- book.xlsx Stamp.Text hydrated
 xlsplice props unset -- book.xlsx Stamp.Flag
 xlsplice calc --full-calc-on-load -- book.xlsx
@@ -186,6 +187,16 @@ A write to a cell the sheet does not hold puts the cell in, and the row it
 sits in with it. A write to a cell holding a formula is refused unless
 `--replace-formula` says otherwise; a shared formula's master is refused even
 then, because overwriting it orphans the rest of its range.
+
+`clear` also takes a range by address, `Sheet!B2:D9`: the clear of every cell
+in it. A cell the sheet does not hold is not put in, and no row is put in or
+taken out. Without `--replace-formula` a range holding any formula is refused
+whole, naming the first; with it, each cell is cleared as it would be on its
+own, so a shared formula's master is still refused. A defined name still
+resolves to its anchor, even one that refers to a rectangle. The report gives
+the range where a cell would go, top-left first, and counts `cells` emptied and
+`formulas` taken out; every operation in a report holding a range clear carries
+the two, null where it is not one.
 
 A shared formula holds the cells that carry its group, which `get` reports as
 `group`. The master's `range` is advisory and is reported as stored: it may name
@@ -226,6 +237,7 @@ made of it:
   {"op": "set", "target": "Inputs!A1", "type": "number", "value": "42"},
   {"op": "set", "target": "Inputs!A2", "type": "text", "value": "hello"},
   {"op": "clear", "target": "Inputs!A3"},
+  {"op": "clear", "range": "Inputs!C1:D9"},
   {"op": "props.set", "name": "Run.At", "type": "date", "value": "2026-09-13"},
   {"op": "props.unset", "name": "Draft"},
   {"op": "calc", "full_calc_on_load": true},
@@ -242,7 +254,7 @@ Pass `-` instead of a path to read the batch from stdin.
 A batch is a set of edits over the package as it was read, not a sequence over
 a document that changes under it. One cell cannot be named twice, and neither
 can one document property: the batch is refused whole rather than one write
-silently winning.
+silently winning. A cell inside a range being cleared counts as named.
 
 ## Exit codes
 
@@ -269,5 +281,6 @@ or renumbered: treat one you do not recognise as a failure and read
 
 Read `ok`, not the presence of a field. Changes are additive: ignore a field
 or an `error.code` you do not recognise, and do not depend on field order. A
-field that does not apply is `null` rather than absent; `strings` is there only
-in a report holding a `strings.blank`, and `null` on its other entries.
+field that does not apply is `null` rather than absent; `cells` and `formulas`
+are there only in a report holding a range clear, and `strings` only in one
+holding a `strings.blank`, `null` on its other entries.

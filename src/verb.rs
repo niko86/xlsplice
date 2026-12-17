@@ -276,7 +276,12 @@ pub fn set(
     run(file, &batch, destination, dry_run, trace)
 }
 
-/// `clear`: empty one target, keeping the style it renders under.
+/// `clear`: empty one target, or every cell of a range, keeping the style
+/// each renders under.
+///
+/// An operand holding a colon is a range, because neither a sheet name nor a
+/// defined name may hold one; anything else is a target, read as it always
+/// was.
 pub fn clear(
     file: &Path,
     target: &str,
@@ -285,8 +290,13 @@ pub fn clear(
     dry_run: bool,
     trace: &Trace,
 ) -> crate::Result<Answer> {
+    let (target, range) = match target.contains(':') {
+        true => (None, Some(target.to_owned())),
+        false => (Some(target.to_owned()), None),
+    };
     let batch = Batch::of(Operation::Clear {
-        target: target.to_owned(),
+        target,
+        range,
         replace_formula,
     });
     run(file, &batch, destination, dry_run, trace)

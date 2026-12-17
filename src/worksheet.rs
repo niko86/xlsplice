@@ -306,6 +306,38 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         Ok(())
     }
 
+    /// Every cell element the sheet holds inside `area`, with the cell it is,
+    /// in the order the part holds them.
+    ///
+    /// Held rather than occupied: an element carrying nothing but a style is
+    /// handed over too, because whether a write changes it is the write's
+    /// business. A cell the part holds no element for is not handed over at
+    /// all. Rows and cells that do not declare where they are follow the one
+    /// before them, as [`Worksheet::occupied`] counts them.
+    pub fn held_in(&self, area: Area) -> Result<Vec<(Cell, Node<'a, 'input>)>> {
+        let mut held = Vec::new();
+        let Some(data) = self.data else {
+            return Ok(held);
+        };
+        let (near, far) = (area.anchor(), area.far_corner());
+        let mut number = 0;
+        for row in children(data, "row") {
+            number = row_number(row.attribute("r"), number)?;
+            if number < near.row() || number > far.row() {
+                continue;
+            }
+            let mut column = 0;
+            for node in children(row, "c") {
+                let at = cell_address(node.attribute("r"), column, number)?;
+                column = at.column();
+                if area.contains(at) {
+                    held.push((at, node));
+                }
+            }
+        }
+        Ok(held)
+    }
+
     /// The cell and text of the last master of shared `group` the part holds
     /// before `cell`, in part order: the master a child at `cell` takes its
     /// formula from, as a walk of the part would have met it.

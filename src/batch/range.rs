@@ -63,7 +63,7 @@ impl Cleared {
 }
 
 /// `Sheet!A1:B2` for the range `area` of `sheet`.
-fn spelled(sheet: &str, area: Area) -> String {
+pub(super) fn spelled(sheet: &str, area: Area) -> String {
     format!("{}!{}", quote_sheet_name(sheet), area.a1())
 }
 
@@ -240,6 +240,14 @@ impl Swept {
             Swept::Block => "writes",
         }
     }
+
+    /// What it does to the formulas it holds, licensed.
+    fn replacing(self) -> &'static str {
+        match self {
+            Swept::Range => "clear them",
+            Swept::Block => "write over them",
+        }
+    }
 }
 
 /// Refuse a range no licence lets through, or one holding a formula when the
@@ -332,13 +340,10 @@ pub(super) fn judged(
                 1 => format!("a formula, in {}", named(first)),
                 many => format!("{many} formulas, the first in {}", named(first)),
             };
-            let doing = match swept {
-                Swept::Range => "clear them",
-                Swept::Block => "write over them",
-            };
             Err(Error::refused(format!(
                 "{range} holds {how_many}; pass --replace-formula, or replace_formula: \
-                 true in a batch, to {doing} and take their calc chain entries with them."
+                 true in a batch, to {} and take their calc chain entries with them.",
+                swept.replacing()
             )))
         }
         _ => Ok(()),

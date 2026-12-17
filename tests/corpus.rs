@@ -239,9 +239,10 @@ fn a_block_is_its_cells_written_one_at_a_time_over_every_corpus_package() {
 }
 
 /// Write a block of three by three cells, licensed to replace formulas, on
-/// one copy of `package`, and the same cells one invocation at a time on
-/// another: the two must come to the same parts, or, where a cell is
-/// refused, the block must be refused with the same code and write nothing.
+/// one copy of `package`, and on another the batch of single-cell `set`s and
+/// `clear`s it stands for: the two must come to the same parts, or, where a
+/// cell is refused, the block must be refused with the same code and write
+/// nothing.
 ///
 /// The block starts where the range clear's does. Its file gives a value to
 /// each cell `cells` reads a value in, a number and a text in turn, read
@@ -340,18 +341,17 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
         target: present.clone(),
         write_type: WriteType::Auto,
         value: None,
-        csv: Some(csv.display().to_string()),
+        csv: Some(csv),
         replace_formula: true,
     });
 
     let blocked_out = both_ways(&blocked, &blocked_by_tree, &block, &what);
-    let mut refused = None;
-    for single in singles {
-        if let Err(err) = both_ways(&singly, &singly_by_tree, &Batch::of(single), &what) {
-            refused = Some(err.code());
-            break;
-        }
-    }
+    let singles = Batch {
+        operations: singles,
+    };
+    let refused = both_ways(&singly, &singly_by_tree, &singles, &what)
+        .err()
+        .map(|err| err.code());
 
     match (blocked_out, refused) {
         (Ok(_), None) => {

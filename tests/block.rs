@@ -239,7 +239,8 @@ fn a_quoted_field_is_one_value_and_crlf_lf_and_a_bom_read_alike() {
 /// What a caller can get wrong whatever the package holds is a usage error,
 /// and nothing is written: a value and a file together, neither, `auto`
 /// without a file, a file holding nothing, one that is not CSV, and a block
-/// reaching past the last column or the last row.
+/// reaching past the last column or the last row; on the command line and in
+/// a batch alike, where a property is offered no `auto` either.
 #[test]
 fn what_a_caller_gets_wrong_whatever_the_package_holds_is_a_usage_error() {
     let package = copy_of("usage", "plain.xlsx");
@@ -326,15 +327,33 @@ fn what_a_caller_gets_wrong_whatever_the_package_holds_is_a_usage_error() {
         let message = refused(&out, 2, "usage");
         assert!(message.contains(says), "{args:?}: {message}");
     }
-    let (exit, body) = applied(
-        &package,
-        r#"[{"op": "set", "target": "Sheet1!A1", "type": "number"}]"#,
-    );
-    assert_eq!(
-        (exit, &body["error"]["code"]),
-        (2, &serde_json::json!("usage")),
-        "{body}"
-    );
+    for (batch, says) in [
+        (
+            r#"[{"op": "set", "target": "Sheet1!A1", "type": "number"}]"#.to_owned(),
+            "not both",
+        ),
+        (
+            format!(
+                r#"[{{"op": "set", "target": "Sheet1!A1", "type": "number", "value": "1", "csv": "{one}"}}]"#
+            ),
+            "not both",
+        ),
+        (
+            r#"[{"op": "set", "target": "Sheet1!A1", "type": "auto", "value": "1"}]"#.to_owned(),
+            "auto is for a block alone",
+        ),
+        (
+            r#"[{"op": "props.set", "name": "Stamp", "type": "auto", "value": "1"}]"#.to_owned(),
+            "auto is for a block of cells alone",
+        ),
+    ] {
+        let out = applied(&package, &batch);
+        let message = refused(&out, 2, "usage");
+        assert!(message.contains(says), "{batch}: {message}");
+    }
+    let out = run(&["props", "set", path, "Stamp", "1", "--type", "auto"]);
+    let message = refused(&out, 2, "usage");
+    assert!(message.contains("invalid value 'auto'"), "{message}");
     assert_same_bytes(&fixture("plain.xlsx"), &package);
 }
 
@@ -373,7 +392,7 @@ fn a_block_over_a_formula_is_refused_as_a_range_clear_is() {
             &["--replace-formula"][..],
             4,
             "refused",
-            "Inputs!F1",
+            "cell Inputs!F1 is a spill cell of the array formula 'A1:C1*2' anchored at E1",
         ),
     ] {
         let before = std::fs::read(&*package).expect("the package reads");

@@ -101,7 +101,10 @@ impl<R: Read> Records<R> {
         loop {
             let (field, ended) = self.field()?;
             fields.push(String::from_utf8(field).map_err(|_| {
-                self.malformed(format!("field {} is not UTF-8 text", fields.len() + 1))
+                self.malformed(format!(
+                    "field {} is not UTF-8 text; save the file as UTF-8",
+                    fields.len() + 1
+                ))
             })?);
             if ended {
                 return Ok(Some(fields));
@@ -118,7 +121,9 @@ impl<R: Read> Records<R> {
                 match self.take()? {
                     None => {
                         return Err(self.malformed(
-                            "a field opens a quote that the file ends inside".to_owned(),
+                            "a field opens a quote that the file ends inside; close the \
+                             quote, and write a quote inside the field twice"
+                                .to_owned(),
                         ));
                     }
                     Some(b'"') if self.peek()? == Some(b'"') => {

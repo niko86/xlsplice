@@ -484,7 +484,7 @@ pub enum PropsAction {
 
         /// How to read VALUE and store it. A date is stored as a moment in
         /// UTC rather than as the serial a cell would hold.
-        #[arg(long = "type", value_name = "TYPE", value_parser = write_type())]
+        #[arg(long = "type", value_name = "TYPE", value_parser = property_type())]
         kind: WriteType,
 
         #[command(flatten)]
@@ -547,8 +547,24 @@ fn topic() -> impl TypedValueParser<Value = Topic> {
 /// and descriptions it gives them, so a type outside them is clap's to refuse
 /// and the help lists them without this module keeping its own copy of them.
 fn write_type() -> impl TypedValueParser<Value = WriteType> {
+    offering(WriteType::ALL.to_vec())
+}
+
+/// What `props set --type` accepts: the write types, but for `auto`, which
+/// is for a block of cells alone.
+fn property_type() -> impl TypedValueParser<Value = WriteType> {
+    offering(
+        WriteType::ALL
+            .into_iter()
+            .filter(|write_type| *write_type != WriteType::Auto)
+            .collect(),
+    )
+}
+
+/// A `--type` offering `types`.
+fn offering(types: Vec<WriteType>) -> impl TypedValueParser<Value = WriteType> {
     PossibleValuesParser::new(
-        WriteType::ALL.map(|write_type| {
+        types.into_iter().map(|write_type| {
             PossibleValue::new(write_type.as_str()).help(write_type.description())
         }),
     )

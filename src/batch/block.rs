@@ -28,15 +28,15 @@
 //! a `calc` in the same batch.
 
 use std::io::{Read, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::range::{Swept, judged};
+use super::range::{Swept, judged, spelled};
 use super::{Asked, Opened, PartEdit, WriteType, uncalculated};
 use crate::array_formulas::ArrayFormulas;
 use crate::calc_chain::Taken;
 use crate::csv::Records;
 use crate::error::{Error, Result};
-use crate::reference::{Address, Area, Cell, MAX_COLUMN, MAX_ROW, quote_sheet_name};
+use crate::reference::{Address, Area, Cell, MAX_COLUMN, MAX_ROW};
 use crate::splice::Splice;
 use crate::sweep::{self, Cells, Census, Fields, Rule, Sweep};
 use crate::target::Resolution;
@@ -65,7 +65,7 @@ impl Block {
     /// The range quoted as a reference, `Sheet!A1:B2`, the way a single
     /// cell's address is.
     pub fn address(&self) -> String {
-        format!("{}!{}", quote_sheet_name(&self.sheet), self.area.a1())
+        spelled(&self.sheet, self.area)
     }
 
     /// How many cells it changed: written, cleared and inserted.
@@ -79,7 +79,7 @@ impl Block {
 pub(super) fn asked_once(
     write_type: WriteType,
     value: &Option<String>,
-    csv: &Option<String>,
+    csv: &Option<PathBuf>,
 ) -> Result<()> {
     match (value, csv) {
         (Some(_), None) if write_type == WriteType::Auto => Err(auto_alone()),
@@ -92,8 +92,8 @@ pub(super) fn asked_once(
     }
 }
 
-/// The refusal of `auto` anywhere but a block.
-pub(super) fn auto_alone() -> Error {
+/// The refusal of `auto` for a single value.
+fn auto_alone() -> Error {
     Error::usage(
         "write type auto is for a block alone, whose fields are not all of one type: give \
          --csv, or \"csv\" in a batch, or name the type the value is."
@@ -103,9 +103,9 @@ pub(super) fn auto_alone() -> Error {
 
 /// The block's file `csv`, its fields read under `write_type` against the
 /// workbook's `dates`.
-pub(super) fn fields(csv: &str, write_type: WriteType, dates: DateSystem) -> Fields {
+pub(super) fn fields(csv: &Path, write_type: WriteType, dates: DateSystem) -> Fields {
     Fields {
-        csv: PathBuf::from(csv),
+        csv: csv.to_owned(),
         write_type,
         dates,
     }
@@ -152,11 +152,11 @@ pub(super) fn shaped(fields: &Fields, at: &Resolution) -> Result<Area> {
                 named(anchor)
             )));
         }
-        // Both are on the grid: the rows and the fields were held to it.
+        // Both are within the sheet: the rows and the fields were held to it.
         let bound = bound as u32;
         for (column, field) in (anchor.column()..).zip(&record) {
             let cell = Cell::new(column, bound).ok_or_else(|| {
-                Error::internal(format!("column {column} of row {bound} is not on the grid"))
+                Error::internal(format!("column {column} of row {bound} is not in a sheet"))
             })?;
             fields.written(field).map_err(|err| {
                 Error::usage(format!(
@@ -271,11 +271,10 @@ fn refused(
             cell: missing,
         };
         return Err(Error::not_found(format!(
-            "no cell {missing} to write to: the block {}!{} gives it a value, and the sheet \
+            "no cell {missing} to write to: the block {} gives it a value, and the sheet \
              holds no cell there. A block writes only into the cells a sheet already holds; \
              leave the field empty, or write the cell with a set of its own.",
-            quote_sheet_name(&at.address.sheet),
-            area.a1()
+            spelled(&at.address.sheet, area)
         )));
     }
     Ok(())
@@ -310,11 +309,8 @@ fn counted_off_the_tree(
             splices.extend(ruled.splices);
             columns.push(cell);
         }
-        if census.missing.is_none()
-            && let Some(fields) = rows.current(row)
-        {
-            census.missing =
-                sweep::first_missing(area, row, fields, |cell| columns.contains(&cell));
+        if let Some(record) = rows.current(row) {
+            census.missing_in(area, row, record, |cell| columns.contains(&cell));
         }
     }
     if !census.masters.is_empty() {

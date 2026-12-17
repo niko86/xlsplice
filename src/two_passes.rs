@@ -170,13 +170,8 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         .zip(&mut keeping.censuses)
     {
         if let Some(rows) = rows {
-            let missing = &mut census.missing;
-            rows.finish(|row, fields| {
-                if missing.is_none() {
-                    *missing = sweep::first_missing(*area, row, fields, |_| false);
-                }
-            })
-            .ok()?;
+            rows.finish(|row, fields| census.missing_in(*area, row, fields, |_| false))
+                .ok()?;
         }
     }
     let mut skeleton = Skeleton::of(&envelope, keeping.pieces)?;
@@ -586,11 +581,8 @@ impl Visit for Keeping<'_> {
             let Some(rows) = rows.as_mut().filter(|_| spans(*area, number)) else {
                 continue;
             };
-            let missing = &mut census.missing;
             rows.to(number, |row, fields| {
-                if missing.is_none() {
-                    *missing = sweep::first_missing(*area, row, fields, |_| false);
-                }
+                census.missing_in(*area, row, fields, |_| false)
             })?;
         }
         Ok(())
@@ -675,18 +667,16 @@ impl Keeping<'_> {
             let Some(fields) = rows.as_ref().and_then(|rows| rows.current(number)) else {
                 continue;
             };
-            if census.missing.is_none() {
-                let mut held: Vec<u32> = self
-                    .swept
-                    .iter()
-                    .filter(|(range, _, _)| *range == which)
-                    .map(|(_, at, _)| at.column())
-                    .collect();
-                held.sort_unstable();
-                census.missing = sweep::first_missing(*area, number, fields, |cell| {
-                    held.binary_search(&cell.column()).is_ok()
-                });
-            }
+            let mut held: Vec<u32> = self
+                .swept
+                .iter()
+                .filter(|(range, _, _)| *range == which)
+                .map(|(_, at, _)| at.column())
+                .collect();
+            held.sort_unstable();
+            census.missing_in(*area, number, fields, |cell| {
+                held.binary_search(&cell.column()).is_ok()
+            });
         }
     }
 }

@@ -294,7 +294,7 @@ pub fn block(
         target: target.to_owned(),
         write_type,
         value: None,
-        csv: Some(csv.to_string_lossy().into_owned()),
+        csv: Some(csv.to_owned()),
         replace_formula,
     });
     run(file, &batch, destination, dry_run, trace)

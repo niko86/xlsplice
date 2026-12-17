@@ -118,7 +118,7 @@ pub enum Operation {
         /// spelled it, read from the current directory where it is relative,
         /// as every path xlsplice is given is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        csv: Option<String>,
+        csv: Option<PathBuf>,
         /// Whether the caller says a formula in the cell may be replaced.
         /// Without it a cell holding one is refused, so that a mis-addressed
         /// write cannot silently destroy it; a shared formula's master is
@@ -413,7 +413,11 @@ impl Operation {
         };
         match write_type {
             WriteType::Text => Ok(properties::Value::Text(value.clone())),
-            WriteType::Auto => Err(block::auto_alone()),
+            WriteType::Auto => Err(Error::usage(
+                "write type auto is for a block of cells alone; a property takes number, \
+                 text, bool or date."
+                    .to_owned(),
+            )),
             WriteType::Number => match read_number(value)? {
                 Written::Number(number) => Ok(properties::Value::number(number)),
                 other => Err(Error::internal(format!("a number was read as {other:?}"))),
@@ -2711,7 +2715,7 @@ mod tests {
             target: target.to_owned(),
             write_type: WriteType::Auto,
             value: None,
-            csv: Some(path.display().to_string()),
+            csv: Some(path.clone()),
             replace_formula: true,
         });
         (batch, path)

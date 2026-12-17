@@ -234,7 +234,7 @@ impl Rows {
 /// The first cell of sheet row `row`, in a block over `area` whose file's
 /// row bound for it holds `fields`, that is given a value and that `held`
 /// says the sheet does not hold: a cell a block would have to put in.
-pub fn first_missing(
+fn first_missing(
     area: Area,
     row: u32,
     fields: &[String],
@@ -420,6 +420,23 @@ impl Census {
         self.formulas.add(at);
         if formula.role == FormulaRole::SharedMaster {
             self.masters.push((at, formula.clone()));
+        }
+    }
+
+    /// Sheet row `row` of a block over `area`, whose file's row bound for it
+    /// holds `fields` and of whose cells `held` says which the sheet holds:
+    /// the first cell it gives a value and the sheet does not hold, kept
+    /// where none was found before. Rows are met in order, so the first
+    /// found is the first in row order.
+    pub fn missing_in(
+        &mut self,
+        area: Area,
+        row: u32,
+        fields: &[String],
+        held: impl Fn(Cell) -> bool,
+    ) {
+        if self.missing.is_none() {
+            self.missing = first_missing(area, row, fields, held);
         }
     }
 

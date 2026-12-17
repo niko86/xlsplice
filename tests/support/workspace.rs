@@ -545,7 +545,7 @@ pub const ARRAY_OVER_E1_G1: [(&str, &str, &str); 1] = [(
     r#"<c r="E1"><f t="array" ref="E1:G1">A1:C1*2</f><v>2</v></c><c r="F1"><v>0</v></c><c r="G1"><v>0</v></c>"#,
 )];
 
-/// The metadata part Excel 365 writes for a workbook holding dynamic arrays:
+/// The metadata part Excel 365 writes for a package holding dynamic arrays:
 /// one metadata type, XLDAPR, and the one cell metadata record a dynamic
 /// array's anchor points at with `cm="1"`, saying the formula is dynamic.
 pub const DYNAMIC_ARRAY_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

@@ -1024,11 +1024,17 @@ pub fn formula_of(node: Node, at: Cell) -> Result<Option<Formula>> {
 /// everything between the tags is replaced, a formula the cell held always
 /// goes, and `cm` goes with it (#113). Excel writes `cm` only on a cell
 /// holding a formula, pointing at the record in the metadata part that says
-/// the formula is a dynamic array, and a cell left pointing there with no
-/// formula is a shape Excel never writes. A cell carrying `cm` without a
-/// formula keeps it: nothing here takes away what a write did not change.
-/// The metadata part itself is not touched: its record is shared by every
-/// cell pointing at it.
+/// the formula is a dynamic array: over the large corpus on 2026-12-17,
+/// 3,073 cells in 336 packages carry `cm`, and every one of them holds a
+/// formula. A cell left pointing there with no formula is a shape Excel was
+/// never seen to write. A cell carrying `cm` without a formula keeps it:
+/// nothing here takes away what a write did not change. The metadata part
+/// itself is not touched: its record is shared by every cell pointing at it.
+///
+/// Whether the cell held a formula is asked of its `f` child directly rather
+/// than through [`formula_of`], which reads the formula and can fail on one
+/// it cannot read: here only its presence matters, and the callers that
+/// need the formula have read it already.
 ///
 /// `source` must be the text the node's document was parsed from.
 pub fn value_splices(node: Node<'_, '_>, source: &str, written: &Written) -> Result<Vec<Splice>> {

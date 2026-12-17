@@ -224,7 +224,7 @@ fn an_array_formula_over_its_own_cell_alone_is_an_ordinary_formula() {
 
         assert_eq!(out.exit, 0, "{kind:?}: {}", out.stdout);
         // The cell is left its element, as any cleared cell is; a dynamic
-        // array's cell metadata pointer goes with its formula (#113).
+        // array's `cm` attribute goes with its formula (#113).
         assert_spliced(
             &part_text(&original, SHEET1),
             &part_text(&package, SHEET1),
@@ -364,7 +364,7 @@ fn replacing_range_clear(range: &str) -> Operation {
 /// each of `cells`, `(before, after)`, spliced, and every other byte the byte
 /// that was there; and that `moved` are the only parts that moved: the sheet,
 /// and the calc chain where a formula is taken out. The metadata part is
-/// never among them (#113: a dynamic-array entry is shared by every cell
+/// never among them (#113: a dynamic-array record is shared by every cell
 /// pointing at it, so one cell's leaving it unused does not take it out).
 fn assert_cells_became(original: &Path, written: &Path, cells: &[(&str, &str)], moved: &[&str]) {
     let mut expected = part_text(original, SHEET1);

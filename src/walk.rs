@@ -20,6 +20,10 @@
 //! every part was read before: [`Walked::Tree`]. A part as Excel writes one
 //! holds none of these.
 //!
+//! The write path walks a worksheet part with the same walker, and keeps
+//! the sheet data's rows it writes into as they pass, byte for byte, with
+//! where each sits in the part ([`Visit::kept`]); see [`crate::two_passes`].
+//!
 //! A failure in what the part says, such as a cell addressed `A`, does not
 //! end the walk. The tree would only have reported it once the whole part
 //! had parsed, so the walk goes on to the end, and a part that turns out not
@@ -176,6 +180,12 @@ impl CellElement {
         Some((group.get()?.parse().ok()?, text))
     }
 
+    /// The `t` attribute of the cell's formula element, where it has one
+    /// declaring one: `shared`, `array` or `dataTable`.
+    pub fn formula_type(&self) -> Option<&str> {
+        self.formula.attributes[0].get()
+    }
+
     /// Ready for the next cell element, keeping the buffers.
     fn clear(&mut self, range: Range<u64>) {
         for slot in &mut self.attributes {
@@ -217,6 +227,37 @@ pub trait Visit {
     fn row_end(&mut self, _range: Range<u64>) -> Result<()> {
         Ok(())
     }
+
+    /// Whether the walk hands this visitor the sheet data's bytes as it
+    /// passes them: see [`Visit::kept`]. Asked once, before the walk.
+    fn keeps(&self) -> bool {
+        false
+    }
+
+    /// A piece of the sheet data, whole, as the part spells it, and where it
+    /// sits in the part: the start tag of the `<sheetData>` element, or the
+    /// whole of it where it is empty; each row element, after its cells and
+    /// [`Visit::row_end`]; and the end tag. Handed over only to a visitor
+    /// that [`keeps`](Visit::keeps) them, and only while cells are wanted.
+    ///
+    /// The write path keeps the rows it will splice and lets the rest pass,
+    /// so that what it holds of a sheet is what it writes into (ADR-0012).
+    fn kept(&mut self, _piece: Piece, _range: Range<u64>, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Which piece of the sheet data [`Visit::kept`] is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piece {
+    /// The `<sheetData>` element's start tag, or its end tag, or the whole
+    /// of it where it is empty.
+    SheetData,
+    /// One row element, from its start tag to its end tag.
+    Row,
+    /// Anything else between the rows: whitespace, a comment, a processing
+    /// instruction. A part as Excel writes one holds none.
+    Between,
 }
 
 /// How a walk ended.
@@ -367,6 +408,8 @@ struct Walk<'v, V> {
     gather_depth: usize,
     envelope: Vec<u8>,
     failure: Option<Error>,
+    /// The visitor keeps the sheet data's pieces: see [`Visit::kept`].
+    keeps: bool,
 }
 
 impl<V: Visit> Walk<'_, V> {
@@ -391,9 +434,18 @@ impl<V: Visit> Walk<'_, V> {
         }
     }
 
-    fn row_end(&mut self, range: Range<u64>) {
+    fn row_end(&mut self, kept: &[u8], range: Range<u64>) {
         if self.failure.is_none() {
-            let result = self.visit.row_end(range);
+            let result = self.visit.row_end(range.clone());
+            self.report(result);
+        }
+        self.keep(Piece::Row, kept, range);
+    }
+
+    /// Hand a piece of the sheet data to a visitor that keeps them.
+    fn keep(&mut self, piece: Piece, kept: &[u8], range: Range<u64>) {
+        if self.keeps && self.wanted() {
+            let result = self.visit.kept(piece, range, kept);
             self.report(result);
         }
     }
@@ -433,6 +485,7 @@ impl<V: Visit> Walk<'_, V> {
             }
             2 if name == "sheetData" && self.data == Data::Before => {
                 self.data = if empty { Data::Closed } else { Data::Open };
+                self.keep(Piece::SheetData, kept, range.clone());
             }
             2 if ENVELOPE.contains(&name) => match empty {
                 true => self.envelope.extend_from_slice(kept),
@@ -448,7 +501,7 @@ impl<V: Visit> Walk<'_, V> {
                 let result = self.visit.row(&row);
                 self.report(result);
                 match empty {
-                    true => self.row_end(range),
+                    true => self.row_end(kept, range),
                     false => self.row = Some(row),
                 }
             }
@@ -501,9 +554,10 @@ impl<V: Visit> Walk<'_, V> {
         }
     }
 
-    /// Take in the innermost open element closing, its closing tag ending at
-    /// `end`.
-    fn close(&mut self, kept: &[u8], end: u64) {
+    /// Take in the innermost open element closing, its closing tag over
+    /// `range`.
+    fn close(&mut self, kept: &[u8], range: Range<u64>) {
+        let end = range.end;
         let depth = self.depth;
         self.depth -= 1;
         self.prefixes.close(self.depth);
@@ -519,11 +573,12 @@ impl<V: Visit> Walk<'_, V> {
                 }
                 if self.data == Data::Open {
                     self.data = Data::Closed;
+                    self.keep(Piece::SheetData, kept, range);
                 }
             }
             3 => {
                 if let Some(row) = self.row.take() {
-                    self.row_end(row.start..end);
+                    self.row_end(kept, row.start..end);
                 }
             }
             4 if self.in_cell => {
@@ -559,6 +614,7 @@ pub fn walk(part: impl Read, visit: &mut impl Visit) -> io::Result<Walked> {
     let mut bytes = Bytes::new(part);
     let mark = bytes.byte_order_mark()?;
     let mut reader = Reader::from_reader(bytes);
+    let keeps = visit.keeps();
     let mut walk = Walk {
         visit,
         depth: 0,
@@ -576,13 +632,16 @@ pub fn walk(part: impl Read, visit: &mut impl Visit) -> io::Result<Walked> {
         gather_depth: 0,
         envelope: Vec::new(),
         failure: None,
+        keeps,
     };
     let mut buffer = Vec::new();
     let mut first = true;
     loop {
         // Between the root's children everything is kept, until it is known
-        // whether the next child is one the envelope keeps.
-        if walk.depth <= 1 {
+        // whether the next child is one the envelope keeps; and for a visitor
+        // keeping the sheet data, between its rows, until it is known whether
+        // the next is a row, which is then kept until it closes.
+        if walk.depth <= 1 || (keeps && walk.depth == 2 && walk.data == Data::Open) {
             let bytes = reader.get_mut();
             bytes.kept.clear();
             bytes.recording = true;
@@ -601,7 +660,7 @@ pub fn walk(part: impl Read, visit: &mut impl Visit) -> io::Result<Walked> {
             Event::Start(element) => walk.open(kept, element, false, start..end),
             Event::Empty(element) => walk.open(kept, element, true, start..end),
             Event::End(_) => {
-                walk.close(kept, end);
+                walk.close(kept, start..end);
                 true
             }
             Event::Text(text) => {
@@ -627,6 +686,13 @@ pub fn walk(part: impl Read, visit: &mut impl Visit) -> io::Result<Walked> {
         };
         if !lawful {
             return Ok(Walked::Tree);
+        }
+        if keeps
+            && walk.depth == 2
+            && walk.data == Data::Open
+            && !matches!(event, Event::Start(_) | Event::Empty(_) | Event::End(_))
+        {
+            walk.keep(Piece::Between, kept, start..end);
         }
         if walk.depth == 2 && !walk.keeping {
             reader.get_mut().recording = false;

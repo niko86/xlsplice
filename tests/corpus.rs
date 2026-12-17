@@ -36,7 +36,7 @@ use support::container::{
 };
 use support::corpus::{self, Case};
 use support::workspace::Workspace;
-use xlsplice::batch::{self, Batch, Destination, Operation, Report};
+use xlsplice::batch::{self, Batch, Destination, Operation, Report, WritePath};
 use xlsplice::reference::{Cell, MAX_COLUMN, MAX_ROW};
 
 /// The fixtures run everywhere, corpus or no corpus, which is what says the
@@ -145,16 +145,37 @@ fn clears_as_its_cells(package: &Path) -> RangeClear {
     };
     let (by_range, by_cell) = (Workspace::new("by-range"), Workspace::new("by-cell"));
     let (ranged, singly) = (by_range.copy_from(package), by_cell.copy_from(package));
+    let by_tree = Workspace::new("by-tree");
+    let (ranged_by_tree, singly_by_tree) = (
+        by_tree.copy_from(package),
+        by_tree.file(
+            "singly.xlsx",
+            &std::fs::read(package).expect("the package reads"),
+        ),
+    );
     let what = format!("{}: {sheet}!{from}:{to}", package.display());
 
+    // Each write goes through the two passes and, on a copy of its own,
+    // through the tree, which must come to the same thing.
+    let both = |path: &Path, by_tree: &Path, batch: &Batch| {
+        let out = batch::run(path, batch, &Destination::InPlace, false);
+        let reference = corpus::run_by(by_tree, batch, WritePath::Tree);
+        match (&out, &reference) {
+            (Ok(_), Ok(_)) => assert_written_alike(by_tree, path, &what),
+            (Err(err), Err(by_tree)) => assert_eq!(err.code(), by_tree.code(), "{what}: {err}"),
+            _ => panic!("{what}: the two passes came to {out:?} and the tree to {reference:?}"),
+        }
+        out
+    };
+
     let range = licensed(None, Some(format!("{sheet}!{from}:{to}")));
-    let ranged_out = batch::run(&ranged, &range, &Destination::InPlace, false);
+    let ranged_out = both(&ranged, &ranged_by_tree, &range);
     let mut refused = None;
     'cells: for row in from.row()..=to.row() {
         for column in from.column()..=to.column() {
             let cell = Cell::new(column, row).expect("a cell on the grid");
             let one = licensed(Some(format!("{sheet}!{cell}")), None);
-            if let Err(err) = batch::run(&singly, &one, &Destination::InPlace, false) {
+            if let Err(err) = both(&singly, &singly_by_tree, &one) {
                 refused = Some(err.code());
                 break 'cells;
             }
@@ -416,11 +437,29 @@ fn holds_the_guarantee(package: &Path) {
 
     for case in cases {
         let workspace = Workspace::new("corpus");
+        let by_tree = Workspace::new("corpus-by-tree");
 
         let (copy, report) = corpus::applied(&workspace, package, &case);
+        let (reference, _) = corpus::applied_by(&by_tree, package, &case, WritePath::Tree);
 
         assert_the_guarantee(package, &copy, &report, &case);
+        assert_written_alike(
+            &reference,
+            &copy,
+            &format!("{}: {}", package.display(), case.label),
+        );
     }
+}
+
+/// The two passes write what the tree writes, byte for byte, container and
+/// all: the tree is the reference the two passes are held to (ADR-0012).
+fn assert_written_alike(by_tree: &Path, by_two_passes: &Path, what: &str) {
+    let read =
+        |path: &Path| std::fs::read(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    assert!(
+        read(by_tree) == read(by_two_passes),
+        "{what}: the two passes and the tree wrote different bytes"
+    );
 }
 
 /// The guarantee itself, for one case: what the container shows against what

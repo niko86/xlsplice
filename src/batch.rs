@@ -15,7 +15,13 @@
 //! holds yet, is a kind of operation rather than an impossibility. An
 //! operation owns its own reading, and the package memoises the text of a
 //! part it has read, so two operations landing on one part read it once
-//! between them (ADR-0005).
+//! between them (ADR-0005). A worksheet part the batch writes into is the
+//! exception: it is walked once, before any operation reads it, and what the
+//! operations read is only the rows they write into, kept as the walk passed
+//! them; the part is then written by copying it through with their edits
+//! applied, so no write holds a sheet whole (ADR-0012, [`two_passes`]). A
+//! batch is therefore decided whole, by [`decide`], before anything is
+//! written, by [`Decided::write`].
 //!
 //! An operation carries what a caller gave and nothing derived from it: a
 //! target, and a value as the text it was written as under the write type it
@@ -70,8 +76,9 @@ use crate::relationships::{PACKAGE_ROOT, Relationships, SHARED_STRINGS, part_or_
 use crate::splice::{self, Splice};
 use crate::strings;
 use crate::target::{Resolution, resolve};
+use crate::two_passes::{self, Keep, Skeleton, Spliced};
 use crate::unused_strings;
-use crate::walk::{self, Reading};
+use crate::walk::{self, Reading, Walked};
 use crate::wanted::{Applied, Settlement, Wanted};
 use crate::workbook::{DateSystem, SheetKind, Workbook};
 use crate::worksheet::{
@@ -601,11 +608,28 @@ pub struct Asked {
 /// The workbook and its relationships are read once, when the package is
 /// opened, because every target goes through them; every other part is read
 /// by the operation that wants it, and memoised by the package, so the second
-/// operation to want a part pays nothing for it (ADR-0005).
+/// operation to want a part pays nothing for it (ADR-0005). A worksheet part
+/// the batch writes into is memoised as its skeleton, the rows the batch
+/// writes into, rather than whole (ADR-0012).
 pub struct Opened<R> {
     package: Package<R>,
     workbook: Workbook,
     rels: Relationships,
+    /// The worksheet parts a batch writes into, by path, and how far the
+    /// first of ADR-0012's two passes over each has got. A part named here
+    /// is read through its skeleton, the rows the batch writes into; one not
+    /// named, or the walker hands back, is read whole.
+    sheets: BTreeMap<String, Sheet>,
+}
+
+/// One worksheet part a batch writes into, on its way through the first pass.
+enum Sheet {
+    /// Not yet walked: the rows to keep when it is.
+    ToWalk(Keep),
+    /// Walked, and kept as its skeleton.
+    Walked(Skeleton),
+    /// Read whole, by the tree.
+    Tree,
 }
 
 impl Opened<FromFile> {
@@ -637,7 +661,61 @@ impl<R: Read + Seek> Opened<R> {
             package,
             workbook,
             rels,
+            sheets: BTreeMap::new(),
         })
+    }
+
+    /// Say which worksheet parts `operations` write into, and which of
+    /// their rows, so that each is read by the first of ADR-0012's two
+    /// passes. `land_at` is what each operation answered to
+    /// [`Operation::at`]. Nothing is read here.
+    fn plan(&mut self, operations: &[Operation], land_at: &[Option<Resolution>]) {
+        for (operation, at) in operations.iter().zip(land_at) {
+            let Some(at) = at else { continue };
+            let Sheet::ToWalk(keep) = self
+                .sheets
+                .entry(at.part.clone())
+                .or_insert_with(|| Sheet::ToWalk(Keep::default()))
+            else {
+                continue;
+            };
+            match operation {
+                Operation::Clear {
+                    range: Some(range), ..
+                } => {
+                    if let Ok((_, area)) = range::parsed(range) {
+                        keep.range(area);
+                    }
+                }
+                _ => keep.cell(at.address.cell.row()),
+            }
+        }
+    }
+
+    /// The skeleton of `part`, where the batch writes into it and the walker
+    /// read it, walking it now if it has not been.
+    fn skeleton_of(&mut self, part: &str) -> Option<&Skeleton> {
+        if let Some(Sheet::ToWalk(_)) = self.sheets.get(part)
+            && let Some(Sheet::ToWalk(keep)) = self.sheets.remove(part)
+        {
+            let walked = self
+                .package
+                .streamed(part, |stored| two_passes::skeleton(stored, &keep));
+            let sheet = match walked {
+                Ok(Some(skeleton)) => Sheet::Walked(skeleton),
+                Ok(None) | Err(_) => Sheet::Tree,
+            };
+            self.sheets.insert(part.to_owned(), sheet);
+        }
+        self.skeleton(part)
+    }
+
+    /// The skeleton of `part`, where the first pass has walked it.
+    pub(crate) fn skeleton(&self, part: &str) -> Option<&Skeleton> {
+        match self.sheets.get(part) {
+            Some(Sheet::Walked(skeleton)) => Some(skeleton),
+            _ => None,
+        }
     }
 
     /// The cell and part a target names.
@@ -662,8 +740,16 @@ impl<R: Read + Seek> Opened<R> {
     /// still attribute by hand — `props`, `calc` and `get` each read one part
     /// and have nothing to forget between them. This is the door for a batch,
     /// which reads many.
+    ///
+    /// A worksheet part the batch writes into is handed over as its skeleton
+    /// (see [`two_passes`]): the rows the batch writes into, and the
+    /// envelope, read as a part of their own. Where the walker hands the
+    /// part back, it is the whole part.
     pub fn read_part<T>(&mut self, path: &str, of: impl FnOnce(&str) -> Result<T>) -> Result<T> {
-        let text = self.package.read_part_text(path)?;
+        let text = match self.skeleton_of(path) {
+            Some(skeleton) => skeleton.text(),
+            None => self.package.read_part_text(path)?,
+        };
         of(text).map_err(|err| err.within(path))
     }
 
@@ -734,6 +820,57 @@ impl<R: Read + Seek> Opened<R> {
     /// (ADR-0010). None of them is memoised.
     pub fn walk<V: Reading>(&mut self, parts: Vec<(String, V)>) -> Result<Vec<V::Out>> {
         walk::read(&mut self.package, parts)
+    }
+
+    /// Read `part`, a worksheet part the first pass walked, as the batch
+    /// leaves it, `splices` being what the batch wants of it: the part as
+    /// stored with them applied as it passes, as the second pass will write
+    /// it, read by the walker, or whole by the tree where the walker hands it
+    /// back. The part is read again for this, and never held whole but
+    /// there.
+    pub fn walk_as_left<V: Reading>(
+        &mut self,
+        part: &str,
+        splices: &[Splice],
+        mut reading: V,
+    ) -> Result<V::Out> {
+        let planned = match self.skeleton(part) {
+            Some(skeleton) => skeleton.planned(splices)?,
+            None => {
+                return Err(Error::internal(format!(
+                    "part '{part}' was not walked by the first pass, so it cannot be read as \
+                     the second will write it"
+                )));
+            }
+        };
+        let cannot = |err: std::io::Error| {
+            Error::internal(format!(
+                "{part}: read as the batch leaves it, it is not what the first pass read: {err}"
+            ))
+        };
+        let walked = self.package.streamed(part, |stored| {
+            walk::walk(Spliced::new(stored, &planned), &mut reading)
+        })?;
+        match walked.map_err(cannot)? {
+            Walked::Done { envelope, failure } => {
+                let envelope = worksheet::parsed(&envelope)?;
+                worksheet::worksheet_root(&envelope)?;
+                match failure {
+                    Some(failure) => Err(failure),
+                    None => reading.finish(&envelope),
+                }
+            }
+            Walked::Tree => {
+                let text = self.package.streamed(part, |stored| {
+                    let mut text = String::new();
+                    Spliced::new(stored, &planned)
+                        .read_to_string(&mut text)
+                        .map(|_| text)
+                })?;
+                reading.tree(&worksheet::parsed(&text.map_err(cannot)?)?)
+            }
+        }
+        .map_err(|err| err.within(part))
     }
 
     /// The package itself, for the declarations a part removed has to be
@@ -919,10 +1056,96 @@ pub struct Report {
 ///
 /// Every operation answers with its edits before any of them is applied, and
 /// the write itself is one atomic landing of the whole container, so a failure
-/// anywhere leaves both the input and the destination as they were.
+/// anywhere leaves both the input and the destination as they were. It is
+/// [`decide`] and then [`Decided::write`], or, for a dry run, [`decide`]
+/// alone.
 pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool) -> Result<Report> {
-    let mut opened = Opened::open(path)?;
+    let decided = decide(path, batch, WritePath::TwoPasses)?;
+    match dry_run {
+        true => Ok(decided.dry_run(destination)),
+        false => decided.write(destination),
+    }
+}
 
+/// How a batch reads the worksheet parts it writes into (ADR-0012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritePath {
+    /// Two passes over the part as the container holds it, neither holding
+    /// the part or a tree of it: the first walks it and decides everything, the second copies
+    /// it into the rebuilt package with the decided edits applied as the
+    /// bytes pass. A part the walker hands back to the tree is read whole
+    /// all the same, as a read verb reads one. What every verb writes by.
+    TwoPasses,
+    /// The whole part as text and a tree of it, for every part, as every
+    /// write was made before the two passes. No verb offers it: it is the
+    /// reference the tests hold the two passes to, byte for byte.
+    Tree,
+}
+
+/// A batch with everything decided and nothing written: the first of
+/// ADR-0012's two passes, done.
+///
+/// Every operation has resolved, every guard has run, every settlement has
+/// been made and every operation knows whether it changes anything. What is
+/// left is putting the result somewhere, which is [`Decided::write`], the
+/// second pass, and which decides nothing; or, for a dry run, nowhere.
+pub struct Decided {
+    opened: Opened<FromFile>,
+    path: PathBuf,
+    operations: Vec<OperationReport>,
+    content: BTreeMap<String, Content>,
+    parts: Parts,
+}
+
+impl Decided {
+    /// What the batch comes to, written to `destination`: the second pass.
+    ///
+    /// A worksheet part the first pass walked is copied from the package's
+    /// container as it is now, with the edits the first pass decided applied
+    /// as its bytes pass. A package that is not the one the first pass read
+    /// fails as [`internal`](crate::error::ErrorCode::Internal), and nothing
+    /// is written.
+    pub fn write(mut self, destination: &Destination) -> Result<Report> {
+        self.opened.land(&self.path, destination, &self.content)?;
+        Ok(self.report(destination, false))
+    }
+
+    /// What the batch comes to, put nowhere.
+    pub fn dry_run(self, destination: &Destination) -> Report {
+        self.report(destination, true)
+    }
+
+    fn report(self, destination: &Destination, dry_run: bool) -> Report {
+        Report {
+            output: destination.path(&self.path).to_owned(),
+            operations: self.operations,
+            parts: self.parts,
+            dry_run,
+        }
+    }
+}
+
+/// Decide everything `batch` asks of the package at `path`, reading its
+/// worksheet parts by `write_path`, and write nothing.
+pub fn decide(path: &Path, batch: &Batch, write_path: WritePath) -> Result<Decided> {
+    let mut opened = Opened::open(path)?;
+    let (operations, applied) = decided(&mut opened, batch, write_path)?;
+    Ok(Decided {
+        operations,
+        opened,
+        path: path.to_owned(),
+        content: applied.content,
+        parts: applied.parts,
+    })
+}
+
+/// Everything `batch` asks of the package `opened`, decided: the report on
+/// each operation, and what each part is to become.
+fn decided<R: Read + Seek>(
+    opened: &mut Opened<R>,
+    batch: &Batch,
+    write_path: WritePath,
+) -> Result<(Vec<OperationReport>, Applied)> {
     // Where every operation lands is settled before any part is read, both
     // because the operations are held up against each other there and because
     // a batch naming a sheet the package does not have is wrong whatever is
@@ -933,13 +1156,16 @@ pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool)
         .enumerate()
         .map(|(index, operation)| {
             operation
-                .at(&opened)
+                .at(opened)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
     range::refuse_a_cell_inside_a_range(&batch.operations, &land_at)?;
     refuse_a_repeated_cell(&land_at)?;
     refuse_a_repeated_property(&batch.operations)?;
+    if write_path == WritePath::TwoPasses {
+        opened.plan(&batch.operations, &land_at);
+    }
 
     // Every operation is then asked what it wants before anything is done to
     // a part, so a batch that fails on its last operation has changed nothing
@@ -951,24 +1177,13 @@ pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool)
         .enumerate()
         .map(|(index, (operation, at))| {
             operation
-                .edits(at, &mut opened)
+                .edits(at, opened)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
 
-    let applied = apply(&mut opened, &batch.operations, &asked)?;
-
-    let output = destination.path(path).to_owned();
-    if !dry_run {
-        opened.land(path, destination, &applied.content)?;
-    }
-
-    Ok(Report {
-        operations: reports(&batch.operations, &asked, &applied),
-        parts: applied.parts,
-        output,
-        dry_run,
-    })
+    let applied = apply(opened, &batch.operations, &asked)?;
+    Ok((reports(&batch.operations, &asked, &applied), applied))
 }
 
 /// Refuse a batch that names one cell twice.
@@ -2190,6 +2405,125 @@ mod tests {
             after_one,
             "the second operation read no part the first had not"
         );
+    }
+
+    /// A batch writing into a worksheet part reads it once, by the walker,
+    /// and never holds it whole: what the operations and the settlements
+    /// read is the rows they write into, kept as the walk passed them, and
+    /// the part is written by copying it through (ADR-0012). What it writes
+    /// is what the tree, which reads the whole part, writes.
+    #[test]
+    fn a_worksheet_part_written_into_is_read_once_never_whole_and_written_as_the_tree_writes_it() {
+        let batch = Batch {
+            operations: vec![
+                writing("Inputs!B4", WriteType::Number, "7"),
+                Operation::Clear {
+                    target: Some("Inputs!A4".to_owned()),
+                    range: None,
+                    replace_formula: false,
+                },
+                writing(
+                    "Inputs!B2",
+                    WriteType::Text,
+                    "a row the sheet does not hold",
+                ),
+            ],
+        };
+        let written = |write_path: WritePath| {
+            let mut opened = opened(&[]);
+            let opening = opened.reads();
+            let (_, applied) =
+                decided(&mut opened, &batch, write_path).expect("the batch is decided");
+            let reads = opened.reads() - opening;
+            let whole = opened.package.holds_text(SHEET_PART);
+            let streamed = matches!(applied.content.get(SHEET_PART), Some(Content::Through(_)));
+            let mut out = std::io::Cursor::new(Vec::new());
+            opened
+                .package
+                .rebuild(&applied.content, &mut out)
+                .expect("the package is written");
+            (reads, whole, streamed, out.into_inner())
+        };
+
+        let (reads, whole, streamed, two_passes) = written(WritePath::TwoPasses);
+        let (_, tree_whole, tree_streamed, tree) = written(WritePath::Tree);
+
+        assert_eq!(reads, 1, "the worksheet part, once");
+        assert!(!whole, "and never whole");
+        assert!(streamed, "and copied through");
+        assert!(
+            tree_whole && !tree_streamed,
+            "where the tree holds it whole"
+        );
+        assert!(two_passes == tree, "and the two write the same bytes");
+    }
+
+    /// A part the walker hands back to the tree is read by the tree, as
+    /// every part was before the two passes, and comes to what it came to
+    /// then: what the walker hands back the tree refuses too, so the write
+    /// fails in the tree's words. So is a part whose rows or cells the walk
+    /// cannot place, which the tree reads past where it does not look; one
+    /// with a row that declares no number, which is numbered by the row
+    /// before it, so that a skeleton leaving the row before it out would
+    /// number it wrongly; and one with anything but rows in its sheet data,
+    /// such as the whitespace of a part written indented, which a row put in
+    /// copies from the row it goes beside.
+    #[test]
+    fn a_part_the_walker_hands_back_or_cannot_place_is_read_by_the_tree() {
+        let into_row_3 = r#"<c r="A3"><v>3</v></c><c r="B3"><v>7</v></c>"#;
+        let indented = SHEET
+            .replace("<sheetData>", "<sheetData>\n  ")
+            .replace(r#"<row r="4">"#, "\n    <row r=\"4\">")
+            .replace("</sheetData>", "\n</sheetData>");
+        for (sheet, written) in [
+            (format!("<!DOCTYPE worksheet>{SHEET}"), None),
+            (
+                SHEET.replace(
+                    r#"<row r="4">"#,
+                    r#"<row r="2"><c r="A2"><v>2</v></c></row><row><c r="A3"><v>3</v></c></row><row r="4">"#,
+                ),
+                Some(into_row_3),
+            ),
+            (
+                SHEET.replace(
+                    r#"<row r="4">"#,
+                    r#"<row r="2"><c r="A"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row><row r="4">"#,
+                ),
+                Some(into_row_3),
+            ),
+            (
+                indented,
+                Some("</row>\n    <row r=\"3\"><c r=\"B3\"><v>7</v></c></row>\n    <row r=\"4\">"),
+            ),
+        ] {
+            let batch = Batch::of(writing("Inputs!B3", WriteType::Number, "7"));
+            let came_to = |write_path: WritePath| {
+                let mut opened = opened(&[(SHEET_PART, &sheet)]);
+                let outcome = decided(&mut opened, &batch, write_path).map(|(_, applied)| {
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    opened
+                        .package
+                        .rebuild(&applied.content, &mut out)
+                        .expect("the package is written");
+                    Package::of(out.into_inner())
+                        .and_then(|mut rebuilt| rebuilt.read_part_text(SHEET_PART).map(str::to_owned))
+                        .expect("the written package holds the sheet")
+                });
+                (opened.package.holds_text(SHEET_PART), outcome)
+            };
+
+            let (whole, outcome) = came_to(WritePath::TwoPasses);
+
+            assert_eq!(outcome, came_to(WritePath::Tree).1, "{sheet}");
+            assert!(whole, "read whole: {sheet}");
+            match (outcome, written) {
+                (Ok(bytes), Some(written)) => {
+                    assert!(bytes.contains(written), "{bytes}");
+                }
+                (Err(err), None) => assert_eq!(err.code(), ErrorCode::Unreadable, "{err}"),
+                (outcome, _) => panic!("{sheet}: {outcome:?}"),
+            }
+        }
     }
 
     /// The order the settlements run in is not load-bearing, which is what

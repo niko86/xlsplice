@@ -31,6 +31,7 @@ use crate::batch::{Asked, Opened, Operation, PartEdit, Parts};
 use crate::error::{Error, Result};
 use crate::package::Content;
 use crate::splice;
+use crate::two_passes;
 
 /// One of ADR-0004's batch-level answers: the open package and what the batch
 /// wants of it so far, in, and whatever more it wants, out.
@@ -200,7 +201,17 @@ impl<'a> Wanted<'a> {
                     })?;
                     if landed {
                         parts.changed.push(part.clone());
-                        content.insert(part, Content::Bytes(spliced.into_bytes()));
+                        // A part the first pass walked was spliced above as
+                        // the rows it kept, so it is written by copying the
+                        // part through with the same splices moved onto it.
+                        let holds = match opened.skeleton(&part) {
+                            Some(skeleton) => Content::Through(two_passes::through(
+                                part.clone(),
+                                skeleton.planned(&all)?,
+                            )),
+                            None => Content::Bytes(spliced.into_bytes()),
+                        };
+                        content.insert(part, holds);
                     }
                 }
                 PartEdit::Create(bytes) => {

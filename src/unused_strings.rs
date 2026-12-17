@@ -16,9 +16,11 @@
 //! reference, and two operations cannot see each other over one snapshot. So
 //! this is one of ADR-0004's settlements, the one a caller asks for by
 //! naming `strings.blank`. A sheet the batch writes is read as the batch
-//! leaves it, its splices applied to the text the write path already holds;
-//! every other sheet is read with the walker the read verbs use, so a sheet
-//! too large for a tree costs no more here than under `cells` (ADR-0010).
+//! leaves it: one the write path walked is read again, as the second of its
+//! two passes will write it (ADR-0012), and one it read whole has its splices
+//! applied to the text it holds. Every other sheet is read with the walker
+//! the read verbs use, so a sheet too large for a tree costs no more here
+//! than under `cells` (ADR-0010).
 //!
 //! The table's `count`, the number of cells that refer to it, becomes the
 //! true number when anything is blanked; `uniqueCount` stays, because every
@@ -116,6 +118,13 @@ fn references<R: Read + Seek>(
             continue;
         }
         match wanted.of_part(&part) {
+            // The first pass kept only the rows the batch writes into, so
+            // the part is read again, whole, as the second pass will write
+            // it (ADR-0012).
+            Some(PartEdit::Splice(splices)) if opened.skeleton(&part).is_some() => {
+                let found = opened.walk_as_left(&part, splices, References::new(items))?;
+                add(&mut counts, &found);
+            }
             // The write path already holds this part's text, and what is
             // counted is what the part will say once the batch is written.
             Some(PartEdit::Splice(splices)) => {

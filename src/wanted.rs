@@ -48,6 +48,9 @@ pub struct Wanted<'a> {
     askers: BTreeMap<String, Vec<(usize, &'a PartEdit)>>,
     /// Whether each operation changed a byte, by its place in the batch.
     changed: Vec<bool>,
+    /// How many unused strings each operation blanked, by its place in the
+    /// batch, or `None` for one that blanks none by its nature.
+    strings: Vec<Option<usize>>,
 }
 
 impl<'a> Wanted<'a> {
@@ -69,6 +72,7 @@ impl<'a> Wanted<'a> {
             edits,
             askers,
             changed: vec![false; asked.len()],
+            strings: vec![None; asked.len()],
         })
     }
 
@@ -139,6 +143,13 @@ impl<'a> Wanted<'a> {
     /// did.
     pub fn credit(&mut self, index: usize) {
         self.changed[index] = true;
+    }
+
+    /// The operation at `index` blanked `strings` unused strings, which is a
+    /// count only a settlement can give: what is unused is a question about
+    /// the package as the whole batch leaves it.
+    pub fn count_strings(&mut self, index: usize, strings: usize) {
+        self.strings[index] = Some(strings);
     }
 
     /// Which operations have turned out to change a byte, for a test asking
@@ -217,6 +228,7 @@ impl<'a> Wanted<'a> {
         Ok(Applied {
             content,
             changed: self.changed,
+            strings: self.strings,
             parts,
         })
     }
@@ -228,6 +240,9 @@ pub struct Applied {
     pub content: BTreeMap<String, Content>,
     /// Whether each operation changed a byte, by its place in the batch.
     pub changed: Vec<bool>,
+    /// How many unused strings each operation blanked, by its place in the
+    /// batch, where it is one that blanks them.
+    pub strings: Vec<Option<usize>>,
     /// What to report about the parts.
     pub parts: Parts,
 }

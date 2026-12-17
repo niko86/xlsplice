@@ -1269,6 +1269,12 @@ struct OperationEntry {
     /// The operand exactly as it was given, or `null` for an operation that
     /// names none: the calculation flag is the workbook's, not a cell's.
     target: Option<String>,
+    /// How many unused strings a `strings.blank` emptied, and `null` on
+    /// every other entry of a report that holds one. A report holding none
+    /// carries no such key at all, so that no batch without one answers
+    /// differently for its being here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strings: Option<Option<usize>>,
 }
 
 #[derive(Serialize)]
@@ -1285,16 +1291,17 @@ struct PartsEntry {
 /// operations were given. What the envelope says about the parts and the
 /// output path has no row of its own: the stable interface is `--json`.
 impl OperationEntry {
-    /// `counted` is whether the report holds a range clear, and so whether
-    /// every entry carries the counts.
+    /// `ranged` is whether the report holds a range clear, and so whether
+    /// every entry carries its counts; `blanking` is whether it holds a
+    /// `strings.blank`, and so whether every entry carries `strings`.
     ///
     /// A range clear is reported by its range, top-left first, where a cell
     /// would be, in the address column and the cell column alike, so that its
     /// row is as wide as any other.
-    fn of(operation: &OperationReport, counted: bool) -> Self {
+    fn of(operation: &OperationReport, ranged: bool, blanking: bool) -> Self {
         let at = operation.address.as_ref();
         let cleared = operation.cleared.as_ref();
-        let counts = |count: fn(&Cleared) -> usize| counted.then(|| cleared.map(count));
+        let counts = |count: fn(&Cleared) -> usize| ranged.then(|| cleared.map(count));
         OperationEntry {
             address: match cleared {
                 Some(cleared) => Some(cleared.address()),
@@ -1310,6 +1317,7 @@ impl OperationEntry {
             name: operation.name.clone(),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
+            strings: blanking.then_some(operation.strings),
         }
     }
 }
@@ -1331,6 +1339,7 @@ impl Entry<4> for OperationEntry {
             name,
             sheet: _,
             target,
+            strings: _,
         } = self;
         [
             target.clone().unwrap_or_default(),
@@ -1342,16 +1351,24 @@ impl Entry<4> for OperationEntry {
 }
 
 pub fn written(report: &Report) -> Result<Answer> {
-    let counted = report
+    // A report holding a range clear carries its counts on every entry, in
+    // the envelope alone. A report holding a `strings.blank` carries
+    // `strings` on every entry and in a column of its own. One holding
+    // neither is laid out exactly as it was before there were counts.
+    let ranged = report
         .operations
         .iter()
         .any(|operation| operation.cleared.is_some());
+    let blanking = report
+        .operations
+        .iter()
+        .any(|operation| operation.strings.is_some());
     let payload = WriteReport {
         dry_run: report.dry_run,
         operations: report
             .operations
             .iter()
-            .map(|operation| OperationEntry::of(operation, counted))
+            .map(|operation| OperationEntry::of(operation, ranged, blanking))
             .collect(),
         output: report.output.display().to_string(),
         parts: PartsEntry {
@@ -1360,12 +1377,29 @@ pub fn written(report: &Report) -> Result<Answer> {
             removed: report.parts.removed.clone(),
         },
     };
-    Ok(Answer::table(
-        payload,
-        &OperationEntry::HEADERS,
-        |payload| rows_of(&payload.operations),
-    ))
+    match blanking {
+        false => Ok(Answer::table(
+            payload,
+            &OperationEntry::HEADERS,
+            |payload| rows_of(&payload.operations),
+        )),
+        true => Ok(Answer::table(payload, &COUNTED_HEADERS, |payload| {
+            Box::new(payload.operations.iter().map(|entry| {
+                let mut row = entry.row().to_vec();
+                row.push(
+                    entry
+                        .strings
+                        .flatten()
+                        .map_or_else(String::new, |n| n.to_string()),
+                );
+                row
+            }))
+        })),
+    }
 }
+
+/// The columns of a writing verb whose batch blanks unused strings.
+const COUNTED_HEADERS: [&str; 5] = ["TARGET", "NAME", "ADDRESS", "CHANGED", "STRINGS"];
 
 /// The columns of `calc` reading the flag.
 const CALC_HEADERS: [&str; 1] = ["FULL CALC ON LOAD"];

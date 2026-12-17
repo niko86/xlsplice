@@ -334,6 +334,22 @@ pub fn props_unset(
     run(file, &batch, destination, dry_run, trace)
 }
 
+/// `strings blank`: empty every unused string in place.
+pub fn strings_blank(
+    file: &Path,
+    destination: &Destination,
+    dry_run: bool,
+    trace: &Trace,
+) -> crate::Result<Answer> {
+    run(
+        file,
+        &Batch::of(Operation::StringsBlank),
+        destination,
+        dry_run,
+        trace,
+    )
+}
+
 /// `apply`: read the batch the operand names, and run it.
 ///
 /// Reading the batch is the only thing `apply` does that `set` does not; from

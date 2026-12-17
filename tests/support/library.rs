@@ -62,6 +62,11 @@ pub mod op {
         }
     }
 
+    /// One `strings.blank` operation.
+    pub fn blanking() -> Operation {
+        Operation::StringsBlank
+    }
+
     /// The same operation, licensed to replace a formula it finds — what
     /// `--replace-formula` asks for, and what a batch says per operation.
     pub fn replacing(operation: Operation) -> Operation {

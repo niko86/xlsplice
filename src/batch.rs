@@ -66,11 +66,14 @@ use crate::error::{Error, Result};
 use crate::package::{Content, FromBytes, FromFile, Package};
 use crate::properties;
 use crate::reference::Address;
-use crate::relationships::{PACKAGE_ROOT, Relationships, part_or_conventional};
+use crate::relationships::{PACKAGE_ROOT, Relationships, SHARED_STRINGS, part_or_conventional};
 use crate::splice::{self, Splice};
+use crate::strings;
 use crate::target::{Resolution, resolve};
+use crate::unused_strings;
+use crate::walk::{self, Reading};
 use crate::wanted::{Applied, Settlement, Wanted};
-use crate::workbook::{DateSystem, Workbook};
+use crate::workbook::{DateSystem, SheetKind, Workbook};
 use crate::worksheet::{
     self, FormulaRole, Located, NewCell, Worksheet, Written, formula_of, value_splices,
 };
@@ -144,6 +147,10 @@ pub enum Operation {
         /// The property, by the name the package spells it with.
         name: String,
     },
+    /// Blank every unused string: empty each shared string no cell refers
+    /// to, as the package stands after the rest of the batch, in place.
+    #[serde(rename = "strings.blank")]
+    StringsBlank,
 }
 
 /// What an operation does, without what it does it to.
@@ -165,6 +172,8 @@ pub enum Kind {
     PropsSet,
     /// Take a custom document property out.
     PropsUnset,
+    /// Blank every unused string.
+    StringsBlank,
 }
 
 impl Kind {
@@ -173,12 +182,13 @@ impl Kind {
     /// A batch naming a kind that is not here is refused with this list, so a
     /// caller writing one against a later version and running it against this
     /// one is told what this one knows.
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Set,
         Kind::Clear,
         Kind::Calc,
         Kind::PropsSet,
         Kind::PropsUnset,
+        Kind::StringsBlank,
     ];
 
     /// The kind as a batch spells it.
@@ -189,6 +199,7 @@ impl Kind {
             Kind::Calc => "calc",
             Kind::PropsSet => "props.set",
             Kind::PropsUnset => "props.unset",
+            Kind::StringsBlank => "strings.blank",
         }
     }
 }
@@ -208,6 +219,7 @@ impl Operation {
             Operation::Calc { .. } => Kind::Calc,
             Operation::PropsSet { .. } => Kind::PropsSet,
             Operation::PropsUnset { .. } => Kind::PropsUnset,
+            Operation::StringsBlank => Kind::StringsBlank,
         }
     }
 
@@ -221,9 +233,10 @@ impl Operation {
             | Operation::Clear {
                 replace_formula, ..
             } => *replace_formula,
-            Operation::Calc { .. } | Operation::PropsSet { .. } | Operation::PropsUnset { .. } => {
-                false
-            }
+            Operation::Calc { .. }
+            | Operation::PropsSet { .. }
+            | Operation::PropsUnset { .. }
+            | Operation::StringsBlank => false,
         }
     }
 
@@ -240,7 +253,7 @@ impl Operation {
             Operation::Set { target, .. } => Some(target),
             Operation::Clear { target, range, .. } => target.as_deref().or(range.as_deref()),
             Operation::PropsSet { name, .. } | Operation::PropsUnset { name } => Some(name),
-            Operation::Calc { .. } => None,
+            Operation::Calc { .. } | Operation::StringsBlank => None,
         }
     }
 
@@ -271,9 +284,10 @@ impl Operation {
         match self {
             Operation::Set { target, .. } => opened.resolve(target).map(Some),
             Operation::Clear { target, range, .. } => range::resolved(opened, target, range),
-            Operation::Calc { .. } | Operation::PropsSet { .. } | Operation::PropsUnset { .. } => {
-                Ok(None)
-            }
+            Operation::Calc { .. }
+            | Operation::PropsSet { .. }
+            | Operation::PropsUnset { .. }
+            | Operation::StringsBlank => Ok(None),
         }
     }
 
@@ -305,6 +319,10 @@ impl Operation {
                 property_written(name, &value, opened)
             }
             Operation::PropsUnset { name } => property_withdrawn(name, opened),
+            // What is unused is a question about the package as the whole
+            // batch leaves it, so the batch answers it; see
+            // [`unused_strings::blank_the_unused_strings`].
+            Operation::StringsBlank => Ok(nothing_asked()),
         }
     }
 
@@ -685,6 +703,39 @@ impl<R: Read + Seek> Opened<R> {
         properties::part_of(&mut self.package)
     }
 
+    /// The shared string table, where the package holds one. The
+    /// relationship names it, falling back to where Excel puts it, as the
+    /// calc chain does.
+    pub fn shared_strings(&self) -> Option<String> {
+        part_or_conventional(
+            &self.package,
+            self.rels.part_of_kind(SHARED_STRINGS),
+            strings::CONVENTIONAL_PART,
+        )
+    }
+
+    /// Every sheet of the workbook, in workbook order, with the kind of part
+    /// its relationship says holds it.
+    pub fn sheets(&self) -> Vec<(String, SheetKind)> {
+        self.workbook
+            .sheets()
+            .iter()
+            .map(|sheet| (sheet.name.clone(), SheetKind::of(sheet, &self.rels)))
+            .collect()
+    }
+
+    /// The part holding the cells of the worksheet called `sheet`.
+    pub fn sheet_part(&self, sheet: &str) -> Result<String> {
+        worksheet::part_of_sheet(&self.package, &self.rels, &self.workbook, sheet)
+    }
+
+    /// Read each of `parts` with the walker, as the read verbs do, so that a
+    /// sheet too large for a tree costs no more to read here than there
+    /// (ADR-0010). None of them is memoised.
+    pub fn walk<V: Reading>(&mut self, parts: Vec<(String, V)>) -> Result<Vec<V::Out>> {
+        walk::read(&mut self.package, parts)
+    }
+
     /// The package itself, for the declarations a part removed has to be
     /// taken out of. Nothing else reaches past this into the container.
     fn package(&mut self) -> &mut Package<R> {
@@ -831,6 +882,9 @@ pub struct OperationReport {
     /// cells it emptied and formulas it took out. `None` for every other
     /// operation.
     pub cleared: Option<Cleared>,
+    /// How many unused strings it blanked, or `None` for an operation that
+    /// blanks none by its nature.
+    pub strings: Option<usize>,
 }
 
 /// Which parts of the package a batch left different from the ones it read.
@@ -910,7 +964,7 @@ pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool)
     }
 
     Ok(Report {
-        operations: reports(&batch.operations, &asked, &applied.changed),
+        operations: reports(&batch.operations, &asked, &applied),
         parts: applied.parts,
         output,
         dry_run,
@@ -990,35 +1044,40 @@ fn refuse_a_repeated_property(operations: &[Operation]) -> Result<()> {
 /// What an operation resolved to is what it answered with rather than
 /// something looked up here: an operation that named no cell reports none,
 /// and nothing resolves one on its behalf.
-fn reports(operations: &[Operation], asked: &[Asked], changed: &[bool]) -> Vec<OperationReport> {
+fn reports(operations: &[Operation], asked: &[Asked], applied: &Applied) -> Vec<OperationReport> {
     operations
         .iter()
         .zip(asked)
-        .zip(changed)
-        .map(|((operation, edits), changed)| OperationReport {
+        .zip(applied.changed.iter().zip(&applied.strings))
+        .map(|((operation, edits), (changed, strings))| OperationReport {
             target: operation.target().map(str::to_owned),
             name: edits.at.as_ref().and_then(|at| at.name.clone()),
             address: edits.at.as_ref().map(|at| at.address.clone()),
             changed: *changed,
             cleared: edits.cleared.clone(),
+            strings: *strings,
         })
         .collect()
 }
 
-/// The three answers ADR-0004 settles once for the part, in the order they
+/// The four answers ADR-0004 settles once for the part, in the order they
 /// are run.
 ///
 /// The order is not load-bearing and a test holds them to that: each reads a
-/// different corner of the package, only the first reads what the batch
-/// already wants, and no two of them write to a part the other reads. Two
+/// different corner of the package, and only the first and the last read
+/// what the batch already wants. The last reads the worksheets the row
+/// settlement writes into, and a row put in holds only the cells a `set`
+/// writes, none of which refers to a shared string, so what it counts is the
+/// same whichever runs first. No other two write to a part another reads. Two
 /// that both merge into a declaration part merge into one splice list, which
 /// `splice::apply` orders by where the splices land rather than by the order
 /// they arrived in. A fourth settlement joins the list; nothing else moves.
-fn settlements<R: Read + Seek>() -> [Settlement<R>; 3] {
+fn settlements<R: Read + Seek>() -> [Settlement<R>; 4] {
     [
         withdraw_an_emptied_calc_chain,
         add_the_new_properties,
         put_the_new_rows_in,
+        unused_strings::blank_the_unused_strings,
     ]
 }
 
@@ -1637,7 +1696,14 @@ mod tests {
         }
         assert_eq!(
             Kind::ALL.map(Kind::as_str),
-            ["set", "clear", "calc", "props.set", "props.unset"],
+            [
+                "set",
+                "clear",
+                "calc",
+                "props.set",
+                "props.unset",
+                "strings.blank"
+            ],
             "a kind with no list entry"
         );
     }
@@ -1716,7 +1782,13 @@ mod tests {
             },
         ];
 
-        let reports = reports(&operations, &asked, &[true, false]);
+        let applied = Applied {
+            content: BTreeMap::new(),
+            changed: vec![true, false],
+            strings: vec![None, None],
+            parts: Parts::default(),
+        };
+        let reports = reports(&operations, &asked, &applied);
 
         assert_eq!(
             reports[0].address.as_ref().map(ToString::to_string),
@@ -2121,10 +2193,11 @@ mod tests {
     }
 
     /// The order the settlements run in is not load-bearing, which is what
-    /// lets them be a list rather than three lines that have to stay in that
-    /// order. This runs a batch that fires all three — an emptied calc chain,
-    /// a properties part that has to be created, and a row that has to be put
-    /// in — forwards and backwards, and the package comes out the same.
+    /// lets them be a list rather than lines that have to stay in that
+    /// order. This runs a batch that fires all four — an emptied calc chain,
+    /// a properties part that has to be created, a row that has to be put
+    /// in, and an unused string to blank in a sheet that row goes into —
+    /// forwards and backwards, and the package comes out the same.
     ///
     /// Two of them merge into `[Content_Types].xml`, which is where an order
     /// would show if there were one: the splices arrive in a different order
@@ -2139,15 +2212,18 @@ mod tests {
             },
             writing("Inputs!A1", WriteType::Number, "1"),
             writing("Inputs!A2", WriteType::Number, "2"),
+            Operation::StringsBlank,
         ];
         let asked = [
             nothing_asked(),
             asking(CHAIN_PART, PartEdit::Splice(vec![emptying_the_chain()])),
             new_cell("Inputs!A2", 1, 2),
+            nothing_asked(),
         ];
+        let table = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>gone</t></si></sst>"#;
         let settled = |backwards: bool| {
-            let mut opened = opened(&[(CHAIN_PART, CHAIN)]);
-            let mut wanted = Wanted::of(&operations, &asked).expect("three operations");
+            let mut opened = opened(&[(CHAIN_PART, CHAIN), (strings::CONVENTIONAL_PART, table)]);
+            let mut wanted = Wanted::of(&operations, &asked).expect("four operations");
             let mut order = settlements().to_vec();
             if backwards {
                 order.reverse();
@@ -2177,9 +2253,15 @@ mod tests {
             "and the row went into the sheet: {:?}",
             forwards.parts.changed
         );
+        assert_eq!(
+            forwards.strings[3],
+            Some(1),
+            "and the unused string was blanked"
+        );
         assert_eq!(forwards.content, backwards.content, "part for part");
         assert_eq!(forwards.parts, backwards.parts);
         assert_eq!(forwards.changed, backwards.changed);
+        assert_eq!(forwards.strings, backwards.strings);
     }
 
     /// One operation putting one cell into a row the sheet does not hold.

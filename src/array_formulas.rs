@@ -67,6 +67,24 @@ impl ArrayFormula {
         nearest.is_some_and(|cell| range.contains(cell))
     }
 
+    /// What the formula is, as a message names it: an array formula or a
+    /// data table.
+    pub fn kind(&self) -> &'static str {
+        match self.role {
+            FormulaRole::DataTable => "data table",
+            _ => "array formula",
+        }
+    }
+
+    /// The formula's text quoted after a space, as a message names it, or
+    /// nothing for a data table, which stores none.
+    pub fn named(&self) -> String {
+        match self.text.as_str() {
+            "" => String::new(),
+            text => format!(" '{text}'"),
+        }
+    }
+
     /// The refusal of a write to `at`, one of the formula's cells.
     ///
     /// Replacing the anchor would leave every spill cell holding a constant no
@@ -75,14 +93,7 @@ impl ArrayFormula {
     /// either: the formula goes only with its whole `ref`, which is a range
     /// clear's to do.
     pub fn refusal(&self, at: &Address) -> Error {
-        let kind = match self.role {
-            FormulaRole::DataTable => "data table",
-            _ => "array formula",
-        };
-        let named = match self.text.as_str() {
-            "" => String::new(),
-            text => format!(" '{text}'"),
-        };
+        let (kind, named) = (self.kind(), self.named());
         let range = self.area.a1();
         let whole = format!(
             "so no flag licenses a write to it. The {kind} goes only with its whole ref: \

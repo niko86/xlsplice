@@ -191,7 +191,12 @@ then, because overwriting it orphans the rest of its range.
 in it. A cell the sheet does not hold is not put in, and no row is put in or
 taken out. Without `--replace-formula` a range holding any formula is refused
 whole, naming the first; with it, each cell is cleared as it would be on its
-own, so a shared formula's master is still refused. A defined name still
+own, and a shared formula's master goes too where every cell carrying its
+`group` is inside the range, as does an array formula or data table whose whole
+`ref` is. A range taking a master or an array's top-left cell and not every
+cell of its formula is a cut, refused with exit 4 naming the formula and the
+cells left outside; so is a range taking an array's spill cells without its
+top-left cell. A defined name still
 resolves to its anchor, even one that refers to a rectangle. The report gives
 the range where a cell would go, top-left first, and counts `cells` emptied and
 `formulas` taken out; every operation in a report holding a range clear carries

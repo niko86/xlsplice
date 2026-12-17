@@ -372,7 +372,7 @@ mod tests {
                 .iter()
                 .map(|(part, edit)| ((*part).to_owned(), edit.clone()))
                 .collect(),
-            into_new_rows: Vec::new(),
+            insertions: Vec::new(),
             cleared: None,
             block: None,
         }

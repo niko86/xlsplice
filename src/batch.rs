@@ -451,7 +451,7 @@ impl Operation {
                 Ok(Asked {
                     parts,
                     at: Some(at),
-                    into_new_rows: wrote.into_new_rows,
+                    insertions: wrote.insertions,
                     cleared: None,
                     block: None,
                 })
@@ -712,16 +712,19 @@ pub struct Asked {
     pub at: Option<Resolution>,
     /// What each part is to have done to it, named by part path.
     pub parts: Vec<(String, PartEdit)>,
-    /// The cells this operation puts into rows the sheet does not hold,
-    /// where it does that; the part is the one [`Asked::at`] names. A single
-    /// cell's write puts in one at most; a _block_ on a part the tree reads
-    /// puts in every cell it gives a value in a row the part does not hold.
+    /// The cells this operation puts into the sheet that the sheet does not
+    /// hold, where it does that, into their rows or into rows put in with
+    /// them; the part is the one [`Asked::at`] names. A single cell's write
+    /// puts in one at most; a _block_ on a part the tree reads puts in every
+    /// cell it gives a value that the part does not hold.
     ///
     /// The operation answers with the cells rather than with splices, because
-    /// how many cells a new row holds is a question about the part: two
+    /// what goes into one element is a question about the part: two
     /// operations writing cells of one absent row cannot see each other over
-    /// one snapshot, so the batch puts the row in once, holding both.
-    pub into_new_rows: Vec<NewCell>,
+    /// one snapshot, and two putting cells into one row written self-closing,
+    /// or rows into sheet data written so, would each open it. So the batch
+    /// puts in what goes into each element once ([`put_the_insertions_in`]).
+    pub insertions: Vec<NewCell>,
     /// What a range clear came to, for its report; `None` for every other
     /// operation, which reports no counts.
     pub cleared: Option<Cleared>,
@@ -1493,10 +1496,10 @@ fn reports(operations: &[Operation], asked: &[Asked], applied: &Applied) -> Vec<
 ///
 /// The order is not load-bearing and a test holds them to that: each reads a
 /// different corner of the package, and only the first and the last read
-/// what the batch already wants. The last reads the worksheets the row
-/// settlement writes into, and a row put in holds only the cells a `set`
-/// writes, none of which refers to a shared string, so what it counts is the
-/// same whichever runs first. No other two write to a part another reads. Two
+/// what the batch already wants. The last reads the worksheets the
+/// insertions go into, and a cell put in holds only what a write gives it,
+/// none of which refers to a shared string, so what it counts is the same
+/// whichever runs first. No other two write to a part another reads. Two
 /// that both merge into a declaration part merge into one splice list, which
 /// `splice::apply` orders by where the splices land rather than by the order
 /// they arrived in. A fourth settlement joins the list; nothing else moves.
@@ -1504,7 +1507,7 @@ fn settlements<R: Read + Seek>() -> [Settlement<R>; 4] {
     [
         withdraw_an_emptied_calc_chain,
         add_the_new_properties,
-        put_the_new_rows_in,
+        put_the_insertions_in,
         unused_strings::blank_the_unused_strings,
     ]
 }
@@ -1629,38 +1632,45 @@ fn add_the_new_properties<R: Read + Seek>(
     Ok(())
 }
 
-/// Put in the rows the sheets do not hold, one row however many cells go into
-/// it.
+/// Put in the cells and rows the sheets do not hold: each row once however
+/// many cells go into it, and each element opened once however much goes
+/// into it.
 ///
-/// How many cells a row being put in holds is a question about the part rather
-/// than about any one operation: they all go in the same place and the row's
-/// own tags go in once, and over one snapshot two operations writing cells of
-/// one absent row cannot see each other. So it is asked once, of the batch,
-/// the way an emptied calc chain and a package's new properties are.
+/// What goes into one element is a question about the part rather than about
+/// any one operation. Over one snapshot two operations writing cells of one
+/// absent row cannot see each other, and both would put the row in; two
+/// putting cells into one row written self-closing would each open it, and
+/// so would two putting rows into sheet data written `<sheetData/>`, both
+/// shapes common in packages Excel saved (see [`worksheet::cells_put_in`]). So it is asked once, of the batch, the
+/// way an emptied calc chain and a package's new properties are, and every
+/// cell an operation puts in, into a row the sheet holds or not, is put in
+/// here (#127).
 ///
-/// The cells of one row go in in column order whatever order the batch named
-/// them in, because that is the order a row has to read in.
-fn put_the_new_rows_in<R: Read + Seek>(opened: &mut Opened<R>, wanted: &mut Wanted) -> Result<()> {
-    let mut by_row: BTreeMap<(String, u32), Vec<(usize, NewCell)>> = BTreeMap::new();
+/// The cells of one row go in in column order and the rows of one sheet data
+/// in row order, whatever order the batch named them in, because that is the
+/// order they have to read in, and what the same writes made one at a time
+/// come to. Each operation that put a cell in is credited with a change,
+/// since a cell put in is always one.
+fn put_the_insertions_in<R: Read + Seek>(
+    opened: &mut Opened<R>,
+    wanted: &mut Wanted,
+) -> Result<()> {
+    let mut by_part: BTreeMap<String, Vec<(usize, NewCell)>> = BTreeMap::new();
     for (index, edits) in wanted.asked().iter().enumerate() {
         let Some(at) = edits.at.as_ref() else {
             continue;
         };
-        for cell in &edits.into_new_rows {
-            by_row
-                .entry((at.part.clone(), cell.at.row()))
+        for cell in &edits.insertions {
+            by_part
+                .entry(at.part.clone())
                 .or_default()
                 .push((index, cell.clone()));
         }
     }
-    for ((part, row), members) in by_row {
+    for (part, members) in by_part {
         let cells: Vec<NewCell> = members.iter().map(|(_, cell)| cell.clone()).collect();
-        let splice = opened.read_part(&part, |xml| worksheet::row_inserted(xml, row, &cells))?;
-        wanted.merge(
-            part,
-            PartEdit::Splice(vec![splice]),
-            "the rows being put in",
-        )?;
+        let splices = opened.read_part(&part, |xml| worksheet::cells_put_in(xml, &cells))?;
+        wanted.merge(part, PartEdit::Splice(splices), "the insertions")?;
         for (index, _) in members {
             wanted.credit(index);
         }
@@ -1680,9 +1690,10 @@ fn put_the_new_rows_in<R: Read + Seek>(opened: &mut Opened<R>, wanted: &mut Want
 /// text out of the container, is what puts the part's name in front of
 /// whatever this comes back with.
 ///
-/// A cell the part does not hold is put there, and the row it would sit in
-/// with it. There is nothing to replace in a cell that was not there, so a
-/// formula never is.
+/// A cell the part does not hold is answered as one to put there, and the
+/// batch puts it in, with the row it would sit in where that is missing too.
+/// There is nothing to replace in a cell that was not there, so a formula
+/// never is.
 ///
 /// `licensed` is whether the operation said a formula may be replaced. A
 /// formula that is replaced goes with the value that replaces it, because
@@ -1706,21 +1717,15 @@ fn splices_of(xml: &str, at: &Resolution, written: &Written, licensed: bool) -> 
         // absent cell already holds nothing and already shows the format its
         // row or its column gives it.
         _ if written == &Written::Nothing => return Ok(Wrote::default()),
-        Located::InRow(row) => {
-            let style = sheet.style_of_an_absent_cell(cell)?;
-            let splice = worksheet::cell_inserted(row, xml, cell, style, written)?;
+        // The cell is put in by the batch, into its row or with the row,
+        // because what else goes into the same element is a question no one
+        // operation can answer: two writing cells of one absent row cannot
+        // see each other over one snapshot, and both would put the row in;
+        // two writing cells of one row written self-closing would both open
+        // it.
+        Located::InRow(_) | Located::InSheetData(_) => {
             return Ok(Wrote {
-                splices: vec![splice],
-                ..Wrote::default()
-            });
-        }
-        // The row itself is put in by the batch, because how many cells it
-        // holds is a question no one operation can answer: two writing cells
-        // of one absent row cannot see each other over one snapshot, and both
-        // would put the row in.
-        Located::InSheetData(_) => {
-            return Ok(Wrote {
-                into_new_rows: vec![NewCell {
+                insertions: vec![NewCell {
                     at: cell,
                     style: sheet.style_of_an_absent_cell(cell)?,
                     written: written.clone(),
@@ -1733,7 +1738,7 @@ fn splices_of(xml: &str, at: &Resolution, written: &Written, licensed: bool) -> 
     Ok(Wrote {
         replaced: formula_to_replace(node, at, licensed)?,
         splices: value_splices(node, xml, written)?,
-        into_new_rows: Vec::new(),
+        insertions: Vec::new(),
     })
 }
 
@@ -1757,10 +1762,10 @@ struct Wrote {
     /// Whether a formula was replaced to make room for it, so that its calc
     /// chain entry goes too.
     replaced: bool,
-    /// The cell to go into a row the sheet does not hold, where the row has
-    /// to be put in, as the one cell of [`Asked::into_new_rows`]. The batch
-    /// puts it in; see [`put_the_new_rows_in`].
-    into_new_rows: Vec<NewCell>,
+    /// The cell to go in where the sheet does not hold it, as the one cell
+    /// of [`Asked::insertions`]. The batch puts it in; see
+    /// [`put_the_insertions_in`].
+    insertions: Vec<NewCell>,
 }
 
 /// The edit that makes the workbook say whether it recalculates fully on
@@ -1776,7 +1781,7 @@ fn calculated<R: Read + Seek>(full_calc_on_load: bool, opened: &mut Opened<R>) -
     Ok(Asked {
         at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
-        into_new_rows: Vec::new(),
+        insertions: Vec::new(),
         cleared: None,
         block: None,
     })
@@ -1803,7 +1808,7 @@ fn property_written<R: Read + Seek>(
         Some(splices) => Asked {
             at: None,
             parts: vec![(part, PartEdit::Splice(splices))],
-            into_new_rows: Vec::new(),
+            insertions: Vec::new(),
             cleared: None,
             block: None,
         },
@@ -1824,7 +1829,7 @@ fn property_withdrawn<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Res
     Ok(Asked {
         at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
-        into_new_rows: Vec::new(),
+        insertions: Vec::new(),
         cleared: None,
         block: None,
     })
@@ -1835,7 +1840,7 @@ fn nothing_asked() -> Asked {
     Asked {
         at: None,
         parts: Vec::new(),
-        into_new_rows: Vec::new(),
+        insertions: Vec::new(),
         cleared: None,
         block: None,
     }
@@ -2240,14 +2245,14 @@ mod tests {
                     "xl/worksheets/sheet1.xml".to_owned(),
                     PartEdit::Splice(vec![splice()]),
                 )],
-                into_new_rows: Vec::new(),
+                insertions: Vec::new(),
                 cleared: None,
                 block: None,
             },
             Asked {
                 at: None,
                 parts: vec![("xl/workbook.xml".to_owned(), PartEdit::Splice(Vec::new()))],
-                into_new_rows: Vec::new(),
+                insertions: Vec::new(),
                 cleared: None,
                 block: None,
             },
@@ -2382,7 +2387,7 @@ mod tests {
         Asked {
             at: None,
             parts: vec![(part.to_owned(), edit)],
-            into_new_rows: Vec::new(),
+            insertions: Vec::new(),
             cleared: None,
             block: None,
         }
@@ -2586,7 +2591,7 @@ mod tests {
         let asked = [new_cell("Inputs!B2", 2, 2), new_cell("Inputs!A2", 1, 2)];
         let mut wanted = Wanted::of(&[], &asked).expect("two operations");
 
-        put_the_new_rows_in(&mut opened, &mut wanted).expect("the row goes in");
+        put_the_insertions_in(&mut opened, &mut wanted).expect("the row goes in");
 
         let sheet = spliced_text(&wanted, SHEET_PART, SHEET);
         assert!(
@@ -2606,7 +2611,7 @@ mod tests {
         let asked = [new_cell("Inputs!A3", 1, 3), new_cell("Inputs!A2", 1, 2)];
         let mut wanted = Wanted::of(&[], &asked).expect("two operations");
 
-        put_the_new_rows_in(&mut opened, &mut wanted).expect("both rows go in");
+        put_the_insertions_in(&mut opened, &mut wanted).expect("both rows go in");
 
         let sheet = spliced_text(&wanted, SHEET_PART, SHEET);
         let (row2, row3) = (
@@ -3028,7 +3033,7 @@ mod tests {
                 part: SHEET_PART.to_owned(),
             }),
             parts: Vec::new(),
-            into_new_rows: vec![NewCell {
+            insertions: vec![NewCell {
                 at: cell,
                 style: None,
                 written: Written::text(&cell.a1()),

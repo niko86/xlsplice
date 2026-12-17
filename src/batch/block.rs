@@ -208,8 +208,8 @@ pub(super) fn shaped(fields: &Fields, at: &Resolution) -> Result<Area> {
 /// needs of the sheet is the census the walk took of it (ADR-0012), with what
 /// the second pass needs to put cells in ([`Insertions`]); where the tree reads
 /// the part, the same census is taken off the tree, and the block is a splice
-/// a cell, its cells in rows the part does not hold handed to the batch to
-/// put in with every other operation's ([`Asked::into_new_rows`]). Either way
+/// a cell, the cells the part does not hold handed to the batch to put in
+/// with every other operation's ([`Asked::insertions`]). Either way
 /// the census is judged here, by the one function, so the two paths refuse
 /// alike and count alike.
 pub(super) fn written<R: Read + Seek>(
@@ -245,8 +245,8 @@ pub(super) fn written<R: Read + Seek>(
     };
     refused(&census, &shape, &tables, &at, area, licensed).map_err(|err| err.within(&at.part))?;
 
-    let (edit, into_new_rows) = match tree {
-        Some(tree) => (PartEdit::Splice(tree.splices), tree.new_rows),
+    let (edit, insertions) = match tree {
+        Some(tree) => (PartEdit::Splice(tree.splices), tree.insertions),
         None => (
             PartEdit::Sweep {
                 sweeps: vec![Sweep::Cells(Cells {
@@ -277,7 +277,7 @@ pub(super) fn written<R: Read + Seek>(
         }),
         at: Some(at),
         parts,
-        into_new_rows,
+        insertions,
         cleared: None,
     })
 }
@@ -376,12 +376,12 @@ fn refused(
 }
 
 /// What a block comes to on a part the tree reads: the splices that write
-/// every cell of it the sheet holds and put in the cells it gives values in
-/// rows the sheet holds, and the cells it gives values in rows the sheet
-/// does not, which the batch puts in.
+/// every cell of it the sheet holds, and the cells it gives values that the
+/// sheet does not hold, which the batch puts in, into their rows or with
+/// them, together with every other operation's.
 struct OffTheTree {
     splices: Vec<Splice>,
-    new_rows: Vec<NewCell>,
+    insertions: Vec<NewCell>,
 }
 
 /// The census of the block over `area` of the sheet called `sheet_name`,
@@ -405,7 +405,7 @@ fn counted_off_the_tree(
     let mut census = Census::default();
     let mut tree = OffTheTree {
         splices: Vec::new(),
-        new_rows: Vec::new(),
+        insertions: Vec::new(),
     };
     let mut rows = sweep::Rows::open(fields.clone(), area)?;
     let mut held = held.into_iter().peekable();
@@ -444,12 +444,7 @@ fn counted_off_the_tree(
                 written,
             })
             .collect();
-        match into {
-            Some(node) => tree
-                .splices
-                .extend(worksheet::cells_inserted(node, xml, &cells)?),
-            None => tree.new_rows.extend(cells),
-        }
+        tree.insertions.extend(cells);
     }
     if !census.masters.is_empty() {
         sheet.shared_members(|group, cell| census.member(area, group, cell))?;

@@ -797,14 +797,9 @@ fn a_block_into_a_sheet_holding_no_rows_opens_its_sheet_data() {
 }
 
 /// The same block over two rows, held to the batch of single-cell writes it
-/// stands for. That batch fails on master as it is: two `set`s into two rows
-/// of a self-closing sheet data element each open the element, and the two
-/// splices overlap. Two `set`s into one self-closing row the sheet holds
-/// fail the same way; a block opens either once.
+/// stands for. The batch opens the self-closing sheet data element once for
+/// both rows, as the block does (#127).
 #[test]
-#[ignore = "a batch of single-cell sets into two rows of a self-closing <sheetData/> fails \
-            as internal (two splices overlap), a fault in the single-cell path that predates \
-            blocks"]
 fn a_block_into_two_rows_of_an_empty_sheet_data_is_its_batch_of_single_cell_writes() {
     let (blocked, single) = (
         holding_no_rows("closed", "<sheetData/>"),

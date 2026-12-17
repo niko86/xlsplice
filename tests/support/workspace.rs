@@ -545,6 +545,30 @@ pub const ARRAY_OVER_E1_G1: [(&str, &str, &str); 1] = [(
     r#"<c r="E1"><f t="array" ref="E1:G1">A1:C1*2</f><v>2</v></c><c r="F1"><v>0</v></c><c r="G1"><v>0</v></c>"#,
 )];
 
+/// The metadata part Excel 365 writes for a package holding dynamic arrays:
+/// one metadata type, XLDAPR, and the one cell metadata record a dynamic
+/// array's anchor points at with `cm="1"`, saying the formula is dynamic.
+pub const DYNAMIC_ARRAY_METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
+
+/// For [`Workspace::feature_edited`]: what turns the feature fixture into one
+/// holding dynamic arrays: the metadata part of
+/// [`DYNAMIC_ARRAY_METADATA_XML`], with its content type and its
+/// relationship. The cells flagged `cm="1"` are the caller's to put in.
+pub const DYNAMIC_ARRAY_METADATA: [(&str, &str, &str); 3] = [
+    (
+        CONTENT_TYPES,
+        "</Types>",
+        r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/></Types>"#,
+    ),
+    (
+        WORKBOOK_RELS,
+        "</Relationships>",
+        r#"<Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/></Relationships>"#,
+    ),
+    ("xl/metadata.xml", "", DYNAMIC_ARRAY_METADATA_XML),
+];
+
 /// For [`Workspace::feature_edited`]: a shared group on the Notes sheet as
 /// well as the one on Inputs, `B1:B3` beside three values, with a plain
 /// formula in `C1` over it, and calc chain entries for all four on the end

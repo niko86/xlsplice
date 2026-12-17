@@ -21,12 +21,14 @@ use std::path::{Path, PathBuf};
 
 use support::binary::{exit_code, json, run};
 use support::container::{
-    CALC_CHAIN, CONTENT_TYPES, ROOT_RELS, SHEET1, WORKBOOK, WORKBOOK_RELS, assert_same_bytes,
-    assert_spliced, part_text,
+    CALC_CHAIN, CONTENT_TYPES, ROOT_RELS, SHEET1, WORKBOOK, WORKBOOK_RELS,
+    assert_only_these_differ, assert_same_bytes, assert_same_parts, assert_spliced, part_text,
 };
 use support::library::{envelope, op, under_json};
-use support::workspace::{ROOT_RELS_XML, Workspace, built, workbook_xml};
-use xlsplice::batch::{Batch, Destination, Operation, WriteType};
+use support::workspace::{
+    DYNAMIC_ARRAY_METADATA_XML, ROOT_RELS_XML, Workspace, built, workbook_xml,
+};
+use xlsplice::batch::{self, Batch, Destination, Operation, WritePath, WriteType};
 use xlsplice::render::Rendered;
 use xlsplice::verb::{self, Trace};
 
@@ -102,13 +104,6 @@ fn package(workspace: &Workspace, kind: Kind) -> PathBuf {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>{metadata_rel}</Relationships>"#
     );
-    // The metadata Excel 365 writes for a workbook holding dynamic arrays:
-    // one metadata type, XLDAPR, and the one cell metadata record `cm="1"`
-    // points at, saying the formula is dynamic.
-    let metadata = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<metadata xmlns="{NS}" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#
-    );
     let workbook =
         workbook_xml(r#"<sheets><sheet name="Inputs" sheetId="1" r:id="rId1"/></sheets>"#);
     let mut parts = vec![
@@ -120,7 +115,7 @@ fn package(workspace: &Workspace, kind: Kind) -> PathBuf {
         (CALC_CHAIN, chain.as_str()),
     ];
     if dynamic {
-        parts.push((METADATA, metadata.as_str()));
+        parts.push((METADATA, DYNAMIC_ARRAY_METADATA_XML));
     }
     workspace.zip("original.xlsx", &parts)
 }
@@ -228,17 +223,13 @@ fn an_array_formula_over_its_own_cell_alone_is_an_ordinary_formula() {
         let out = batch(&package, vec![op::replacing(op::clearing("Inputs!G1"))]);
 
         assert_eq!(out.exit, 0, "{kind:?}: {}", out.stdout);
-        // Every attribute but the type stays where it was, as for any
-        // cleared cell, the cell metadata pointer of a dynamic array with it.
-        let cleared = match kind {
-            Kind::Dynamic => r#"<c r="G1" cm="1"/>"#,
-            Kind::Legacy | Kind::DataTable => r#"<c r="G1"/>"#,
-        };
+        // The cell is left its element, as any cleared cell is; a dynamic
+        // array's `cm` attribute goes with its formula (#113).
         assert_spliced(
             &part_text(&original, SHEET1),
             &part_text(&package, SHEET1),
             &kind.anchor("G1", "G1", "SUM(D1:D2)", 3),
-            cleared,
+            r#"<c r="G1"/>"#,
         );
         let chain = part_text(&package, CALC_CHAIN);
         assert!(
@@ -298,4 +289,230 @@ fn the_command_line_refuses_a_spill_cell_with_exit_4() {
         assert_eq!(json(&out)["error"]["code"], serde_json::json!("refused"));
     }
     assert_same_bytes(&original, &package);
+}
+
+/// What `operation` writes into a copy of the dynamic-array package, by the
+/// two passes, with the copy as it was beside it to compare against.
+///
+/// The copy is first given `edit`, the text `from` in its sheet become `to`,
+/// where a case needs a shape the package does not hold. `operation` is given
+/// the directory the copy is in, for a block to put its file in. The tree is
+/// asked for the same write, and must write the same package part for part
+/// (ADR-0012): the two passes sweep a range clear's and a block's cells where
+/// the tree splices each one, so the two are each other's check.
+fn written_both_ways(
+    label: &str,
+    edit: Option<(&str, &str)>,
+    operation: impl FnOnce(&Path) -> Operation,
+) -> (support::workspace::Copied, PathBuf) {
+    let original = built(label, |workspace| {
+        let package = package(workspace, Kind::Dynamic);
+        let Some((from, to)) = edit else {
+            return package;
+        };
+        let sheet = part_text(&package, SHEET1);
+        assert_eq!(
+            sheet.matches(from).count(),
+            1,
+            "the sheet holds {from} once"
+        );
+        workspace
+            .like("edited.xlsx", &package)
+            .with_part(SHEET1, &sheet.replacen(from, to, 1))
+            .written()
+    });
+    let asked = Batch {
+        operations: vec![operation(original.workspace().dir())],
+    };
+    let written = |write_path: WritePath, name: &str| {
+        let out = original.beside(name);
+        batch::decide(&original, &asked, write_path)
+            .and_then(|decided| decided.write(&Destination::Out(out.clone())))
+            .unwrap_or_else(|err| panic!("{label}: {write_path:?} must write: {err}"));
+        out
+    };
+    let two_passes = written(WritePath::TwoPasses, "two-passes.xlsx");
+    let tree = written(WritePath::Tree, "tree.xlsx");
+    assert_same_parts(&two_passes, &tree);
+    (original, two_passes)
+}
+
+/// A block of `text` from the top-left cell `target`, licensed to replace the
+/// formulas it covers, its file written into `dir`.
+fn replacing_block(dir: &Path, target: &str, text: &str) -> Operation {
+    let csv = dir.join("block.csv");
+    std::fs::write(&csv, text).expect("the test writes its CSV");
+    op::replacing(Operation::Set {
+        target: target.to_owned(),
+        write_type: WriteType::Number,
+        value: None,
+        csv: Some(csv),
+        replace_formula: false,
+    })
+}
+
+/// A range clear of `range`, licensed to take the formulas in it out.
+fn replacing_range_clear(range: &str) -> Operation {
+    Operation::Clear {
+        target: None,
+        range: Some(range.to_owned()),
+        replace_formula: true,
+    }
+}
+
+/// Assert that the sheet `written` holds is the one `original` holds with
+/// each of `cells`, `(before, after)`, spliced, and every other byte the byte
+/// that was there; and that `moved` are the only parts that moved: the sheet,
+/// and the calc chain where a formula is taken out. The metadata part is
+/// never among them (#113: a dynamic-array record is shared by every cell
+/// pointing at it, so one cell's leaving it unused does not take it out).
+fn assert_cells_became(original: &Path, written: &Path, cells: &[(&str, &str)], moved: &[&str]) {
+    let mut expected = part_text(original, SHEET1);
+    for (before, after) in cells {
+        assert_eq!(
+            expected.matches(before).count(),
+            1,
+            "{before} is in the sheet once"
+        );
+        expected = expected.replacen(before, after, 1);
+    }
+    assert_eq!(part_text(written, SHEET1), expected);
+    assert_only_these_differ(original, written, moved);
+}
+
+/// The parts a write taking a formula out moves.
+const FORMULA_GONE: &[&str] = &[SHEET1, CALC_CHAIN];
+
+/// The single-cell dynamic array in `G1`, as the package spells it.
+fn dynamic_g1() -> String {
+    Kind::Dynamic.anchor("G1", "G1", "SUM(D1:D2)", 3)
+}
+
+/// #113: `set --replace-formula` over a single-cell dynamic array leaves its
+/// cell holding the value and no `cm`, which Excel never writes on a cell
+/// without a formula.
+#[test]
+fn a_set_replacing_a_dynamic_array_takes_its_cell_metadata_with_it() {
+    let (original, written) = written_both_ways("cm-set", None, |_| {
+        op::replacing(op::writing("Inputs!G1", WriteType::Number, "7"))
+    });
+
+    assert_cells_became(
+        &original,
+        &written,
+        &[(&dynamic_g1(), r#"<c r="G1"><v>7</v></c>"#)],
+        FORMULA_GONE,
+    );
+}
+
+/// #113: the single-cell `clear --replace-formula`.
+#[test]
+fn a_clear_replacing_a_dynamic_array_takes_its_cell_metadata_with_it() {
+    let (original, written) = written_both_ways("cm-clear", None, |_| {
+        op::replacing(op::clearing("Inputs!G1"))
+    });
+
+    assert_cells_became(
+        &original,
+        &written,
+        &[(&dynamic_g1(), r#"<c r="G1"/>"#)],
+        FORMULA_GONE,
+    );
+}
+
+/// #113: a range clear over a single-cell dynamic array, swept by the two
+/// passes and spliced cell by cell by the tree.
+#[test]
+fn a_range_clear_over_a_dynamic_array_takes_its_cell_metadata_with_it() {
+    let (original, written) =
+        written_both_ways("cm-range", None, |_| replacing_range_clear("Inputs!G1:G2"));
+
+    assert_cells_became(
+        &original,
+        &written,
+        &[(&dynamic_g1(), r#"<c r="G1"/>"#)],
+        FORMULA_GONE,
+    );
+}
+
+/// #113: a block over a single-cell dynamic array.
+#[test]
+fn a_block_over_a_dynamic_array_takes_its_cell_metadata_with_it() {
+    let (original, written) = written_both_ways("cm-block", None, |dir| {
+        replacing_block(dir, "Inputs!G1", "7\n")
+    });
+
+    assert_cells_became(
+        &original,
+        &written,
+        &[(&dynamic_g1(), r#"<c r="G1"><v>7</v></c>"#)],
+        FORMULA_GONE,
+    );
+}
+
+/// #113: a range clear and a block taking a dynamic array out over the whole
+/// of its `ref` take the `cm` off its anchor, as they do off a single cell's.
+#[test]
+fn a_whole_dynamic_array_taken_out_leaves_its_anchor_no_cell_metadata() {
+    let anchor = Kind::Dynamic.anchor("E1", "E1:E2", "D1:D2*2", 2);
+    let spill = r#"<c r="E2"><v>4</v></c>"#;
+
+    let (original, written) = written_both_ways("cm-whole-range", None, |_| {
+        replacing_range_clear("Inputs!E1:E2")
+    });
+    assert_cells_became(
+        &original,
+        &written,
+        &[(&anchor, r#"<c r="E1"/>"#), (spill, r#"<c r="E2"/>"#)],
+        FORMULA_GONE,
+    );
+
+    let (original, written) = written_both_ways("cm-whole-block", None, |dir| {
+        replacing_block(dir, "Inputs!E1", "5\n6\n")
+    });
+    assert_cells_became(
+        &original,
+        &written,
+        &[
+            (&anchor, r#"<c r="E1"><v>5</v></c>"#),
+            (spill, r#"<c r="E2"><v>6</v></c>"#),
+        ],
+        FORMULA_GONE,
+    );
+}
+
+/// #113 takes `cm` out with a formula and only with one: a cell carrying
+/// `cm` and no formula, a shape Excel never writes, keeps it under a value
+/// written and under a range clear, and the anchors beside it keep theirs.
+/// The positive control for the four cases above: a rule dropping `cm` from
+/// every cell written would pass them and fail this.
+#[test]
+fn a_write_to_a_cell_with_no_formula_leaves_its_cell_metadata_alone() {
+    let plain = (
+        r#"<c r="D1"><v>1</v></c>"#,
+        r#"<c r="D1" cm="1"><v>1</v></c>"#,
+    );
+
+    let (original, written) = written_both_ways("cm-kept-set", Some(plain), |_| {
+        op::writing("Inputs!D1", WriteType::Number, "5")
+    });
+    assert_cells_became(
+        &original,
+        &written,
+        &[(plain.1, r#"<c r="D1" cm="1"><v>5</v></c>"#)],
+        &[SHEET1],
+    );
+
+    let (original, written) = written_both_ways("cm-kept-range", Some(plain), |_| {
+        replacing_range_clear("Inputs!D1:D2")
+    });
+    assert_cells_became(
+        &original,
+        &written,
+        &[
+            (plain.1, r#"<c r="D1" cm="1"/>"#),
+            (r#"<c r="D2"><v>2</v></c>"#, r#"<c r="D2"/>"#),
+        ],
+        &[SHEET1],
+    );
 }

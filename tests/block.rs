@@ -422,10 +422,14 @@ fn singles(sheet: &str, top_left: (u32, u32), text: &str, kind: &str) -> Vec<Str
                 "" => format!(r#"{{"op": "clear", "target": "{target}"}}"#),
                 _ => format!(
                     r#"{{"op": "set", "target": "{target}", "type": "{}", "value": "{field}"}}"#,
-                    match (kind, field.parse::<f64>()) {
-                        ("auto", Ok(_)) => "number",
-                        ("auto", Err(_)) => "text",
-                        (kind, _) => kind,
+                    match kind {
+                        // The fields these tests write under auto are
+                        // numbers spelled in digits and a point, or text.
+                        "auto" if field.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+                            "number"
+                        }
+                        "auto" => "text",
+                        kind => kind,
                     }
                 ),
             });

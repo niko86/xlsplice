@@ -38,6 +38,8 @@
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
+use roxmltree::Document;
+
 use super::range::{Swept, judged, spelled};
 use super::{Asked, Opened, PartEdit, WriteType, nowhere_to_put, uncalculated};
 use crate::array_formulas::ArrayFormulas;
@@ -46,7 +48,7 @@ use crate::csv::Records;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, MAX_COLUMN, MAX_ROW};
 use crate::splice::{Element, Splice};
-use crate::sweep::{self, Absent, Cells, Census, Fields, Rule, Sweep};
+use crate::sweep::{self, Cells, Census, Fields, Insertions, Rule, Sweep};
 use crate::target::Resolution;
 use crate::workbook::DateSystem;
 use crate::worksheet::{self, Located, NewCell, Worksheet};
@@ -196,7 +198,7 @@ pub(super) fn shaped(fields: &Fields, at: &Resolution) -> Result<Area> {
 ///
 /// Where the first pass walked the part, the block is a sweep, and what it
 /// needs of the sheet is the census the walk took of it (ADR-0012), with what
-/// the second pass needs to put cells in ([`Absent`]); where the tree reads
+/// the second pass needs to put cells in ([`Insertions`]); where the tree reads
 /// the part, the same census is taken off the tree, and the block is a splice
 /// a cell, its cells in rows the part does not hold handed to the batch to
 /// put in with every other operation's ([`Asked::into_new_rows`]). Either way
@@ -216,7 +218,9 @@ pub(super) fn written<R: Read + Seek>(
     };
     let (census, shape, tree) = match opened.census(&at.part, area) {
         Some(census) => {
-            let shape = opened.read_part(&at.part, |xml| Shape::of(xml, area))?;
+            let shape = opened.read_part(&at.part, |xml| {
+                Shape::of(&worksheet::parsed(xml)?, xml, area)
+            })?;
             (census, shape, None)
         }
         None => {
@@ -235,7 +239,7 @@ pub(super) fn written<R: Read + Seek>(
                     area,
                     rule: Rule::Block(fields),
                     counted: census.counted,
-                    absent: shape.absent,
+                    insertions: shape.insertions,
                 })],
                 splices: Vec::new(),
             },
@@ -271,23 +275,23 @@ pub(super) fn written<R: Read + Seek>(
 struct Shape {
     arrays: ArrayFormulas,
     sheet_data: bool,
-    absent: Absent,
+    insertions: Insertions,
 }
 
 impl Shape {
-    /// The shape of the part whose text is `xml`, for a block over `area`.
-    fn of(xml: &str, area: Area) -> Result<Self> {
-        let document = worksheet::parsed(xml)?;
-        let sheet = Worksheet::of(&document)?;
+    /// The shape of the part whose text is `xml`, parsed as `document`, for
+    /// a block over `area`.
+    fn of(document: &Document, xml: &str, area: Area) -> Result<Self> {
+        let sheet = Worksheet::of(document)?;
         let prefix = match sheet.sheet_data() {
             Some(data) => Element::of(data, xml)?.prefix().to_owned(),
             None => String::new(),
         };
         let area = area.top_left_first();
         Ok(Shape {
-            arrays: ArrayFormulas::of(&document),
+            arrays: ArrayFormulas::of(document),
             sheet_data: sheet.sheet_data().is_some(),
-            absent: Absent {
+            insertions: Insertions {
                 prefix,
                 columns: (area.anchor().column()..=area.far_corner().column())
                     .map(|column| sheet.column_style(column))
@@ -366,8 +370,8 @@ fn counted_off_the_tree(
         let Some((first, _)) = missing.first() else {
             continue;
         };
-        if let Some(record) = rows.current(row) {
-            census.missing_in(area, row, record, |cell| columns.contains(&cell));
+        for (cell, _) in &missing {
+            census.inserted(*cell);
         }
         let into = match sheet.locate(*first)? {
             Located::InRow(node) => Some(node),
@@ -398,6 +402,6 @@ fn counted_off_the_tree(
         sheet.shared_members(|group, cell| census.member(area, group, cell))?;
     }
     census.done();
-    let shape = Shape::of(xml, area)?;
+    let shape = Shape::of(&document, xml, area)?;
     Ok((census, shape, tree))
 }

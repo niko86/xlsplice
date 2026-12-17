@@ -1015,7 +1015,7 @@ impl Sweeper<'_, '_, '_> {
                 let cells = &self.ranges[*which];
                 (
                     *at,
-                    cells.absent.column(cells.area, at.column()),
+                    cells.insertions.column(cells.area, at.column()),
                     written.clone(),
                 )
             })
@@ -1082,14 +1082,14 @@ impl Sweeper<'_, '_, '_> {
                 rows.to(row, |_, _| {})?;
                 let range = &self.ranges[which];
                 for (at, written) in rows.missing(row, |_| false)? {
-                    let column = range.absent.column(range.area, at.column());
+                    let column = range.insertions.column(range.area, at.column());
                     cells.push(NewCell {
                         at,
                         style: worksheet::style_of_an_absent_cell(None, column),
                         written,
                     });
                     self.met[which].inserted += 1;
-                    prefix = &range.absent.prefix;
+                    prefix = &range.insertions.prefix;
                 }
             }
             if !cells.is_empty() {
@@ -1130,8 +1130,7 @@ impl Sweeper<'_, '_, '_> {
         } else if bytes.ends_with(b"/>") {
             let tag = std::str::from_utf8(bytes)
                 .map_err(|_| Error::internal("a sheet data element is not text".to_owned()))?;
-            let name = sweep::root_name(&self.root).unwrap_or_default();
-            let text = format!("{}{tag}</{name}>", self.root);
+            let text = sweep::under_root(&self.root, tag)?;
             let document = worksheet::parsed(&text)?;
             let data = document
                 .root_element()
@@ -1468,7 +1467,7 @@ mod tests {
                 area,
                 rule: Rule::Clear,
                 counted,
-                absent: Default::default(),
+                insertions: Default::default(),
             };
             swept(part.as_bytes(), &[cells], &mut |bytes| {
                 out.extend_from_slice(bytes);
@@ -1528,7 +1527,7 @@ mod tests {
                 area,
                 rule: rule.clone(),
                 counted,
-                absent: Default::default(),
+                insertions: Default::default(),
             };
             swept(part.as_bytes(), &[cells], &mut |bytes| {
                 out.extend_from_slice(bytes);

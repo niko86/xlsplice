@@ -1756,7 +1756,8 @@ struct Wrote {
     /// chain entry goes too.
     replaced: bool,
     /// The cell to go into a row the sheet does not hold, where the row has
-    /// to be put in. The batch puts it in; see [`put_the_new_rows_in`].
+    /// to be put in, as the one cell of [`Asked::into_new_rows`]. The batch
+    /// puts it in; see [`put_the_new_rows_in`].
     into_new_rows: Vec<NewCell>,
 }
 

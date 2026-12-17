@@ -23,7 +23,7 @@
 //! [`worksheet::style_of_an_absent_cell`]. The first pass counts them as the
 //! rows pass ([`Counted::inserted`]), and what the second needs of the sheet
 //! to write them, the prefix its sheet data is written with and the style
-//! each column of the range takes, it finds once ([`Absent`]).
+//! each column of the range takes, it finds once ([`Insertions`]).
 //!
 //! The calc chain is swept too: the entries of the formulas a write takes
 //! out are named by sheet and cell, and filtered out as the chain passes
@@ -111,7 +111,7 @@ pub struct Cells {
     pub counted: Counted,
     /// What a block puts cells and rows in with: nothing, for a range
     /// clear, which puts none in.
-    pub absent: Absent,
+    pub insertions: Insertions,
 }
 
 /// What the second pass needs of a sheet to put in the cells and rows a
@@ -119,14 +119,15 @@ pub struct Cells {
 /// the second decides nothing: the namespace prefix the sheet data is
 /// written with, colon and all, which a row put in and its cells take, and
 /// the style the column definitions give each column of the range, from its
-/// first.
+/// first. The prefix is the part's, so every block of one part holds the
+/// same one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Absent {
+pub struct Insertions {
     pub prefix: String,
     pub columns: Vec<Option<u32>>,
 }
 
-impl Absent {
+impl Insertions {
     /// The style the column definitions give `column` of the range `area`.
     pub fn column(&self, area: Area, column: u32) -> Option<u32> {
         let first = area.top_left_first().anchor().column();
@@ -385,21 +386,13 @@ pub fn rule(node: Node, source: &str, at: Cell, written: &Written) -> Result<Rul
 /// do not parse so, such as one using a prefix declared on the row itself, is
 /// not one the sweep can read, and fails.
 pub fn ruled_row(root: &str, cells: &[(Cell, &str, Written)]) -> Result<Vec<(Ruled, String)>> {
-    let name = root_name(root).ok_or_else(|| {
-        Error::internal(format!("'{root}' is not the start tag of a root element"))
-    })?;
-    let mut text = String::with_capacity(
-        root.len() + cells.iter().map(|(_, cell, _)| cell.len()).sum::<usize>() + name.len() + 3,
-    );
-    text.push_str(root);
+    let mut row = String::with_capacity(cells.iter().map(|(_, cell, _)| cell.len()).sum());
     let mut starts = Vec::with_capacity(cells.len());
     for (_, cell, _) in cells {
-        starts.push(text.len());
-        text.push_str(cell);
+        starts.push(root.len() + row.len());
+        row.push_str(cell);
     }
-    text.push_str("</");
-    text.push_str(name);
-    text.push('>');
+    let text = under_root(root, &row)?;
     let document = worksheet::parsed(&text)?;
     let elements: Vec<Node> = document
         .root_element()
@@ -458,11 +451,7 @@ pub fn inserted_into_row(
     cells: &[(Cell, usize, Written)],
     missing: &[(Cell, Option<u32>, Written)],
 ) -> Result<(Vec<Ruled>, String)> {
-    let name = root_name(root).ok_or_else(|| {
-        Error::internal(format!("'{root}' is not the start tag of a root element"))
-    })?;
-    let close = format!("</{name}>");
-    let text = format!("{root}{row}{close}");
+    let text = under_root(root, row)?;
     let document = worksheet::parsed(&text)?;
     let element = document
         .root_element()
@@ -489,14 +478,27 @@ pub fn inserted_into_row(
         )?);
     }
     let left = splice::apply(&text, &splices)?;
+    let close = text.len() - root.len() - row.len();
     let left = left
-        .get(root.len()..left.len() - close.len())
+        .get(root.len()..left.len() - close)
         .ok_or_else(|| Error::internal("a row written lost its root".to_owned()))?;
     Ok((ruled, left.to_owned()))
 }
 
+/// `fragment`, a piece of a worksheet part such as a row or its cells, as a
+/// small document of its own under `root`, the start tag of the part's root
+/// element as the part spells it, so that every namespace prefix the part
+/// declares there means in the fragment what it means in the part. The
+/// fragment starts in it at `root.len()`.
+pub(crate) fn under_root(root: &str, fragment: &str) -> Result<String> {
+    let name = root_name(root).ok_or_else(|| {
+        Error::internal(format!("'{root}' is not the start tag of a root element"))
+    })?;
+    Ok(format!("{root}{fragment}</{name}>"))
+}
+
 /// The qualified name a start tag opens, such as `worksheet` or `x:worksheet`.
-pub(crate) fn root_name(tag: &str) -> Option<&str> {
+fn root_name(tag: &str) -> Option<&str> {
     let name = tag.strip_prefix('<')?;
     let end = name
         .find(|ch: char| ch.is_whitespace() || ch == '/' || ch == '>')
@@ -559,9 +561,16 @@ impl Census {
         held: impl Fn(Cell) -> bool,
     ) {
         for (cell, _) in missing(area, row, fields, held) {
-            self.missing.get_or_insert(cell);
-            self.counted.inserted += 1;
+            self.inserted(cell);
         }
+    }
+
+    /// A cell the sheet does not hold that the rule gives a value, which is
+    /// put in: counted, and kept where it is the first. Cells are met in row
+    /// order, so the first kept is the first in row order.
+    pub fn inserted(&mut self, cell: Cell) {
+        self.missing.get_or_insert(cell);
+        self.counted.inserted += 1;
     }
 
     /// A cell carrying shared group `group`, anywhere in the sheet: counted

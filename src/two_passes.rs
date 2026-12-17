@@ -1,5 +1,5 @@
-//! A worksheet part written in two passes over its entry, neither of which
-//! holds the part or a tree of it (ADR-0012).
+//! A worksheet part written in two passes over it as the container holds it,
+//! neither of which holds the part or a tree of it (ADR-0012).
 //!
 //! The first pass walks the part once and keeps of it only the rows a write
 //! lands in: every row a write names, the first row above each, which is the
@@ -26,16 +26,20 @@
 //! that is done. It decides nothing. It checks that the bytes each splice
 //! replaces are the bytes the first pass saw there, and fails as `internal`
 //! where they are not or where the part ends before a splice was reached; the
-//! package, for its part, holds the entry to the CRC-32 and size the first
+//! package, for its own part, holds the part to the CRC-32 and size the first
 //! pass read it with ([`crate::package::Package::rebuild`]).
 //!
 //! A part the walker hands back to the tree, or whose rows or cells it cannot
 //! place, is no skeleton's: [`skeleton`] answers `None`, and the part is read
 //! whole and written as every part was before the two passes, which is also
-//! where what is wrong with it is reported, in the words it always was. A
-//! row that declares no number is one of those: its number is the row
-//! before it plus one, and a skeleton leaving that row out would count the
-//! next one wrongly. Excel numbers every row.
+//! where what is wrong with it is reported, in the words it always was. Two
+//! more are read whole for what a skeleton cannot reproduce: a row that
+//! declares no number, whose number is the row before it plus one, so that a
+//! skeleton leaving that row out would count it wrongly; and sheet data
+//! holding anything between its rows, such as the whitespace of a part
+//! written indented, which a row put in copies from the row it goes beside
+//! and which a skeleton joining its rows end to end does not hold. Excel
+//! numbers every row and writes nothing between them.
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
@@ -133,7 +137,7 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         above: keep.above.clone(),
         number: 0,
         column: 0,
-        row: false,
+        keeping: false,
         pieces: Vec::new(),
     };
     let Ok(Walked::Done {
@@ -245,13 +249,24 @@ pub fn through(part: String, planned: Vec<Planned>) -> Through {
 ///
 /// A part handed over whole is compressed by one `write_all`, which offers
 /// the compressor everything left on every call; offered less, it compresses
-/// the same text to other bytes (measured on the container crate's deflate,
-/// 2026-12-17), and a streamed part must come out as the tree's does, byte
-/// for byte. One call stops once its 32 KiB of output is full, and deflate
-/// packs at most 1,032 bytes into one, so it never takes in more than
-/// 33,816,576 bytes, which is what it took of a part of one repeated byte.
-/// Offering at least this much, the compressor is never offered less than it
-/// would take, and every call goes as it would have.
+/// the same text to other bytes, and a streamed part must come out as the
+/// tree's does, byte for byte. One call stops once its output buffer is
+/// full, 32 KiB (`flate2`'s `zio::Writer`), and deflate packs at most 1,032
+/// bytes into one byte, a match being at most 258 bytes long and taking at
+/// least a bit for its length and a bit for its distance (RFC 1951, 3.2.5);
+/// so one call takes in at most 33,816,576 bytes. Offered at least this
+/// much, the compressor is never offered less than it would take, and every
+/// call goes as it would have.
+///
+/// Measured on the container crate's deflate on 2026-12-17, with a probe
+/// that was not kept: a part fed in pieces of 7 bytes, 8 KiB, 32 KiB or
+/// 64 KiB came out of the compressor other than the same part written
+/// whole, once it was more than about 100 KB long; one call took in
+/// 33,816,576 bytes of a part of one repeated byte; and a part fed through
+/// [`fed`] with this floor came out the same as one written whole, where
+/// the same with a floor of 1 or 8 MiB did not. The corpus suite holds every
+/// write to the tree's bytes, which is what says this still holds after the
+/// container crate moves.
 const LEAST: usize = 34 << 20;
 
 /// What the buffer grows to: [`LEAST`], and a quarter more, so that moving
@@ -419,7 +434,7 @@ struct Keeping<'k> {
     number: u32,
     column: u32,
     /// Whether the row open is kept.
-    row: bool,
+    keeping: bool,
     pieces: Vec<(u64, Vec<u8>)>,
 }
 
@@ -444,14 +459,14 @@ impl Visit for Keeping<'_> {
         // this one has found it: this one.
         let waiting = self.above.split_off(&self.number);
         let first_above = !std::mem::replace(&mut self.above, waiting).is_empty();
-        self.row = self.keep.names(self.number) || first_above;
+        self.keeping = self.keep.names(self.number) || first_above;
         Ok(())
     }
 
     fn cell(&mut self, cell: &mut CellElement) -> Result<()> {
         let at = cell.address(self.column, self.number)?;
         self.column = at.column();
-        self.row |= match cell.formula_type() {
+        self.keeping |= match cell.formula_type() {
             Some("array" | "dataTable") => true,
             Some("shared") => self.keep.shared,
             _ => false,
@@ -468,10 +483,24 @@ impl Visit for Keeping<'_> {
                 range.end
             )));
         }
-        if piece == Piece::SheetData || self.row {
-            self.pieces.push((range.start, bytes.to_vec()));
+        match piece {
+            // A row put in takes its indent from the whitespace in front of
+            // the row it goes beside, which a skeleton joining its rows end
+            // to end does not hold.
+            Piece::Between => Err(Error::internal(
+                "a part holding more than rows in its sheet data is read by the tree".to_owned(),
+            )),
+            Piece::SheetData => {
+                self.pieces.push((range.start, bytes.to_vec()));
+                Ok(())
+            }
+            Piece::Row => {
+                if self.keeping {
+                    self.pieces.push((range.start, bytes.to_vec()));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 

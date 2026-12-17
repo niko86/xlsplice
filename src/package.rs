@@ -29,8 +29,9 @@
 //! either (ADR-0012). A part can be read the same way, through
 //! [`Package::streamed`], which keeps nothing of it. A rebuild copies from
 //! the container as it is when the rebuild starts, and refuses one whose
-//! parts are no longer the parts that were read. Which file that is, and putting it somewhere safely, is
-//! another level altogether, and lives in [`crate::atomic`].
+//! parts are no longer the parts that were read. Which file that is, and
+//! putting it somewhere safely, is another level altogether, and lives in
+//! [`crate::atomic`].
 //!
 //! What a package sits on is the caller's to choose: the container is read
 //! through anything that reads and seeks. [`Package::open`] puts one on a
@@ -293,9 +294,9 @@ impl<R: Read + Seek> Package<R> {
                 self.name
             ))
         })?;
-        self.reads += 1;
-        self.read
-            .insert(part.to_owned(), (entry.crc32(), entry.size()));
+        let held = (entry.crc32(), entry.size());
+        drop(entry);
+        self.counted(part, held);
         Ok(bytes)
     }
 
@@ -319,10 +320,16 @@ impl<R: Read + Seek> Package<R> {
             ))
         })?;
         let answer = read(&mut entry);
-        self.reads += 1;
-        self.read
-            .insert(part.to_owned(), (entry.crc32(), entry.size()));
+        let held = (entry.crc32(), entry.size());
+        drop(entry);
+        self.counted(part, held);
         Ok(answer)
+    }
+
+    /// Count `part` as read, holding the CRC-32 and size it was read with.
+    fn counted(&mut self, part: &str, held: (u32, u64)) {
+        self.reads += 1;
+        self.read.insert(part.to_owned(), held);
     }
 
     /// One part as text. Every part xlsplice parses is UTF-8 XML, so a part

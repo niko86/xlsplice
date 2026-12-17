@@ -255,6 +255,9 @@ pub enum Piece {
     SheetData,
     /// One row element, from its start tag to its end tag.
     Row,
+    /// Anything else between the rows: whitespace, a comment, a processing
+    /// instruction. A part as Excel writes one holds none.
+    Between,
 }
 
 /// How a walk ended.
@@ -683,6 +686,13 @@ pub fn walk(part: impl Read, visit: &mut impl Visit) -> io::Result<Walked> {
         };
         if !lawful {
             return Ok(Walked::Tree);
+        }
+        if keeps
+            && walk.depth == 2
+            && walk.data == Data::Open
+            && !matches!(event, Event::Start(_) | Event::Empty(_) | Event::End(_))
+        {
+            walk.keep(Piece::Between, kept, start..end);
         }
         if walk.depth == 2 && !walk.keeping {
             reader.get_mut().recording = false;

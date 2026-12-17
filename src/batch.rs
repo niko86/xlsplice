@@ -625,7 +625,7 @@ pub struct Opened<R> {
 /// One worksheet part a batch writes into, on its way through the first pass.
 enum Sheet {
     /// Not yet walked: the rows to keep when it is.
-    Planned(Keep),
+    ToWalk(Keep),
     /// Walked, and kept as its skeleton.
     Walked(Skeleton),
     /// Read whole, by the tree.
@@ -672,10 +672,10 @@ impl<R: Read + Seek> Opened<R> {
     fn plan(&mut self, operations: &[Operation], land_at: &[Option<Resolution>]) {
         for (operation, at) in operations.iter().zip(land_at) {
             let Some(at) = at else { continue };
-            let Sheet::Planned(keep) = self
+            let Sheet::ToWalk(keep) = self
                 .sheets
                 .entry(at.part.clone())
-                .or_insert_with(|| Sheet::Planned(Keep::default()))
+                .or_insert_with(|| Sheet::ToWalk(Keep::default()))
             else {
                 continue;
             };
@@ -695,8 +695,8 @@ impl<R: Read + Seek> Opened<R> {
     /// The skeleton of `part`, where the batch writes into it and the walker
     /// read it, walking it now if it has not been.
     fn skeleton_of(&mut self, part: &str) -> Option<&Skeleton> {
-        if let Some(Sheet::Planned(_)) = self.sheets.get(part)
-            && let Some(Sheet::Planned(keep)) = self.sheets.remove(part)
+        if let Some(Sheet::ToWalk(_)) = self.sheets.get(part)
+            && let Some(Sheet::ToWalk(keep)) = self.sheets.remove(part)
         {
             let walked = self
                 .package
@@ -1070,8 +1070,8 @@ pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool)
 /// How a batch reads the worksheet parts it writes into (ADR-0012).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WritePath {
-    /// Two passes over the part's entry, neither holding the part or a tree
-    /// of it: the first walks it and decides everything, the second copies
+    /// Two passes over the part as the container holds it, neither holding
+    /// the part or a tree of it: the first walks it and decides everything, the second copies
     /// it into the rebuilt package with the decided edits applied as the
     /// bytes pass. A part the walker hands back to the tree is read whole
     /// all the same, as a read verb reads one. What every verb writes by.
@@ -2462,13 +2462,19 @@ mod tests {
     /// every part was before the two passes, and comes to what it came to
     /// then: what the walker hands back the tree refuses too, so the write
     /// fails in the tree's words. So is a part whose rows or cells the walk
-    /// cannot place, which the tree reads past where it does not look, and
-    /// one with a row that declares no number: that row is numbered by the
-    /// row before it, and a skeleton leaving the row before it out would
-    /// number it wrongly.
+    /// cannot place, which the tree reads past where it does not look; one
+    /// with a row that declares no number, which is numbered by the row
+    /// before it, so that a skeleton leaving the row before it out would
+    /// number it wrongly; and one with anything but rows in its sheet data,
+    /// such as the whitespace of a part written indented, which a row put in
+    /// copies from the row it goes beside.
     #[test]
     fn a_part_the_walker_hands_back_or_cannot_place_is_read_by_the_tree() {
         let into_row_3 = r#"<c r="A3"><v>3</v></c><c r="B3"><v>7</v></c>"#;
+        let indented = SHEET
+            .replace("<sheetData>", "<sheetData>\n  ")
+            .replace(r#"<row r="4">"#, "\n    <row r=\"4\">")
+            .replace("</sheetData>", "\n</sheetData>");
         for (sheet, written) in [
             (format!("<!DOCTYPE worksheet>{SHEET}"), None),
             (
@@ -2484,6 +2490,10 @@ mod tests {
                     r#"<row r="2"><c r="A"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row><row r="4">"#,
                 ),
                 Some(into_row_3),
+            ),
+            (
+                indented,
+                Some("</row>\n    <row r=\"3\"><c r=\"B3\"><v>7</v></c></row>\n    <row r=\"4\">"),
             ),
         ] {
             let batch = Batch::of(writing("Inputs!B3", WriteType::Number, "7"));

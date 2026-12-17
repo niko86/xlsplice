@@ -246,9 +246,11 @@ fn a_block_is_the_batch_of_its_cells_written_over_every_corpus_package() {
 ///
 /// The block starts where the range clear's does. Its file gives a value to
 /// each cell `cells` reads a value in, a number and a text in turn, read
-/// under `auto`, and an empty field to every other cell, so that it writes
-/// over what the sheet holds and clears the rest; a cell the sheet does not
-/// hold is given no value, since a block does not yet put one in.
+/// under `auto`, and to two of every three other cells, and an empty field
+/// to the rest, so that it writes over what the sheet holds, puts in cells
+/// and rows it does not hold (#122), and clears what is left. A second block
+/// in the same batch, of two rows of three, is written into the sheet's last
+/// two rows, after every row the sheet holds, which it puts in.
 fn writes_as_its_cells(package: &Path) -> CameTo {
     let Some(present) = corpus::writable(package).and_then(|writable| writable.present) else {
         return CameTo::Nowhere;
@@ -296,54 +298,72 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
     let what = format!("{}: block {sheet}!{}", package.display(), area.a1());
 
     // What each cell is given, row by row: a number or a text where the
-    // sheet holds a value, and nothing elsewhere.
+    // sheet holds a value and at two of every three other cells, and
+    // nothing elsewhere.
     let mut singles = Vec::new();
-    let mut text = String::new();
-    for row in from.row()..=to.row() {
-        let mut fields = Vec::new();
-        for column in from.column()..=to.column() {
-            let cell = Cell::new(column, row).expect("a cell on the grid");
-            let target = format!("{sheet}!{cell}");
-            let (field, single) = match valued.contains(&cell.a1()) {
-                false => (
-                    String::new(),
-                    Operation::Clear {
-                        target: Some(target),
-                        range: None,
-                        replace_formula: true,
-                    },
-                ),
-                true => {
-                    let (field, write_type) = match (column + row) % 2 {
-                        0 => ("7.5", WriteType::Number),
-                        _ => ("S-001", WriteType::Text),
-                    };
-                    (
-                        field.to_owned(),
-                        Operation::Set {
-                            target,
-                            write_type,
-                            value: Some(field.to_owned()),
-                            csv: None,
+    let mut fields_of = |from: Cell, to: Cell, given: &dyn Fn(Cell) -> bool| {
+        let mut text = String::new();
+        for row in from.row()..=to.row() {
+            let mut fields = Vec::new();
+            for column in from.column()..=to.column() {
+                let cell = Cell::new(column, row).expect("a cell on the grid");
+                let target = format!("{sheet}!{cell}");
+                let (field, single) = match given(cell) {
+                    false => (
+                        String::new(),
+                        Operation::Clear {
+                            target: Some(target),
+                            range: None,
                             replace_formula: true,
                         },
-                    )
-                }
-            };
-            fields.push(field);
-            singles.push(single);
+                    ),
+                    true => {
+                        let (field, write_type) = match (column + row) % 2 {
+                            0 => ("7.5", WriteType::Number),
+                            _ => ("S-001", WriteType::Text),
+                        };
+                        (
+                            field.to_owned(),
+                            Operation::Set {
+                                target,
+                                write_type,
+                                value: Some(field.to_owned()),
+                                csv: None,
+                                replace_formula: true,
+                            },
+                        )
+                    }
+                };
+                fields.push(field);
+                singles.push(single);
+            }
+            text.push_str(&fields.join(","));
+            text.push('\n');
         }
-        text.push_str(&fields.join(","));
-        text.push('\n');
-    }
-    let csv = by_block.file("block.csv", text.as_bytes());
-    let block = Batch::of(Operation::Set {
-        target: present.clone(),
+        text
+    };
+    let near = fields_of(from, to, &|cell: Cell| {
+        valued.contains(&cell.a1()) || !(cell.column() + cell.row()).is_multiple_of(3)
+    });
+    let last = Cell::new(from.column(), MAX_ROW - 1).expect("a cell on the grid");
+    let far = fields_of(
+        last,
+        Cell::new(to.column(), MAX_ROW).expect("a cell on the grid"),
+        &|_| true,
+    );
+    let block = |name: &str, target: String, text: String| Operation::Set {
+        target,
         write_type: WriteType::Auto,
         value: None,
-        csv: Some(csv),
+        csv: Some(by_block.file(name, text.as_bytes())),
         replace_formula: true,
-    });
+    };
+    let block = Batch {
+        operations: vec![
+            block("block.csv", present.clone(), near),
+            block("far.csv", format!("{sheet}!{last}"), far),
+        ],
+    };
 
     let blocked_out = both_ways(&blocked, &blocked_by_tree, &block, &what);
     let singles = Batch {

@@ -35,7 +35,7 @@ use crate::calc_chain::Taken;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
 use crate::splice::Splice;
-use crate::sweep::{self, Cells, Census, LISTED, Outside, Rule, Sweep};
+use crate::sweep::{self, Absent, Cells, Census, LISTED, Outside, Rule, Sweep};
 use crate::target::{Resolution, resolve_sheet};
 use crate::worksheet::{self, Worksheet, Written};
 
@@ -168,6 +168,7 @@ pub(super) fn cleared<R: Read + Seek>(
                 area,
                 rule: Rule::Clear,
                 counted: census.counted,
+                absent: Absent::default(),
             })],
             splices: Vec::new(),
         },
@@ -186,7 +187,7 @@ pub(super) fn cleared<R: Read + Seek>(
         }),
         at: Some(at),
         parts,
-        into_a_new_row: None,
+        into_new_rows: Vec::new(),
         block: None,
     })
 }

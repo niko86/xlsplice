@@ -222,10 +222,20 @@ impl<'a, 'input> Element<'a, 'input> {
         if !self.self_closing {
             return Splice::new(self.content.clone(), text);
         }
+        self.opened().around(text)
+    }
+
+    /// What opens a self-closing element: the bytes replaced, and what goes
+    /// in front of its content and after it.
+    fn opened(&self) -> Around {
         // `<c r="A1" />` closes over a space that has nothing left to
         // separate once the tag is opened, so the splice eats it.
         let start = self.back_over_whitespace(self.open.end - 2);
-        Splice::new(start..self.range.end, format!(">{text}</{}>", self.name))
+        Around {
+            range: start..self.range.end,
+            before: ">".to_owned(),
+            after: format!("</{}>", self.name),
+        }
     }
 
     /// Close the element over nothing at all, so that
@@ -244,9 +254,18 @@ impl<'a, 'input> Element<'a, 'input> {
     /// Put `text` at the front of the element's content, opening a
     /// self-closing element to do it. What a first child of it would be.
     pub fn first_child_splice(&self, text: &str) -> Splice {
+        self.first_child().around(text)
+    }
+
+    /// Where a first child of the element goes, as [`Around`].
+    fn first_child(&self) -> Around {
         match self.self_closing {
-            true => self.content_splice(text),
-            false => Splice::new(self.content.start..self.content.start, text),
+            true => self.opened(),
+            false => Around {
+                range: self.content.start..self.content.start,
+                before: String::new(),
+                after: String::new(),
+            },
         }
     }
 
@@ -345,14 +364,47 @@ impl<'a, 'input> Element<'a, 'input> {
 /// re-serialising. A parent with no children at all takes it as the first,
 /// opening a self-closing element to do it.
 pub fn appended(parent: Node, source: &str, text: &str) -> Result<Splice> {
+    Ok(appending(parent, source)?.around(text))
+}
+
+/// Where [`appended`] puts what it is given after the last child element of
+/// `parent`, and what goes either side of it: for a caller that writes what
+/// is appended a piece at a time rather than holding it, such as rows put
+/// into sheet data as a part streams.
+pub fn appending(parent: Node, source: &str) -> Result<Around> {
     let element = Element::of(parent, source)?;
     let Some(last) = parent.children().rfind(Node::is_element) else {
-        return Ok(element.first_child_splice(text));
+        return Ok(element.first_child());
     };
     let at = last.range().end;
     let separator = &source[..last.range().start];
     let indent = &separator[separator.trim_end_matches(char::is_whitespace).len()..];
-    Ok(Splice::new(at..at, format!("{indent}{text}")))
+    Ok(Around {
+        range: at..at,
+        before: indent.to_owned(),
+        after: String::new(),
+    })
+}
+
+/// A place text goes into a source, and what goes either side of it: the
+/// bytes replaced, which an insertion replaces none of, and the text written
+/// in front of what is put there and after it, such as the tags opening a
+/// self-closing element around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Around {
+    pub range: Range<usize>,
+    pub before: String,
+    pub after: String,
+}
+
+impl Around {
+    /// The splice putting `text` there.
+    pub fn around(&self, text: &str) -> Splice {
+        Splice::new(
+            self.range.clone(),
+            format!("{}{text}{}", self.before, self.after),
+        )
+    }
 }
 
 /// The splice that puts `text` in front of `before`, separated from it the

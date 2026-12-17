@@ -8,15 +8,15 @@
 //! `clear`s, are the same package part for part. The rest is what a block
 //! adds: reading the file, refusing it whole, and counting what it did.
 //!
-//! In this ticket a block covers only cells the sheet already holds; one
-//! reaching a cell it does not hold is refused.
+//! A cell or a row the sheet does not hold is an _insertion_, put in where a
+//! single `set` of it would put it, and held to the same guarantee.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 
 use support::binary::{self, exit_code, json};
-use support::container::{CALC_CHAIN, assert_same_bytes, assert_same_parts, part_text};
+use support::container::{CALC_CHAIN, SHEET1, assert_same_bytes, assert_same_parts, part_text};
 use support::workspace::{ARRAY_OVER_E1_G1, built, copy_of, fixture};
 
 /// Write `text` as a CSV file beside `package`, and answer its path.
@@ -410,19 +410,301 @@ fn a_block_over_a_formula_is_refused_as_a_range_clear_is() {
     }
 }
 
-/// A block reaching a cell the sheet does not hold is refused for now,
-/// naming the first such cell, and nothing is written; an empty field over
-/// one asks nothing of it, as a clear of an absent cell does not.
-#[test]
-fn a_block_reaching_a_cell_the_sheet_does_not_hold_is_refused() {
-    let package = copy_of("absent", "plain.xlsx");
-    let values = csv(&package, "absent.csv", "1,\n2,3,4\n");
+/// The batch of single-cell `set`s and `clear`s a block from `top_left`
+/// of `text` stands for, under `kind`, in row order: what the guarantee a
+/// block is defined by holds it to.
+fn singles(sheet: &str, top_left: (u32, u32), text: &str, kind: &str) -> Vec<String> {
+    let mut singles = Vec::new();
+    for (row, line) in (top_left.1..).zip(text.lines()) {
+        for (column, field) in (top_left.0..).zip(line.split(',')) {
+            let target = format!("{sheet}!{}{row}", letter(column));
+            singles.push(match field {
+                "" => format!(r#"{{"op": "clear", "target": "{target}"}}"#),
+                _ => format!(
+                    r#"{{"op": "set", "target": "{target}", "type": "{}", "value": "{field}"}}"#,
+                    match (kind, field.parse::<f64>()) {
+                        ("auto", Ok(_)) => "number",
+                        ("auto", Err(_)) => "text",
+                        (kind, _) => kind,
+                    }
+                ),
+            });
+        }
+    }
+    singles
+}
 
-    let out = block(&package, "Sheet1!A2", &values, "number", &[]);
+/// The letter of column `column`, for the few columns these tests name.
+fn letter(column: u32) -> char {
+    char::from(b'A' + u8::try_from(column - 1).expect("a column these tests name"))
+}
+
+/// A block reaching cells and rows the sheet does not hold puts them in,
+/// byte for byte as the batch of single-cell writes it stands for does. The
+/// feature fixture's Inputs sheet holds rows 1 to 5 and 7, so a block over
+/// F4:H9 puts cells into rows 4, 5 and 7, which it holds, puts row 6 in
+/// between them, and puts rows 8 and 9 in after the last; row 8's fields are
+/// all empty, and puts nothing in, as clears of absent cells do not, and so
+/// does the empty field over G5.
+#[test]
+fn a_block_puts_in_the_cells_and_rows_the_sheet_does_not_hold() {
+    let text = "1,a,2\n3,,4\n5,b\n6,7,8\n,,\nx,9,y\n";
+    let blocked = copy_of("inserted", "feature.xlsx");
+    let single = copy_of("inserted-singly", "feature.xlsx");
+    let values = csv(&blocked, "inserted.csv", text);
+
+    let out = block(&blocked, "Inputs!F4", &values, "auto", &[]);
+    let one_by_one = applied(
+        &single,
+        &format!("[{}]", singles("Inputs", (6, 4), text, "auto").join(",")),
+    );
+
+    assert_eq!(out.0, 0, "{}", out.1);
+    assert_eq!(one_by_one.0, 0, "{}", one_by_one.1);
+    assert_same_parts(&single, &blocked);
+    let entry = &out.1["operations"][0];
+    assert_eq!(
+        (&entry["inserted"], &entry["written"], &entry["cleared"]),
+        (
+            &serde_json::json!(12),
+            &serde_json::json!(1),
+            &serde_json::json!(0)
+        ),
+        "{entry}"
+    );
+    assert_eq!(
+        read_back(&blocked, "Inputs", "F6:H9"),
+        [
+            ("F6".to_owned(), "n".to_owned(), serde_json::json!(5)),
+            (
+                "G6".to_owned(),
+                "inlineStr".to_owned(),
+                serde_json::json!("b")
+            ),
+            ("F7".to_owned(), "n".to_owned(), serde_json::json!(6)),
+            ("G7".to_owned(), "n".to_owned(), serde_json::json!(7)),
+            ("H7".to_owned(), "n".to_owned(), serde_json::json!(8)),
+            (
+                "F9".to_owned(),
+                "inlineStr".to_owned(),
+                serde_json::json!("x")
+            ),
+            ("G9".to_owned(), "n".to_owned(), serde_json::json!(9)),
+            (
+                "H9".to_owned(),
+                "inlineStr".to_owned(),
+                serde_json::json!("y")
+            ),
+        ]
+    );
+}
+
+/// A cell a block puts in takes the style Excel would show it under: row 7
+/// of the feature fixture declares a custom format, style 1, so F7 takes it;
+/// column G is styled 2, so a cell put in under it takes that, in a row the
+/// sheet holds and in one being put in; and F4, under neither, takes none.
+/// A row put in carries its number and nothing else.
+#[test]
+fn a_cell_a_block_puts_in_takes_its_rows_style_else_its_columns_else_none() {
+    let package = copy_of("styled", "feature.xlsx");
+    let values = csv(&package, "styled.csv", "1,2\n\n3,4\n5\n");
+
+    let out = block(&package, "Inputs!F4", &values, "number", &[]);
+
+    assert_eq!(out.0, 0, "{}", out.1);
+    let sheet = part_text(&package, SHEET1);
+    for expected in [
+        r#"<c r="F4"><v>1</v></c><c r="G4" s="2"><v>2</v></c></row>"#,
+        r#"<row r="6"><c r="F6"><v>3</v></c><c r="G6" s="2"><v>4</v></c></row>"#,
+        r#"<c r="F7" s="1"><v>5</v></c><c r="G7" s="3"/>"#,
+    ] {
+        assert!(sheet.contains(expected), "{expected}: {sheet}");
+    }
+}
+
+/// A worksheet part whose sheet data is `empty`, holding no rows, in a
+/// package of its own.
+fn holding_no_rows(label: &str, empty: &str) -> support::workspace::Copied {
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1"/>{empty}<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>"#
+    );
+    built(label, |workspace| {
+        let bare = workspace.sheet_package("bare.xlsx", "", r#"<c r="A1"><v>1</v></c>"#);
+        workspace
+            .like("empty.xlsx", &bare)
+            .with_part(SHEET1, &sheet)
+            .written()
+    })
+}
+
+/// A sheet holding no rows, its sheet data written self-closing or open and
+/// closed, takes a block's rows as it takes a single cell's: the element is
+/// opened where it is self-closing, and each row goes in in row order. A
+/// block giving values in one row is byte for byte the batch of single-cell
+/// writes it stands for; one giving values in two is held to the text a
+/// single cell's write gives each row.
+#[test]
+fn a_block_into_a_sheet_holding_no_rows_opens_its_sheet_data() {
+    for (label, empty) in [
+        ("closed", "<sheetData/>"),
+        ("open", "<sheetData></sheetData>"),
+    ] {
+        let (blocked, single) = (
+            holding_no_rows(label, empty),
+            holding_no_rows(&format!("{label}-singly"), empty),
+        );
+        let text = "1,x\n";
+        let values = csv(&blocked, "empty.csv", text);
+
+        let out = block(&blocked, "Inputs!B2", &values, "auto", &[]);
+        let one_by_one = applied(
+            &single,
+            &format!("[{}]", singles("Inputs", (2, 2), text, "auto").join(",")),
+        );
+
+        assert_eq!(out.0, 0, "{label}: {}", out.1);
+        assert_eq!(one_by_one.0, 0, "{label}: {}", one_by_one.1);
+        assert_same_parts(&single, &blocked);
+
+        let two_rows = holding_no_rows(&format!("{label}-rows"), empty);
+        let values = csv(&two_rows, "rows.csv", "1,x\n\n,2\n");
+        let out = block(&two_rows, "Inputs!B2", &values, "auto", &[]);
+        assert_eq!(out.0, 0, "{label}: {}", out.1);
+        assert!(
+            part_text(&two_rows, SHEET1).contains(concat!(
+                r#"<sheetData><row r="2"><c r="B2"><v>1</v></c><c r="C2" t="inlineStr">"#,
+                r#"<is><t>x</t></is></c></row><row r="4"><c r="C4"><v>2</v></c></row></sheetData>"#
+            )),
+            "{label}: {}",
+            part_text(&two_rows, SHEET1)
+        );
+    }
+}
+
+/// The same block over two rows, held to the batch of single-cell writes it
+/// stands for. That batch fails on master as it is: two `set`s into two rows
+/// of a self-closing sheet data element each open the element, and the two
+/// splices overlap.
+#[test]
+#[ignore = "a batch of single-cell sets into two rows of a self-closing <sheetData/> fails \
+            as internal (two splices overlap), a fault in the single-cell path that predates \
+            blocks"]
+fn a_block_into_two_rows_of_an_empty_sheet_data_is_its_batch_of_single_cell_writes() {
+    let (blocked, single) = (
+        holding_no_rows("closed", "<sheetData/>"),
+        holding_no_rows("closed-singly", "<sheetData/>"),
+    );
+    let text = "1,x\n\n,2\n";
+    let values = csv(&blocked, "empty.csv", text);
+
+    let out = block(&blocked, "Inputs!B2", &values, "auto", &[]);
+    let one_by_one = applied(
+        &single,
+        &format!("[{}]", singles("Inputs", (2, 2), text, "auto").join(",")),
+    );
+
+    assert_eq!(out.0, 0, "{}", out.1);
+    assert_eq!(one_by_one.0, 0, "{}", one_by_one.1);
+    assert_same_parts(&single, &blocked);
+}
+
+/// Another operation in the batch putting a cell into a row the block also
+/// writes into, outside the block, makes one row of the two and not two: a
+/// row the sheet does not hold, inside the block's rows and after the last,
+/// and a row it holds. Each batch is byte for byte the batch of single-cell
+/// writes it stands for.
+#[test]
+fn a_row_another_operation_puts_in_is_the_row_the_block_writes_into() {
+    let text = "1,2\n3,4\n5,6\n";
+    for (label, top_left, other) in [
+        ("between", (6, 5), "Inputs!J6"),
+        ("held", (6, 4), "Inputs!J5"),
+        ("after", (6, 8), "Inputs!J9"),
+        ("below", (6, 8), "Inputs!J12"),
+        ("above", (6, 8), "Inputs!J6"),
+    ] {
+        let blocked = copy_of(label, "feature.xlsx");
+        let single = copy_of(&format!("{label}-singly"), "feature.xlsx");
+        let values = csv(&blocked, "shared.csv", text);
+        let set_other =
+            format!(r#"{{"op": "set", "target": "{other}", "type": "number", "value": "99"}}"#);
+        let target = format!("Inputs!{}{}", letter(top_left.0), top_left.1);
+
+        let out = applied(
+            &blocked,
+            &format!(
+                r#"[{set_other}, {{"op": "set", "target": "{target}", "type": "auto", "csv": "{}"}}]"#,
+                values.display()
+            ),
+        );
+        let mut each = singles("Inputs", top_left, text, "auto");
+        each.insert(0, set_other.clone());
+        let one_by_one = applied(&single, &format!("[{}]", each.join(",")));
+
+        assert_eq!(out.0, 0, "{label}: {}", out.1);
+        assert_eq!(one_by_one.0, 0, "{label}: {}", one_by_one.1);
+        assert_same_parts(&single, &blocked);
+    }
+}
+
+/// Two blocks side by side over the rows a sheet does not hold put each row
+/// in once, holding the cells of both.
+#[test]
+fn two_blocks_over_one_row_the_sheet_does_not_hold_put_it_in_once() {
+    let blocked = copy_of("beside", "feature.xlsx");
+    let single = copy_of("beside-singly", "feature.xlsx");
+    let (left, right) = ("1,2\n3,4\n", "a\n\nb\n");
+    let (left_csv, right_csv) = (
+        csv(&blocked, "left.csv", left),
+        csv(&blocked, "right.csv", right),
+    );
+
+    let out = applied(
+        &blocked,
+        &format!(
+            r#"[{{"op": "set", "target": "Inputs!I8", "type": "auto", "csv": "{}"}},
+                {{"op": "set", "target": "Inputs!B6", "type": "auto", "csv": "{}"}}]"#,
+            right_csv.display(),
+            left_csv.display()
+        ),
+    );
+    let mut each = singles("Inputs", (9, 8), right, "auto");
+    each.extend(singles("Inputs", (2, 6), left, "auto"));
+    let one_by_one = applied(&single, &format!("[{}]", each.join(",")));
+
+    assert_eq!(out.0, 0, "{}", out.1);
+    assert_eq!(one_by_one.0, 0, "{}", one_by_one.1);
+    assert_same_parts(&single, &blocked);
+}
+
+/// A sheet with no sheet data element has nowhere to put a cell: a block
+/// giving one a value is refused as a single `set` of it is, naming the
+/// first, and nothing is written.
+#[test]
+fn a_block_into_a_sheet_with_no_sheet_data_is_refused_as_a_set_is() {
+    let package = built("nowhere", |workspace| {
+        let bare = workspace.sheet_package("bare.xlsx", "", r#"<c r="A1"><v>1</v></c>"#);
+        workspace
+            .like("nowhere.xlsx", &bare)
+            .with_part(
+                SHEET1,
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1"/></worksheet>"#,
+            )
+            .written()
+    });
+    let before = std::fs::read(&*package).expect("the package reads");
+    let values = csv(&package, "nowhere.csv", ",\n,7\n");
+
+    let out = block(&package, "Inputs!A1", &values, "number", &[]);
 
     let message = refused(&out, 3, "not_found");
-    assert!(message.contains("Sheet1!B3"), "{message}");
-    assert_same_bytes(&fixture("plain.xlsx"), &package);
+    assert!(
+        message.contains("no cell Inputs!B2 to write to"),
+        "{message}"
+    );
+    assert!(message.contains("has no sheet data element"), "{message}");
+    assert_eq!(std::fs::read(&*package).expect("the package reads"), before);
 }
 
 /// With the licence, a block takes a whole shared group, master and all, and

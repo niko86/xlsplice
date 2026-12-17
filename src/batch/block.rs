@@ -15,10 +15,18 @@
 //!
 //! A formula under a block is held to the range clear's rules, by the range
 //! clear's own judgement ([`super::range::judged`]): refused without the
-//! licence, and with it taken out whole or refused as a _cut_. A block reading
-//! a value into a cell the sheet does not hold is refused for now, naming the
-//! first; an empty field over one asks nothing of it, as a clear of an absent
-//! cell does not.
+//! licence, and with it taken out whole or refused as a _cut_.
+//!
+//! A field giving a value to a cell the sheet does not hold puts the cell in,
+//! and the row it sits in where the sheet does not hold that either: an
+//! _insertion_, put where a single `set` of the cell would put it and styled
+//! as it would style it, by the same functions. An empty field over one puts
+//! nothing in, as a clear of an absent cell does not. In the two passes the
+//! first counts every insertion as the rows pass and the second writes each
+//! as it passes the place it goes, so the rows a block puts in are never held
+//! ([`crate::two_passes`]); on the tree each is a splice, and the cells of a
+//! row the part does not hold go to the batch, which puts the row in once
+//! with any other operation's cells in it.
 //!
 //! The file is read three times: once before any part is, for the range it
 //! covers and to read every field under the write type, so that the batch can
@@ -31,17 +39,17 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use super::range::{Swept, judged, spelled};
-use super::{Asked, Opened, PartEdit, WriteType, uncalculated};
+use super::{Asked, Opened, PartEdit, WriteType, nowhere_to_put, uncalculated};
 use crate::array_formulas::ArrayFormulas;
 use crate::calc_chain::Taken;
 use crate::csv::Records;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, MAX_COLUMN, MAX_ROW};
-use crate::splice::Splice;
-use crate::sweep::{self, Cells, Census, Fields, Rule, Sweep};
+use crate::splice::{Element, Splice};
+use crate::sweep::{self, Absent, Cells, Census, Fields, Rule, Sweep};
 use crate::target::Resolution;
 use crate::workbook::DateSystem;
-use crate::worksheet::{self, Worksheet};
+use crate::worksheet::{self, Located, NewCell, Worksheet};
 
 /// What a block came to, for its report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +62,8 @@ pub struct Block {
     pub written: usize,
     /// How many cells an empty field emptied that held something.
     pub cleared: usize,
-    /// How many cells it put in. None yet: a block reaching a cell the
-    /// sheet does not hold is refused.
+    /// How many cells it put in, each a cell the sheet did not hold that it
+    /// gave a value.
     pub inserted: usize,
     /// How many formulas it took out, each with its calc chain entry.
     pub formulas: usize,
@@ -182,14 +190,18 @@ pub(super) fn shaped(fields: &Fields, at: &Resolution) -> Result<Area> {
 }
 
 /// The edits that write the block of the file `fields` names over the range
-/// `area`, whose top-left cell is `at`, and take the formulas it replaces out
+/// `area`, whose top-left cell is `at`, put in the cells and rows it gives
+/// values that the sheet does not hold, and take the formulas it replaces out
 /// of the calc chain.
 ///
 /// Where the first pass walked the part, the block is a sweep, and what it
-/// needs of the sheet is the census the walk took of it (ADR-0012); where the
-/// tree reads the part, the same census is taken off the tree, and the block
-/// is a splice a cell. Either way the census is judged here, by the one
-/// function, so the two paths refuse alike and count alike.
+/// needs of the sheet is the census the walk took of it (ADR-0012), with what
+/// the second pass needs to put cells in ([`Absent`]); where the tree reads
+/// the part, the same census is taken off the tree, and the block is a splice
+/// a cell, its cells in rows the part does not hold handed to the batch to
+/// put in with every other operation's ([`Asked::into_new_rows`]). Either way
+/// the census is judged here, by the one function, so the two paths refuse
+/// alike and count alike.
 pub(super) fn written<R: Read + Seek>(
     fields: Fields,
     at: Option<Resolution>,
@@ -202,33 +214,33 @@ pub(super) fn written<R: Read + Seek>(
             "a block names a range of cells, and this one was handed none".to_owned(),
         ));
     };
-    let (census, arrays, splices) = match opened.census(&at.part, area) {
+    let (census, shape, tree) = match opened.census(&at.part, area) {
         Some(census) => {
-            let arrays = opened.read_part(&at.part, |xml| {
-                let document = worksheet::parsed(xml)?;
-                Worksheet::of(&document)?;
-                Ok(ArrayFormulas::of(&document))
-            })?;
-            (census, arrays, None)
+            let shape = opened.read_part(&at.part, |xml| Shape::of(xml, area))?;
+            (census, shape, None)
         }
         None => {
-            let (census, arrays, splices) =
+            let (census, shape, tree) =
                 opened.read_part(&at.part, |xml| counted_off_the_tree(xml, area, &fields))?;
-            (census, arrays, Some(splices))
+            (census, shape, Some(tree))
         }
     };
-    refused(&census, &arrays, &at, area, licensed).map_err(|err| err.within(&at.part))?;
+    refused(&census, &shape, &at, area, licensed).map_err(|err| err.within(&at.part))?;
 
-    let edit = match splices {
-        Some(splices) => PartEdit::Splice(splices),
-        None => PartEdit::Sweep {
-            sweeps: vec![Sweep::Cells(Cells {
-                area,
-                rule: Rule::Block(fields),
-                counted: census.counted,
-            })],
-            splices: Vec::new(),
-        },
+    let (edit, into_new_rows) = match tree {
+        Some(tree) => (PartEdit::Splice(tree.splices), tree.new_rows),
+        None => (
+            PartEdit::Sweep {
+                sweeps: vec![Sweep::Cells(Cells {
+                    area,
+                    rule: Rule::Block(fields),
+                    counted: census.counted,
+                    absent: shape.absent,
+                })],
+                splices: Vec::new(),
+            },
+            Vec::new(),
+        ),
     };
     let mut parts = vec![(at.part.clone(), edit)];
     if census.counted.formulas > 0 {
@@ -242,62 +254,103 @@ pub(super) fn written<R: Read + Seek>(
             area,
             written: counted.values,
             cleared: counted.cells - counted.values,
-            inserted: 0,
+            inserted: counted.inserted,
             formulas: counted.formulas,
         }),
         at: Some(at),
         parts,
-        into_a_new_row: None,
+        into_new_rows,
         cleared: None,
     })
+}
+
+/// What a block asks of its sheet besides its census: the array formulas and
+/// data tables the part holds, which its guards ask about, whether the part
+/// has sheet data to put a cell into, and what a cell or row put in is
+/// written with.
+struct Shape {
+    arrays: ArrayFormulas,
+    sheet_data: bool,
+    absent: Absent,
+}
+
+impl Shape {
+    /// The shape of the part whose text is `xml`, for a block over `area`.
+    fn of(xml: &str, area: Area) -> Result<Self> {
+        let document = worksheet::parsed(xml)?;
+        let sheet = Worksheet::of(&document)?;
+        let prefix = match sheet.sheet_data() {
+            Some(data) => Element::of(data, xml)?.prefix().to_owned(),
+            None => String::new(),
+        };
+        let area = area.top_left_first();
+        Ok(Shape {
+            arrays: ArrayFormulas::of(&document),
+            sheet_data: sheet.sheet_data().is_some(),
+            absent: Absent {
+                prefix,
+                columns: (area.anchor().column()..=area.far_corner().column())
+                    .map(|column| sheet.column_style(column))
+                    .collect(),
+            },
+        })
+    }
 }
 
 /// Every refusal of the block over `area` that the sheet decides, made on
 /// what the first pass counted of it (or the tree did), before anything is
 /// written: the range clear's, for the formulas it meets, and then a cell it
-/// gives a value that the sheet does not hold.
+/// gives a value in a sheet with no sheet data to put it in, as a single
+/// cell's write of it is refused. The one home of a block's own refusals of
+/// its range.
 fn refused(
     census: &Census,
-    arrays: &ArrayFormulas,
+    shape: &Shape,
     at: &Resolution,
     area: Area,
     licensed: bool,
 ) -> Result<()> {
-    judged(census, arrays, at, area, licensed, Swept::Block)?;
-    // Where a block would put a cell in: not yet done (#122).
-    if let Some(missing) = census.missing {
-        let missing = Address {
+    judged(census, &shape.arrays, at, area, licensed, Swept::Block)?;
+    match census.missing {
+        Some(missing) if !shape.sheet_data => Err(nowhere_to_put(&Address {
             sheet: at.address.sheet.clone(),
             cell: missing,
-        };
-        return Err(Error::not_found(format!(
-            "no cell {missing} to write to: the block {} gives it a value, and the sheet \
-             holds no cell there. A block writes only into the cells a sheet already holds; \
-             leave the field empty, or write the cell with a set of its own.",
-            spelled(&at.address.sheet, area)
-        )));
+        })),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// What a block comes to on a part the tree reads: the splices that write
+/// every cell of it the sheet holds and put in the cells it gives values in
+/// rows the sheet holds, and the cells it gives values in rows the sheet
+/// does not, which the batch puts in.
+struct OffTheTree {
+    splices: Vec<Splice>,
+    new_rows: Vec<NewCell>,
 }
 
 /// The census of the block over `area` taken off the tree of the part whose
-/// text is `xml`, the array formulas and data tables the part holds, and the
-/// splices that write every cell of the block the sheet holds: a block on a
-/// part the tree reads.
+/// text is `xml`, the shape of the part, and what the block comes to on it:
+/// a block on a part the tree reads.
 ///
 /// The file is read a row at a time, as the first pass reads it, and each
-/// row's cells are put through the sweep's rule with their fields.
+/// row's cells are put through the sweep's rule with their fields. Each cell
+/// it gives a value that the row does not hold is put in as a single cell's
+/// write puts it in, by the same functions.
 fn counted_off_the_tree(
     xml: &str,
     area: Area,
     fields: &Fields,
-) -> Result<(Census, ArrayFormulas, Vec<Splice>)> {
+) -> Result<(Census, Shape, OffTheTree)> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
     let mut held = sheet.held_in(area)?;
     held.sort_by_key(|(cell, _)| (cell.row(), cell.column()));
     let mut census = Census::default();
-    let mut splices = Vec::new();
+    let mut tree = OffTheTree {
+        splices: Vec::new(),
+        new_rows: Vec::new(),
+    };
     let mut rows = sweep::Rows::open(fields.clone(), area)?;
     let mut held = held.into_iter().peekable();
     for row in area.anchor().row()..=area.far_corner().row() {
@@ -306,16 +359,45 @@ fn counted_off_the_tree(
         while let Some((cell, node)) = held.next_if(|(cell, _)| cell.row() == row) {
             let ruled = sweep::rule(node, xml, cell, &rows.written(cell)?)?;
             census.held(cell, &ruled);
-            splices.extend(ruled.splices);
+            tree.splices.extend(ruled.splices);
             columns.push(cell);
         }
+        let missing = rows.missing(row, |cell| columns.contains(&cell))?;
+        let Some((first, _)) = missing.first() else {
+            continue;
+        };
         if let Some(record) = rows.current(row) {
             census.missing_in(area, row, record, |cell| columns.contains(&cell));
+        }
+        let into = match sheet.locate(*first)? {
+            Located::InRow(node) => Some(node),
+            Located::InSheetData(_) => None,
+            // Refused, as a single cell's write into it is.
+            Located::Nowhere => continue,
+            Located::Cell(_) => {
+                return Err(Error::internal(format!(
+                    "{first} was found missing from its row, and the row holds it"
+                )));
+            }
+        };
+        for (cell, written) in missing {
+            let style = worksheet::style_of_an_absent_cell(into, sheet.column_style(cell.column()));
+            match into {
+                Some(node) => tree
+                    .splices
+                    .push(worksheet::cell_inserted(node, xml, cell, style, &written)?),
+                None => tree.new_rows.push(NewCell {
+                    at: cell,
+                    style,
+                    written,
+                }),
+            }
         }
     }
     if !census.masters.is_empty() {
         sheet.shared_members(|group, cell| census.member(area, group, cell))?;
     }
     census.done();
-    Ok((census, ArrayFormulas::of(&document), splices))
+    let shape = Shape::of(xml, area)?;
+    Ok((census, shape, tree))
 }

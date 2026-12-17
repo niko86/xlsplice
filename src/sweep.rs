@@ -15,6 +15,16 @@
 //! The first of ADR-0012's two passes applies the rule to validate and
 //! count, and the second to write.
 //!
+//! A block also gives values to cells the sheet does not hold, and those are
+//! _insertions_, put in as a single cell's write puts one in, by the same
+//! functions: a cell into a row the sheet holds by
+//! [`worksheet::cell_inserted`] ([`inserted_into_row`]), and a row by
+//! [`worksheet::row_element`], each cell styled by
+//! [`worksheet::style_of_an_absent_cell`]. The first pass counts them as the
+//! rows pass ([`Counted::inserted`]), and what the second needs of the sheet
+//! to write them, the prefix its sheet data is written with and the style
+//! each column of the range takes, it finds once ([`Absent`]).
+//!
 //! The calc chain is swept too: the entries of the formulas a write takes
 //! out are named by sheet and cell, and filtered out as the chain passes
 //! ([`crate::calc_chain::streamed`]). The cells whose formulas a range takes
@@ -99,6 +109,31 @@ pub struct Cells {
     pub area: Area,
     pub rule: Rule,
     pub counted: Counted,
+    /// What a block puts cells and rows in with: nothing, for a range
+    /// clear, which puts none in.
+    pub absent: Absent,
+}
+
+/// What the second pass needs of a sheet to put in the cells and rows a
+/// block gives values the sheet does not hold, found by the first so that
+/// the second decides nothing: the namespace prefix the sheet data is
+/// written with, colon and all, which a row put in and its cells take, and
+/// the style the column definitions give each column of the range, from its
+/// first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Absent {
+    pub prefix: String,
+    pub columns: Vec<Option<u32>>,
+}
+
+impl Absent {
+    /// The style the column definitions give `column` of the range `area`.
+    pub fn column(&self, area: Area, column: u32) -> Option<u32> {
+        let first = area.top_left_first().anchor().column();
+        column
+            .checked_sub(first)
+            .and_then(|at| self.columns.get(at as usize).copied().flatten())
+    }
 }
 
 /// What a sweep of cells puts into each cell of its range.
@@ -229,23 +264,43 @@ impl Rows {
             .filter(|(at, _)| *at == row)
             .map(|(_, fields)| fields.as_slice())
     }
+
+    /// The sheet row the file's next row is bound for, where the range
+    /// reaches it: the first row not yet read.
+    pub fn unread(&self) -> Option<u32> {
+        (self.next <= self.area.far_corner().row()).then_some(self.next)
+    }
+
+    /// Each cell of sheet row `row`, the row last read to, that the rule
+    /// gives a value and that `held` says the sheet does not hold, in column
+    /// order, with what it is given: the cells of the row a block puts in.
+    pub fn missing(&self, row: u32, held: impl Fn(Cell) -> bool) -> Result<Vec<(Cell, Written)>> {
+        let Some(fields) = self.current(row) else {
+            return Ok(Vec::new());
+        };
+        missing(self.area, row, fields, held)
+            .map(|(cell, field)| Ok((cell, self.fields.written(field)?)))
+            .collect()
+    }
 }
 
-/// The first cell of sheet row `row`, in a block over `area` whose file's
-/// row bound for it holds `fields`, that is given a value and that `held`
-/// says the sheet does not hold: a cell a block would have to put in.
-fn first_missing(
+/// Each cell of sheet row `row`, in a block over `area` whose file's row
+/// bound for it holds `fields`, that is given a value and that `held` says
+/// the sheet does not hold, in column order, with its field: the cells a
+/// block puts in. An empty field puts nothing in, as the clear of a cell the
+/// sheet does not hold puts nothing in.
+fn missing(
     area: Area,
     row: u32,
     fields: &[String],
     held: impl Fn(Cell) -> bool,
-) -> Option<Cell> {
+) -> impl Iterator<Item = (Cell, &str)> {
     fields
         .iter()
         .zip(area.top_left_first().anchor().column()..)
         .filter(|(field, _)| !field.is_empty())
-        .filter_map(|(_, column)| Cell::new(column, row))
-        .find(|cell| !held(*cell))
+        .filter_map(move |(field, column)| Some((Cell::new(column, row)?, field.as_str())))
+        .filter(move |(cell, _)| !held(*cell))
 }
 
 /// What the first pass found of a range: how many cells the sheet holds in
@@ -262,9 +317,18 @@ pub struct Counted {
     pub values: usize,
     /// How many of them hold a formula, each of which the rule takes out.
     pub formulas: usize,
+    /// How many cells the sheet does not hold the rule gives a value, each
+    /// of which is put in: none, for a range clear.
+    pub inserted: usize,
 }
 
 impl Counted {
+    /// Whether the sweep changes a byte of its part: a cell it changes, or
+    /// one it puts in.
+    pub fn changes(&self) -> bool {
+        self.cells > 0 || self.inserted > 0
+    }
+
     /// One more cell element of the range, as [`rule`] found it: what both
     /// passes count, so that the second is held to the first.
     pub fn add(&mut self, ruled: &Ruled) {
@@ -373,8 +437,66 @@ pub fn ruled_row(root: &str, cells: &[(Cell, &str, Written)]) -> Result<Vec<(Rul
         .collect()
 }
 
+/// The row element `row`, as the part spells it, with the cells of it a
+/// sweep reaches put through [`rule`] and the cells it gives a value that the
+/// row does not hold put in: what a _block_ writes into a row the sheet holds
+/// that is missing a cell it gives a value. Answered with what the rule made
+/// of each cell of `cells`, in the same order, and the row's text as the
+/// write leaves it.
+///
+/// Each of `cells` is named by where its element starts in `row`, with the
+/// cell it is and what is written into it; each of `missing` is a cell, the
+/// style its column's definition gives it, and what goes in it. A missing
+/// cell goes in as a single cell's write puts one into its row,
+/// by [`worksheet::cell_inserted`], styled by
+/// [`worksheet::style_of_an_absent_cell`], so the two cannot come to differ.
+/// The row is parsed under `root`, as [`ruled_row`] parses a row's cells, so
+/// that every prefix the part declares there means here what it means there.
+pub fn inserted_into_row(
+    root: &str,
+    row: &str,
+    cells: &[(Cell, usize, Written)],
+    missing: &[(Cell, Option<u32>, Written)],
+) -> Result<(Vec<Ruled>, String)> {
+    let name = root_name(root).ok_or_else(|| {
+        Error::internal(format!("'{root}' is not the start tag of a root element"))
+    })?;
+    let close = format!("</{name}>");
+    let text = format!("{root}{row}{close}");
+    let document = worksheet::parsed(&text)?;
+    let element = document
+        .root_element()
+        .children()
+        .find(Node::is_element)
+        .ok_or_else(|| Error::internal("a row read as no element".to_owned()))?;
+    let mut splices = Vec::new();
+    let mut ruled = Vec::with_capacity(cells.len());
+    for (at, start, written) in cells {
+        let node = element
+            .children()
+            .find(|node| node.is_element() && node.range().start == root.len() + start)
+            .ok_or_else(|| {
+                Error::internal(format!("no cell element of row starts where {at} does"))
+            })?;
+        let one = rule(node, &text, *at, written)?;
+        splices.extend(one.splices.iter().cloned());
+        ruled.push(one);
+    }
+    for (at, column, written) in missing {
+        let style = worksheet::style_of_an_absent_cell(Some(element), *column);
+        splices.push(worksheet::cell_inserted(
+            element, &text, *at, style, written,
+        )?);
+    }
+    let left = splice::apply(&text, &splices)?;
+    let left = left
+        .get(root.len()..left.len() - close.len())
+        .ok_or_else(|| Error::internal("a row written lost its root".to_owned()))?;
+    Ok((ruled, left.to_owned()))
+}
+
 /// The qualified name a start tag opens, such as `worksheet` or `x:worksheet`.
-fn root_name(tag: &str) -> Option<&str> {
+pub(crate) fn root_name(tag: &str) -> Option<&str> {
     let name = tag.strip_prefix('<')?;
     let end = name
         .find(|ch: char| ch.is_whitespace() || ch == '/' || ch == '>')
@@ -394,8 +516,9 @@ pub struct Census {
     /// What the range holds, counted.
     pub counted: Counted,
     /// The first cell of the range, in row order, that the sheet does not
-    /// hold and the rule writes a value into: none for a range clear, which
-    /// puts no cell in.
+    /// hold and the rule writes a value into, which is put in: none for a
+    /// range clear, which puts no cell in. How many there are is counted
+    /// with the rest ([`Counted::inserted`]).
     pub missing: Option<Cell>,
     /// The first cell in the range holding a formula, in part order.
     pub first_formula: Option<Cell>,
@@ -425,9 +548,9 @@ impl Census {
 
     /// Sheet row `row` of a block over `area`, whose file's row bound for it
     /// holds `fields` and of whose cells `held` says which the sheet holds:
-    /// the first cell it gives a value and the sheet does not hold, kept
-    /// where none was found before. Rows are met in order, so the first
-    /// found is the first in row order.
+    /// each cell it gives a value and the sheet does not hold is counted, and
+    /// the first kept where none was found before. Rows are met in order, so
+    /// the first found is the first in row order.
     pub fn missing_in(
         &mut self,
         area: Area,
@@ -435,8 +558,9 @@ impl Census {
         fields: &[String],
         held: impl Fn(Cell) -> bool,
     ) {
-        if self.missing.is_none() {
-            self.missing = first_missing(area, row, fields, held);
+        for (cell, _) in missing(area, row, fields, held) {
+            self.missing.get_or_insert(cell);
+            self.counted.inserted += 1;
         }
     }
 

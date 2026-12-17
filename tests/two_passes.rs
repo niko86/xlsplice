@@ -232,6 +232,59 @@ fn a_block_of_100_000_rows_of_80_numbers_peaks_under_200_mb() {
     );
 }
 
+/// The same limit for a block that puts in every row it writes (#122): a
+/// sheet built here holding ten rows of twelve numbers, and a block of
+/// 100,000 rows of 80 numbers from a CSV file written below them, every row
+/// of it one the sheet does not hold. The rows put in are written as the
+/// second pass passes the sheet data's end, and never held.
+#[test]
+#[ignore = "builds a CSV file of 100,000 rows of 80 numbers and writes as many rows into a \
+            sheet, which takes minutes in a debug build: \
+            cargo test --release --test two_passes -- --ignored"]
+fn a_block_of_100_000_rows_of_80_numbers_into_rows_the_sheet_does_not_hold_peaks_under_200_mb() {
+    let workspace = Workspace::new("block-inserted");
+    let path = workspace.dir().join("block-inserted.xlsx");
+    let (held, rows, columns) = (10, 100_000, 80);
+    far_larger(&path, held, 12, 0, false).expect("the package is written");
+    let csv = workspace.dir().join("block.csv");
+    let mut file = BufWriter::new(File::create(&csv).expect("the CSV is created"));
+    let mut line = String::new();
+    for r in 1..=rows {
+        line.clear();
+        for column in 1..=columns {
+            if column > 1 {
+                line.push(',');
+            }
+            line.push_str(&format!("{}.5", r + column));
+        }
+        line.push('\n');
+        file.write_all(line.as_bytes()).expect("the CSV is written");
+    }
+    file.flush().expect("the CSV is written");
+    let package = path.to_str().expect("a temporary path is text");
+    let values = csv.to_str().expect("a temporary path is text");
+    let target = format!("Large!A{}", held + 1);
+
+    let started = std::time::Instant::now();
+    let peak = peak_of(&["set", package, &target, "--csv", values, "--type", "number"]);
+
+    eprintln!(
+        "a block of {rows} rows of {columns} numbers put in below {held} rows peaked at {peak} \
+         bytes and took {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    assert!(peak < LIMIT, "the block peaked at {peak} bytes");
+    let middle = format!("Large!CB{}", held + rows / 2);
+    let got = binary::run(&["get", package, &middle, "--json"]);
+    assert_eq!(exit_code(&got), 0);
+    assert_eq!(
+        json(&got)["cells"][0]["value"],
+        f64::from(rows / 2 + 80) + 0.5,
+        "{}",
+        json(&got)
+    );
+}
+
 /// Run the binary with `args` under `/usr/bin/time`, and answer the peak of
 /// its resident memory, in bytes, once it has succeeded.
 fn peak_of(args: &[&str]) -> u64 {

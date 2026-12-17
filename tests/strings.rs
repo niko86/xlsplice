@@ -295,6 +295,57 @@ fn a_report_holding_a_blank_carries_the_count_on_every_entry_and_no_other_does()
     assert_eq!(cleared.stdout, "Sheet1!B1\t\tSheet1!B1\ttrue\n");
 }
 
+/// A licensed range clear over a shared-string cell, with a blank in the
+/// same batch, leaves the string unused and the blank empties it; and the
+/// batch is a set over one snapshot, so the blank coming first answers the
+/// same. The range's references reach the blank through the splices the
+/// batch merged for the sheet, as a single-cell clear's do.
+#[test]
+fn a_range_clear_and_a_blank_in_one_batch_blank_the_strings_the_range_held_in_either_order() {
+    let ranged = || {
+        op::replacing(xlsplice::batch::Operation::Clear {
+            target: None,
+            range: Some("Sheet1!A1:B1".to_owned()),
+            replace_formula: false,
+        })
+    };
+    for (label, operations, blank_at) in [
+        ("range-first", vec![ranged(), op::blanking()], 1),
+        ("blank-first", vec![op::blanking(), ranged()], 0),
+    ] {
+        let package = copy_of(label, "plain.xlsx");
+
+        let body = applied(&package, Batch { operations });
+
+        assert_eq!(
+            body["operations"][blank_at]["strings"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            body["operations"][1 - blank_at]["cells"],
+            serde_json::json!(2)
+        );
+        assert_eq!(
+            body["operations"][1 - blank_at]["strings"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            body["operations"][blank_at]["cells"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            part_text(&package, SHARED_STRINGS),
+            part_text(&fixture("plain.xlsx"), SHARED_STRINGS).replacen(
+                PLAIN_TABLE,
+                PLAIN_BLANKED,
+                1
+            ),
+            "{label}"
+        );
+        assert_only_these_differ(&fixture("plain.xlsx"), &package, &[SHEET1, SHARED_STRINGS]);
+    }
+}
+
 /// A batch spells the operation with no target, and a document naming it is
 /// read like any other.
 #[test]

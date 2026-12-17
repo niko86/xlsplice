@@ -46,7 +46,7 @@
 //!
 //! The `clear` and `clear-dry` runs are #99's write: the package is built
 //! with a calc chain naming every formula, and the first two columns of
-//! formulas, a block of shared formulas filled down the whole sheet, are
+//! formulas, shared formulas filled down the whole sheet, are
 //! cleared in one batch with the licence to take formulas out, so the range
 //! is swept and the chain streams. `clear` writes it in place, both passes
 //! and the deflate; `clear-dry` is the first pass alone, as a dry run. Each
@@ -413,7 +413,7 @@ fn write(path: &Path, bytes: u64, rows: u32) -> xlsplice::Result<()> {
     Ok(())
 }
 
-/// Clear the first two columns of formulas, a block filled down the whole
+/// Clear the first two columns of formulas, shared formulas filled down the whole
 /// sheet, in one batch licensed to take formulas out, as `clear` does, and
 /// report: in place, or as a dry run where `dry_run`.
 fn clear(path: &Path, bytes: u64, rows: u32, dry_run: bool) -> xlsplice::Result<()> {

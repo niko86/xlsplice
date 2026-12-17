@@ -139,7 +139,7 @@ fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
     assert_eq!(json(&got)["cells"][0]["value"], 7, "{}", json(&got));
 }
 
-/// The same limit for the write #99 is about: a block of shared formulas
+/// The same limit for the write #99 is about: two columns of shared formulas
 /// filled down a million rows, two million formulas with their calc chain
 /// entries, cleared in one batch. The range is swept, and the chain streams,
 /// a third column of formulas left in it with every entry leaning on one
@@ -147,7 +147,7 @@ fn a_single_cell_write_to_a_sheet_far_larger_than_200_mb_peaks_under_200_mb() {
 #[test]
 #[ignore = "builds and writes 600 MB of sheet XML, which takes minutes in a debug build: \
             cargo test --release --test two_passes -- --ignored"]
-fn a_range_clear_of_a_block_filled_down_a_million_rows_peaks_under_200_mb() {
+fn a_range_clear_of_shared_formulas_filled_down_a_million_rows_peaks_under_200_mb() {
     let workspace = Workspace::new("filled-down");
     let path = workspace.dir().join("filled-down.xlsx");
     let rows = 1_000_000;

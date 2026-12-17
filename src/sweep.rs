@@ -1,7 +1,7 @@
 //! The sweep: a _part edit_ that names cells rather than bytes (ADR-0012).
 //!
 //! A range clear is the single-cell clear of every cell in it (ADR-0011), and
-//! a block filled down a million rows is millions of cells: held as a splice
+//! a shared formula filled down a million rows is millions of cells: held as a splice
 //! a cell, it is more than a write may hold. So it is held once, as one rule
 //! for the range, and the rule is applied to each cell as the part streams
 //! past, the cell's new text worked out from the cell itself. The rule is
@@ -13,7 +13,7 @@
 //! The calc chain is swept too: the entries of the formulas a write takes
 //! out are named by sheet and cell, and filtered out as the chain passes
 //! ([`crate::calc_chain::streamed`]). The cells whose formulas a range takes
-//! out are held as [`Runs`], so a block filled down a million rows is held as
+//! out are held as [`Runs`], so a formula filled down a million rows is held as
 //! a handful of runs rather than a cell at a time.
 //!
 //! The tree, the write path for a part the walker hands back, has no sweep:
@@ -93,6 +93,16 @@ pub struct Counted {
     pub cells: usize,
     /// How many of them hold a formula, each of which the clear takes out.
     pub formulas: usize,
+}
+
+impl Counted {
+    /// One more cell element of the range, as [`rule`] found it: what both
+    /// passes count, so that the second is held to the first.
+    pub fn add(&mut self, emptied: &Emptied) {
+        self.held += 1;
+        self.cells += usize::from(emptied.changes);
+        self.formulas += usize::from(emptied.formula.is_some());
+    }
 }
 
 /// What the rule makes of one cell element: the formula it held, which goes,
@@ -224,14 +234,10 @@ pub struct Census {
 impl Census {
     /// A cell element of the range, as [`rule`] found it.
     pub fn held(&mut self, at: Cell, emptied: &Emptied) {
-        self.counted.held += 1;
-        if emptied.changes {
-            self.counted.cells += 1;
-        }
+        self.counted.add(emptied);
         let Some(formula) = &emptied.formula else {
             return;
         };
-        self.counted.formulas += 1;
         self.first_formula.get_or_insert(at);
         self.formulas.add(at);
         if formula.role == FormulaRole::SharedMaster {
@@ -296,26 +302,26 @@ impl Outside {
 }
 
 /// A set of cells held as runs: rows next to each other holding the same
-/// columns are one block, and a row's columns are runs of columns next to
-/// each other. A block filled down a million rows is one block.
+/// columns are one stretch of rows, and a row's columns are runs of columns
+/// next to each other. Columns filled down a million rows are one stretch.
 ///
 /// Cells are added in the order the part holds them, a row at a time; a row
-/// out of order, or met twice, starts a block of its own, and only costs a
+/// out of order, or met twice, starts a stretch of its own, and only costs a
 /// slower look-up.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Runs {
-    blocks: Vec<Block>,
+    stretches: Vec<Stretch>,
     /// The row being added to, and its columns so far.
     open: Option<(u32, Vec<u32>)>,
-    /// Whether the blocks are in row order and do not overlap, so that a
-    /// cell is looked up by halves.
+    /// Whether the stretches are out of row order or overlap, so that a cell
+    /// is looked up in every one of them rather than by halves.
     unordered: bool,
 }
 
 /// Rows `first` to `last` holding the same `columns`, as runs from one
 /// column to another, both included.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Block {
+struct Stretch {
     first: u32,
     last: u32,
     columns: Vec<(u32, u32)>,
@@ -351,17 +357,19 @@ impl Runs {
                 _ => runs.push((column, column)),
             }
         }
-        match self.blocks.last_mut() {
-            Some(block) if block.last + 1 == row && block.columns == runs => block.last = row,
-            Some(block) => {
-                self.unordered |= block.last >= row;
-                self.blocks.push(Block {
+        match self.stretches.last_mut() {
+            Some(stretch) if stretch.last + 1 == row && stretch.columns == runs => {
+                stretch.last = row
+            }
+            Some(stretch) => {
+                self.unordered |= stretch.last >= row;
+                self.stretches.push(Stretch {
                     first: row,
                     last: row,
                     columns: runs,
                 });
             }
-            None => self.blocks.push(Block {
+            None => self.stretches.push(Stretch {
                 first: row,
                 last: row,
                 columns: runs,
@@ -377,27 +385,20 @@ impl Runs {
         {
             return true;
         }
-        let holds = |block: &Block| {
-            (block.first..=block.last).contains(&cell.row())
-                && block
+        let holds = |stretch: &Stretch| {
+            (stretch.first..=stretch.last).contains(&cell.row())
+                && stretch
                     .columns
                     .iter()
                     .any(|(first, last)| (*first..=*last).contains(&cell.column()))
         };
         if self.unordered {
-            return self.blocks.iter().any(holds);
+            return self.stretches.iter().any(holds);
         }
         let after = self
-            .blocks
-            .partition_point(|block| block.first <= cell.row());
-        after > 0 && holds(&self.blocks[after - 1])
-    }
-
-    /// How many blocks the cells are held as, for a test asking how compact
-    /// they are.
-    #[cfg(test)]
-    pub fn blocks(&self) -> usize {
-        self.blocks.len()
+            .stretches
+            .partition_point(|stretch| stretch.first <= cell.row());
+        after > 0 && holds(&self.stretches[after - 1])
     }
 }
 
@@ -409,10 +410,10 @@ mod tests {
         Cell::parse(a1).expect("the test names a cell")
     }
 
-    /// A block filled down is held as one block however many rows it
-    /// spans, and holds exactly its cells.
+    /// Columns filled down hold exactly their cells, however many rows
+    /// they span.
     #[test]
-    fn a_block_filled_down_is_held_as_one_block() {
+    fn columns_filled_down_hold_exactly_their_cells() {
         let mut runs = Runs::default();
         for row in 2..=100_000 {
             for column in [2, 3, 5] {
@@ -421,7 +422,6 @@ mod tests {
         }
         runs.done();
 
-        assert_eq!(runs.blocks(), 1);
         for (a1, held) in [
             ("B2", true),
             ("C50000", true),

@@ -378,7 +378,8 @@ impl Operation {
                     opened.read_part(&at.part, |xml| splices_of(xml, &at, &written, licensed))?;
                 let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
                 if wrote.replaced {
-                    parts.extend(uncalculated(opened, &at)?);
+                    let taken = Taken::Cell(at.address.cell);
+                    parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
                 }
                 Ok(Asked {
                     parts,
@@ -924,13 +925,7 @@ impl<R: Read + Seek> Opened<R> {
         sweeps: &[Sweep],
         reading: V,
     ) -> Result<V::Out> {
-        let ranges: Vec<_> = sweeps
-            .iter()
-            .filter_map(|sweep| match sweep {
-                Sweep::Cells { area, counted } => Some((*area, *counted)),
-                Sweep::Entries { .. } => None,
-            })
-            .collect();
+        let ranges = Sweep::ranges(sweeps)?;
         let mut reading = Emptying::new(reading, ranges.iter().map(|(area, _)| *area).collect());
         let planned = match self.skeleton(part) {
             Some(skeleton) => skeleton.planned(splices)?,
@@ -1743,8 +1738,9 @@ fn no_such_property<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Error
     ))
 }
 
-/// The edit that takes the cell `at` names out of the calc chain, where the
-/// package holds one that mentions it.
+/// The edit that takes the entries of `taken` on `sheet` out of the calc
+/// chain, where the package holds one: a formula one write replaced, or the
+/// formulas a range clear took out.
 ///
 /// The chain is a cache of the order the formulas were last calculated in, so
 /// an entry for a cell that no longer holds a formula is an inconsistency
@@ -1752,20 +1748,23 @@ fn no_such_property<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Error
 /// and a workbook that gives the sheet no number gives the chain no way to
 /// name it: rather than guess at which entry is which, the chain is left as it
 /// is, because a wrong entry removed is worse than a stale one kept.
-fn uncalculated<R: Read + Seek>(
+///
+/// In the two passes the chain is swept as it streams, every write's entries
+/// in one pass over it, and never read whole (ADR-0012); whether it mentions
+/// them is found then. On the tree it is read once, and spliced, and a chain
+/// that does not mention them is not edited at all.
+pub(crate) fn uncalculated<R: Read + Seek>(
     opened: &mut Opened<R>,
-    at: &Resolution,
+    sheet: &str,
+    taken: Taken,
 ) -> Result<Option<(String, PartEdit)>> {
-    let (Some(part), Some(sheet)) = (opened.calc_chain(), opened.sheet_number(&at.address.sheet))
-    else {
+    let (Some(part), Some(number)) = (opened.calc_chain(), opened.sheet_number(sheet)) else {
         return Ok(None);
     };
-    // In the two passes the chain is swept as it streams, every write's
-    // entries in one pass over it, and never read whole (ADR-0012).
     if opened.sweeps_the_chain() {
         let sweep = Sweep::Entries {
-            sheet,
-            taken: Taken::Cell(at.address.cell),
+            sheet: number,
+            taken,
         };
         return Ok(Some((
             part,
@@ -1775,9 +1774,8 @@ fn uncalculated<R: Read + Seek>(
             },
         )));
     }
-    let removal = opened.read_part(&part, |xml| {
-        calc_chain::without(xml, sheet, at.address.cell)
-    })?;
+    let taking = [(number, taken)];
+    let removal = opened.read_part(&part, |xml| calc_chain::without_all(xml, &taking))?;
     Ok(match removal.splices.is_empty() {
         true => None,
         false => Some((part, PartEdit::Splice(removal.splices))),

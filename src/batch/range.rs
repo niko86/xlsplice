@@ -29,13 +29,13 @@
 
 use std::io::{Read, Seek};
 
-use super::{Asked, Opened, Operation, PartEdit};
+use super::{Asked, Opened, Operation, PartEdit, uncalculated};
 use crate::array_formulas::{ArrayFormula, ArrayFormulas};
-use crate::calc_chain::{self, Taken};
+use crate::calc_chain::Taken;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
 use crate::splice::Splice;
-use crate::sweep::{self, Census, LISTED, Outside, Runs, Sweep};
+use crate::sweep::{self, Census, LISTED, Outside, Sweep};
 use crate::target::{Resolution, resolve_sheet};
 use crate::worksheet::{self, Worksheet};
 
@@ -172,7 +172,8 @@ pub(super) fn cleared<R: Read + Seek>(
     };
     let mut parts = vec![(at.part.clone(), edit)];
     if census.counted.formulas > 0 {
-        parts.extend(uncalculated(opened, &at.address.sheet, census.formulas)?);
+        let taken = Taken::Cells(census.formulas);
+        parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
     }
     Ok(Asked {
         cleared: Some(Cleared {
@@ -342,44 +343,6 @@ fn array_cut(
         quote_sheet_name(&anchor.sheet),
         formula.area().a1()
     ))
-}
-
-/// The edit that takes the entries of `cells` on `sheet` out of the calc
-/// chain, where the package holds one, in one pass over it.
-///
-/// In the two passes the chain is swept as it streams (ADR-0012); on the
-/// tree it is read once, and spliced. Left alone where the package holds no
-/// chain or the workbook gives the sheet no number, for the reason a
-/// single-cell clear leaves it alone: a wrong entry removed is worse than a
-/// stale one kept.
-fn uncalculated<R: Read + Seek>(
-    opened: &mut Opened<R>,
-    sheet: &str,
-    cells: Runs,
-) -> Result<Option<(String, PartEdit)>> {
-    let (Some(part), Some(number)) = (opened.calc_chain(), opened.sheet_number(sheet)) else {
-        return Ok(None);
-    };
-    let taken = Taken::Cells(cells);
-    if opened.sweeps_the_chain() {
-        let sweep = Sweep::Entries {
-            sheet: number,
-            taken,
-        };
-        return Ok(Some((
-            part,
-            PartEdit::Sweep {
-                sweeps: vec![sweep],
-                splices: Vec::new(),
-            },
-        )));
-    }
-    let taking = [(number, taken)];
-    let removal = opened.read_part(&part, |xml| calc_chain::without_all(xml, &taking))?;
-    Ok(match removal.splices.is_empty() {
-        true => None,
-        false => Some((part, PartEdit::Splice(removal.splices))),
-    })
 }
 
 /// Refuse a batch in which another operation names a cell a range clear

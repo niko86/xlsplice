@@ -1,5 +1,5 @@
 //! The calc chain: the order Excel last calculated a workbook's formulas in,
-//! and taking a cell out of it.
+//! and taking cells out of it, whole or as it streams.
 //!
 //! `xl/calcChain.xml` is a cache. It holds one entry per formula cell, in the
 //! order they were calculated, so that Excel can start from where it left off
@@ -56,25 +56,18 @@ pub enum Taken {
     Cells(Runs),
 }
 
-/// The splices that take the entry for `cell` on the sheet numbered `sheet` out
-/// of the chain whose text is `xml`.
+/// The splices that take every entry `taking` names, by sheet number, out of
+/// the chain whose text is `xml`, in one pass over it: the chain on the tree.
 ///
 /// An entry that names no sheet is on the sheet the entry before it named, so
 /// removing an entry that names one, where the next does not, would move the
-/// next entry to another sheet. It is given the number it was leaning on.
-pub fn without(xml: &str, sheet: u32, cell: Cell) -> Result<Removal> {
-    without_all(xml, &[(sheet, Taken::Cell(cell))])
-}
-
-/// The splices that take every entry `taking` names, by sheet number, out of
-/// the chain whose text is `xml`, in one pass over it.
-///
-/// What [`without`] does for one cell, done for many at once, and what it
-/// comes to is what taking them out one at a time would: an entry left
-/// standing after a run of entries taken out, and naming no sheet of its own,
-/// is given the number it was leaning on, once, whichever of the run it had
-/// been leaning on. A chain is read once however many cells go, rather than
-/// once a cell.
+/// next entry to another sheet: it is given the number it was leaning on.
+/// What taking many out at once comes to is what taking them out one at a
+/// time would: an entry left standing after a run of entries taken out, and
+/// naming no sheet of its own, is given the number it was leaning on, once,
+/// whichever of the run it had been leaning on. A chain is read once however
+/// many cells go, rather than once a cell. [`streamed`] does the same to a
+/// chain as it streams, by the same rule.
 pub fn without_all(xml: &str, taking: &[(u32, Taken)]) -> Result<Removal> {
     let document = parsed(xml)?;
     let mut unchaining = Unchaining::new(taking);
@@ -238,11 +231,6 @@ fn streamed_in(
     mut out: Option<&mut Out>,
     piece: usize,
 ) -> Result<Unchained> {
-    let not_xml = |err: &dyn std::fmt::Display| {
-        Error::unreadable(format!("the calc chain is not valid XML: {err}"))
-    };
-    let written =
-        |err: io::Error| Error::internal(format!("the calc chain cannot be written: {err}"));
     let mut reader = Reader::from_reader(Recorded {
         inner: BufReader::new(stored),
         kept: Vec::new(),
@@ -336,14 +324,12 @@ fn entries(
     text.extend_from_slice(head);
     text.extend_from_slice(held);
     text.extend_from_slice(close.as_bytes());
-    let text = String::from_utf8(text)
-        .map_err(|err| Error::unreadable(format!("the calc chain is not valid XML: {err}")))?;
+    let text = String::from_utf8(text).map_err(|err| not_xml(&err))?;
     let document = parsed(&text)?;
     let splices = unchaining.entries(&document, &text)?;
     if let Some(out) = out {
         let left = splice::apply(&text, &splices)?;
-        out(&left.as_bytes()[head.len()..left.len() - close.len()])
-            .map_err(|err| Error::internal(format!("the calc chain cannot be written: {err}")))?;
+        out(&left.as_bytes()[head.len()..left.len() - close.len()]).map_err(written)?;
     }
     Ok(())
 }
@@ -374,10 +360,19 @@ impl<R: Read> BufRead for Recorded<R> {
     }
 }
 
+/// What is said of a chain that is not XML, and why.
+fn not_xml(err: &dyn std::fmt::Display) -> Error {
+    Error::unreadable(format!("the calc chain is not valid XML: {err}"))
+}
+
+/// What is said of a chain that cannot be handed on as it streams.
+fn written(err: io::Error) -> Error {
+    Error::internal(format!("the calc chain cannot be written: {err}"))
+}
+
 /// The chain whose text is `xml`, parsed, refused where it is not one.
 fn parsed(xml: &str) -> Result<Document<'_>> {
-    let document = Document::parse(xml)
-        .map_err(|err| Error::unreadable(format!("the calc chain is not valid XML: {err}")))?;
+    let document = Document::parse(xml).map_err(|err| not_xml(&err))?;
     let root = document.root_element();
     if root.tag_name().name() != "calcChain" {
         return Err(Error::unreadable(format!(
@@ -394,8 +389,7 @@ fn parsed(xml: &str) -> Result<Document<'_>> {
 /// an entry out, and neither can see the other's, so whether the last one has
 /// gone is a question about the part rather than about any one of them.
 pub fn entries_in(xml: &str) -> Result<usize> {
-    let document = Document::parse(xml)
-        .map_err(|err| Error::unreadable(format!("the calc chain is not valid XML: {err}")))?;
+    let document = Document::parse(xml).map_err(|err| not_xml(&err))?;
     Ok(children(document.root_element(), "c").count())
 }
 
@@ -412,6 +406,10 @@ mod tests {
 
     fn at(a1: &str) -> Cell {
         Cell::parse(a1).expect("the test asks for a cell")
+    }
+
+    fn without(xml: &str, sheet: u32, cell: Cell) -> Result<Removal> {
+        without_all(xml, &[(sheet, Taken::Cell(cell))])
     }
 
     fn without_cell(xml: &str, sheet: u32, a1: &str) -> (String, usize) {
@@ -537,7 +535,7 @@ mod tests {
 
     /// The chain streamed, a few entries at a time, comes out as the whole
     /// chain spliced does: on three sheets, with entries naming no sheet of
-    /// their own after a run taken out, and a chunk ending inside the run.
+    /// their own after a run taken out, and a piece ending inside the run.
     #[test]
     fn a_chain_streamed_in_pieces_comes_out_as_the_whole_chain_spliced() {
         let xml = format!(
@@ -563,17 +561,17 @@ mod tests {
         let whole = without_all(&xml, &taking).expect("the chain must be readable");
         let spliced = splice::apply(&xml, &whole.splices).expect("the splices must apply");
 
-        for chunk in [1, 20, 64, 1 << 20] {
+        for piece in [1, 20, 64, 1 << 20] {
             let mut out = Vec::new();
             let mut written = |bytes: &[u8]| {
                 out.extend_from_slice(bytes);
                 Ok(())
             };
-            let streamed = streamed_in(xml.as_bytes(), &taking, Some(&mut written), chunk)
+            let streamed = streamed_in(xml.as_bytes(), &taking, Some(&mut written), piece)
                 .expect("the chain must be readable");
 
-            assert_eq!(String::from_utf8(out).expect("text"), spliced, "{chunk}");
-            assert_eq!(streamed.remaining, whole.remaining, "{chunk}");
+            assert_eq!(String::from_utf8(out).expect("text"), spliced, "{piece}");
+            assert_eq!(streamed.remaining, whole.remaining, "{piece}");
         }
         assert_eq!(
             spliced,

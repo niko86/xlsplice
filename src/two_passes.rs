@@ -625,8 +625,8 @@ fn within<'b>(bytes: &'b [u8], from: u64, cell: &Range<u64>) -> Result<&'b str> 
 /// handing `out` the part as the sweeps leave it, a piece at a time: the
 /// second pass over a part a range is cleared in.
 ///
-/// The walker reads the part, and what it reads is held until it is settled:
-/// everything in front of a row is settled when the row opens, and a row
+/// The walker reads the part, and what it reads is held until it can go out:
+/// everything in front of a row goes out when the row opens, and a row
 /// holding cells of a range when it closes, each of them replaced, as it
 /// goes out, by the text the sweep's rule leaves it with ([`sweep::emptied_row`],
 /// the function the first pass counted by). So what is held is a row and
@@ -637,7 +637,7 @@ fn within<'b>(bytes: &'b [u8], from: u64, cell: &Range<u64>) -> Result<&'b str> 
 /// other cells, or the rule answering otherwise, is a part that is not the
 /// one the first pass read, and fails.
 pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Result<()> {
-    let settling = RefCell::new(Settling {
+    let pending = RefCell::new(Pending {
         held: Vec::new(),
         start: 0,
         at: 0,
@@ -647,7 +647,7 @@ pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Resu
     });
     let mut sweeper = Sweeper {
         ranges,
-        settling: &settling,
+        pending: &pending,
         root: String::new(),
         number: 0,
         column: 0,
@@ -656,21 +656,20 @@ pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Resu
         waiting: ranges.iter().map(|(_, counted)| counted.held).sum(),
     };
     if sweeper.waiting == 0 {
-        settling.borrow_mut().holding = false;
+        pending.borrow_mut().holding = false;
     }
     let walked = walk::walk(
         Holding {
             inner: part,
-            settling: &settling,
+            pending: &pending,
         },
         &mut sweeper,
     );
     let met = std::mem::take(&mut sweeper.met);
-    let mut settling = settling.into_inner();
-    if let Some(failed) = settling.failed.take() {
+    let mut pending = pending.into_inner();
+    if let Some(failed) = pending.failed.take() {
         return Err(failed);
     }
-    let unreadable = |why: String| Error::internal(why);
     match walked {
         Ok(Walked::Done { failure: None, .. }) => {}
         Ok(Walked::Done {
@@ -678,18 +677,18 @@ pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Resu
             ..
         }) => return Err(failure),
         Ok(Walked::Tree) => {
-            return Err(unreadable(
+            return Err(Error::internal(
                 "the walker no longer reads the part as the first pass did".to_owned(),
             ));
         }
-        Err(err) => return Err(unreadable(err.to_string())),
+        Err(err) => return Err(Error::internal(err.to_string())),
     }
-    settling
-        .settle_all()
-        .map_err(|err| unreadable(err.to_string()))?;
+    pending
+        .send_all()
+        .map_err(|err| Error::internal(err.to_string()))?;
     for ((area, counted), met) in ranges.iter().zip(met) {
         if *counted != met {
-            return Err(unreadable(format!(
+            return Err(Error::internal(format!(
                 "range {} was counted as {counted:?} and is swept as {met:?}",
                 area.a1()
             )));
@@ -698,10 +697,10 @@ pub fn swept(part: impl Read, ranges: &[(Area, Counted)], out: &mut Out) -> Resu
     Ok(())
 }
 
-/// The bytes the walker has read and the second pass has not yet settled,
+/// The bytes the walker has read and the second pass has not yet sent out,
 /// shared between the reader the walker reads through and the visitor it
 /// reports to.
-struct Settling<'o> {
+struct Pending<'o> {
     held: Vec<u8>,
     /// How much of `held` has gone out.
     start: usize,
@@ -714,7 +713,7 @@ struct Settling<'o> {
     failed: Option<Error>,
 }
 
-impl Settling<'_> {
+impl Pending<'_> {
     /// Bytes the walker has just read.
     fn arrived(&mut self, bytes: &[u8]) -> io::Result<()> {
         // Moving what is held to the front is done once for every megabyte
@@ -726,12 +725,12 @@ impl Settling<'_> {
         self.held.extend_from_slice(bytes);
         match self.holding {
             true => Ok(()),
-            false => self.settle_all(),
+            false => self.send_all(),
         }
     }
 
     /// Everything in front of `to`, a place in the part, goes out.
-    fn settle(&mut self, to: u64) -> io::Result<()> {
+    fn send(&mut self, to: u64) -> io::Result<()> {
         let count = self.count(to)?;
         (self.out)(&self.held[self.start..self.start + count])?;
         self.start += count;
@@ -740,7 +739,7 @@ impl Settling<'_> {
     }
 
     /// Everything in front of `to` is passed over, and does not go out.
-    fn pass(&mut self, to: u64) -> io::Result<()> {
+    fn skip(&mut self, to: u64) -> io::Result<()> {
         self.start += self.count(to)?;
         self.at = to;
         Ok(())
@@ -766,27 +765,27 @@ impl Settling<'_> {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
-    fn settle_all(&mut self) -> io::Result<()> {
+    fn send_all(&mut self) -> io::Result<()> {
         let end = self.at + (self.held.len() - self.start) as u64;
-        self.settle(end)
+        self.send(end)
     }
 }
 
-/// What the walker reads the part through: every byte it reads is held for
-/// the second pass to settle.
+/// What the walker reads the part through: every byte it reads is held
+/// until the second pass sends it out.
 struct Holding<'s, 'o, R> {
     inner: R,
-    settling: &'s RefCell<Settling<'o>>,
+    pending: &'s RefCell<Pending<'o>>,
 }
 
 impl<R: Read> Read for Holding<'_, '_, R> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        let mut settling = self.settling.borrow_mut();
-        if let Some(failed) = &settling.failed {
+        let mut pending = self.pending.borrow_mut();
+        if let Some(failed) = &pending.failed {
             return Err(io::Error::other(failed.message().to_owned()));
         }
         let read = self.inner.read(into)?;
-        settling.arrived(&into[..read])?;
+        pending.arrived(&into[..read])?;
         Ok(read)
     }
 }
@@ -795,7 +794,7 @@ impl<R: Read> Read for Holding<'_, '_, R> {
 /// held can go out.
 struct Sweeper<'r, 's, 'o> {
     ranges: &'r [(Area, Counted)],
-    settling: &'s RefCell<Settling<'o>>,
+    pending: &'s RefCell<Pending<'o>>,
     root: String,
     number: u32,
     column: u32,
@@ -811,8 +810,8 @@ impl Sweeper<'_, '_, '_> {
     /// `result`, and if it failed, the walk stopped.
     fn stopping<T>(&self, result: Result<T>) -> Result<T> {
         if let Err(err) = &result {
-            let mut settling = self.settling.borrow_mut();
-            settling.failed.get_or_insert_with(|| err.clone());
+            let mut pending = self.pending.borrow_mut();
+            pending.failed.get_or_insert_with(|| err.clone());
         }
         result
     }
@@ -821,11 +820,11 @@ impl Sweeper<'_, '_, '_> {
     /// cells inside a range swept.
     fn row_swept(&mut self, range: Range<u64>) -> Result<()> {
         let io = |err: io::Error| Error::internal(err.to_string());
-        let mut settling = self.settling.borrow_mut();
+        let mut pending = self.pending.borrow_mut();
         let cells = self
             .row
             .iter()
-            .map(|(_, at, cell)| Ok((*at, settling.text(cell).map_err(io)?.to_owned())))
+            .map(|(_, at, cell)| Ok((*at, pending.text(cell).map_err(io)?.to_owned())))
             .collect::<Result<Vec<(Cell, String)>>>()?;
         let reading: Vec<(Cell, &str)> = cells
             .iter()
@@ -833,20 +832,17 @@ impl Sweeper<'_, '_, '_> {
             .collect();
         let emptied = sweep::emptied_row(&self.root, &reading)?;
         for ((which, _, cell), (emptied, left)) in self.row.iter().zip(emptied) {
-            let met = &mut self.met[*which];
-            met.held += 1;
-            met.cells += usize::from(emptied.changes);
-            met.formulas += usize::from(emptied.formula.is_some());
-            settling.settle(cell.start).map_err(io)?;
-            (settling.out)(left.as_bytes()).map_err(io)?;
-            settling.pass(cell.end).map_err(io)?;
+            self.met[*which].add(&emptied);
+            pending.send(cell.start).map_err(io)?;
+            (pending.out)(left.as_bytes()).map_err(io)?;
+            pending.skip(cell.end).map_err(io)?;
         }
-        settling.settle(range.end).map_err(io)?;
+        pending.send(range.end).map_err(io)?;
         self.waiting = self.waiting.saturating_sub(self.row.len());
         self.row.clear();
         if self.waiting == 0 {
-            settling.holding = false;
-            settling.settle_all().map_err(io)?;
+            pending.holding = false;
+            pending.send_all().map_err(io)?;
         }
         Ok(())
     }
@@ -868,12 +864,12 @@ impl Visit for Sweeper<'_, '_, '_> {
         self.number = self.stopping(number)?;
         self.column = 0;
         self.row.clear();
-        let settled = self
-            .settling
+        let sent = self
+            .pending
             .borrow_mut()
-            .settle(row.start)
+            .send(row.start)
             .map_err(|err| Error::internal(err.to_string()));
-        self.stopping(settled)
+        self.stopping(sent)
     }
 
     fn cell(&mut self, cell: &mut CellElement) -> Result<()> {

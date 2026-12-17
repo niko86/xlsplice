@@ -225,17 +225,70 @@ fn a_block_is_the_batch_of_its_cells_written_over_every_corpus_package() {
         return;
     };
 
-    let mut came_to = [0; 3];
+    let (mut came_to, mut widened) = ([0; 3], 0);
     for package in &packages {
-        came_to[writes_as_its_cells(package) as usize] += 1;
+        let (came, wider) = writes_as_its_cells(package);
+        came_to[came as usize] += 1;
+        widened += usize::from(wider);
     }
     eprintln!(
         "the corpus: {} block(s) came to the batch of single-cell writes they stand for, {} \
-         were refused as that batch was, and {} package(s) held no cell to start from",
+         were refused as that batch was, and {} package(s) held no cell to start from; {} \
+         block(s) of three by three cut a merged area, were refused for it, and were widened \
+         to take in whole every merged area they cut",
         came_to[CameTo::Matched as usize],
         came_to[CameTo::RefusedAlike as usize],
-        came_to[CameTo::Nowhere as usize]
+        came_to[CameTo::Nowhere as usize],
+        widened
     );
+}
+
+/// The merged areas of `sheet` in `package`, as the `merged` verb reads them.
+fn merged_areas(package: &Path, sheet: &str) -> Vec<Area> {
+    let read = under_json(verb::merged(
+        package,
+        &[unquote_sheet_name(sheet)],
+        &Trace::Off,
+    ));
+    assert_eq!(read.exit, 0, "{}", read.stdout);
+    envelope(&read)["sheets"][0]["areas"]
+        .as_array()
+        .map(|areas| {
+            areas
+                .iter()
+                .filter_map(|area| area["area"].as_str().and_then(Area::parse))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `area` holds some of `merged` and not all of it: what a block
+/// is refused over.
+fn cuts(area: Area, merged: Area) -> bool {
+    area.overlap(merged).is_some()
+        && !(area.contains(merged.anchor()) && area.contains(merged.far_corner()))
+}
+
+/// `area`, widened until it cuts none of `merges`: each it cuts taken in
+/// whole, over again until none is, since taking one in can cut another.
+fn taking_in_whole(mut area: Area, merges: &[Area]) -> Area {
+    while let Some(cut) = merges.iter().find(|merged| cuts(area, **merged)) {
+        let (near, far) = (area.anchor(), area.far_corner());
+        let (cut_near, cut_far) = (cut.anchor(), cut.far_corner());
+        area = Area::spanning(
+            Cell::new(
+                near.column().min(cut_near.column()),
+                near.row().min(cut_near.row()),
+            )
+            .expect("a cell on the grid"),
+            Cell::new(
+                far.column().max(cut_far.column()),
+                far.row().max(cut_far.row()),
+            )
+            .expect("a cell on the grid"),
+        );
+    }
+    area
 }
 
 /// Write a block of three by three cells, licensed to replace formulas, on
@@ -251,9 +304,16 @@ fn a_block_is_the_batch_of_its_cells_written_over_every_corpus_package() {
 /// and rows it does not hold (#122), and clears what is left. A second block
 /// in the same batch, of two rows of three, is written into the sheet's last
 /// two rows, after every row the sheet holds, which it puts in.
-fn writes_as_its_cells(package: &Path) -> CameTo {
+///
+/// A block covering only part of a merged area is refused (#123), where its
+/// cells one at a time are not. So where the three by three cuts one, it
+/// alone must be refused for it and write nothing; then the block is widened
+/// to take in whole every merged area it cuts, and that is the block held to
+/// its batch of single-cell writes. Whether it was widened is answered
+/// beside what it came to.
+fn writes_as_its_cells(package: &Path) -> (CameTo, bool) {
     let Some(present) = corpus::writable(package).and_then(|writable| writable.present) else {
-        return CameTo::Nowhere;
+        return (CameTo::Nowhere, false);
     };
     let (sheet, cell) = present
         .rsplit_once('!')
@@ -264,7 +324,12 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
         (from.row() + 2).min(MAX_ROW),
     )
     .expect("a cell on the grid");
-    let area = Area::spanning(from, to);
+    let three_by_three = Area::spanning(from, to);
+    let area = taking_in_whole(three_by_three, &merged_areas(package, sheet));
+    let widened = area != three_by_three;
+    if widened {
+        cut_is_refused(package, sheet, three_by_three);
+    }
     let read = under_json(verb::cells_filtered(
         package,
         &[unquote_sheet_name(sheet)],
@@ -342,7 +407,7 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
         }
         text
     };
-    let near = fields_of(from, to, &|cell: Cell| {
+    let near = fields_of(area.anchor(), area.far_corner(), &|cell: Cell| {
         valued.contains(&cell.a1()) || !(cell.column() + cell.row()).is_multiple_of(3)
     });
     let last = Cell::new(from.column(), MAX_ROW - 1).expect("a cell on the grid");
@@ -360,7 +425,7 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
     };
     let block = Batch {
         operations: vec![
-            block("block.csv", present.clone(), near),
+            block("block.csv", format!("{sheet}!{}", area.anchor()), near),
             block("far.csv", format!("{sheet}!{last}"), far),
         ],
     };
@@ -373,7 +438,7 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
         .err()
         .map(|err| err.code());
 
-    match (blocked_out, refused) {
+    let came_to = match (blocked_out, refused) {
         (Ok(_), None) => {
             assert_same_parts(&singly, &blocked);
             CameTo::Matched
@@ -386,7 +451,41 @@ fn writes_as_its_cells(package: &Path) -> CameTo {
         (blocked, refused) => panic!(
             "{what}: the block came to {blocked:?} and its cells one at a time to {refused:?}"
         ),
-    }
+    };
+    (came_to, widened)
+}
+
+/// A block over `area` of `sheet`, which cuts a merged area, is refused for
+/// it by the two passes and by the tree alike, and writes nothing.
+fn cut_is_refused(package: &Path, sheet: &str, area: Area) {
+    let workspace = Workspace::new("cut");
+    let (cut, cut_by_tree) = (
+        workspace.copy_from(package),
+        workspace.file(
+            "by-tree.xlsx",
+            &std::fs::read(package).expect("the package reads"),
+        ),
+    );
+    let width = (area.far_corner().column() - area.anchor().column() + 1) as usize;
+    let row = vec!["7.5"; width].join(",");
+    let rows = (area.far_corner().row() - area.anchor().row() + 1) as usize;
+    let text = format!("{row}\n").repeat(rows);
+    let batch = Batch::of(Operation::Set {
+        target: format!("{sheet}!{}", area.anchor()),
+        write_type: WriteType::Auto,
+        value: None,
+        csv: Some(workspace.file("cut.csv", text.as_bytes())),
+        replace_formula: true,
+    });
+    let what = format!("{}: block {sheet}!{}", package.display(), area.a1());
+
+    let Err(err) = both_ways(&cut, &cut_by_tree, &batch, &what) else {
+        panic!("{what}: a block cutting a merged area is refused");
+    };
+
+    assert_eq!(err.code(), xlsplice::ErrorCode::Refused, "{what}: {err}");
+    assert!(err.message().contains("merged area"), "{what}: {err}");
+    assert_same_bytes(package, &cut);
 }
 
 /// The corpus is vendor material and the repository is not where it, or

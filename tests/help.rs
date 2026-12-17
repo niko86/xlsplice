@@ -38,8 +38,9 @@ fn stage(label: &str) -> Workspace {
         BATCH,
         br#"[{"op": "set", "target": "Inputs!A1", "type": "number", "value": "42"}]"#,
     );
-    // A block's values, for two cells the staged sheet holds from B2.
-    workspace.file(VALUES, b"7,S-001\n");
+    // A block's values from B2, over the whole of the staged sheet's merged
+    // area B2:C3, since a block covering only part of one is refused.
+    workspace.file(VALUES, b"7,S-001\n8,S-002\n");
     workspace
 }
 

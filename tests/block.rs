@@ -16,8 +16,11 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use support::binary::{self, exit_code, json};
-use support::container::{CALC_CHAIN, SHEET1, assert_same_bytes, assert_same_parts, part_text};
-use support::workspace::{ARRAY_OVER_E1_G1, built, copy_of, fixture};
+use support::container::{
+    CALC_CHAIN, CONTENT_TYPES, SHEET1, assert_same_bytes, assert_same_parts, part_text,
+};
+use support::workspace::{ARRAY_OVER_E1_G1, Copied, built, copy_of, fixture};
+use xlsplice::batch::{self, Batch, Operation, WritePath, WriteType};
 
 /// Write `text` as a CSV file beside `package`, and answer its path.
 fn csv(package: &Path, name: &str, text: &str) -> PathBuf {
@@ -407,6 +410,213 @@ fn a_block_over_a_formula_is_refused_as_a_range_clear_is() {
             before,
             "{target}"
         );
+    }
+}
+
+/// The feature fixture with a table on its Inputs sheet over A9:B11, whose
+/// `displayName` is Samples and whose `name` is Table1: row 9 names its two
+/// columns, put in after the sheet's last row, and rows 10 and 11, its body,
+/// are rows the sheet does not hold. `header` is its `headerRowCount`,
+/// absent where it is `None`, which is a header row of one.
+///
+/// No fixture holds a table, so the table part, the worksheet's relationship
+/// to it, its content type and the worksheet's `<tableParts>` are put in
+/// here, each by an edit that must change its part.
+fn with_a_table(label: &str, header: Option<&str>) -> Copied {
+    let count = header
+        .map(|count| format!(r#" headerRowCount="{count}""#))
+        .unwrap_or_default();
+    let filter = match header {
+        Some("0") => "",
+        _ => r#"<autoFilter ref="A9:B11"/>"#,
+    };
+    let table = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            "\n",
+            r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
+            r#"id="1" name="Table1" displayName="Samples" ref="A9:B11"{count} "#,
+            r#"totalsRowShown="0">{filter}<tableColumns count="2">"#,
+            r#"<tableColumn id="1" name="Depth"/><tableColumn id="2" name="Moisture"/>"#,
+            r#"</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" "#,
+            r#"showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#
+        ),
+        count = count,
+        filter = filter
+    );
+    let name = format!("{label}.xlsx");
+    built(label, |workspace| {
+        workspace.feature_edited(
+            &name,
+            &[
+                (
+                    SHEET1,
+                    "</row></sheetData>",
+                    concat!(
+                        r#"</row><row r="9"><c r="A9" t="inlineStr"><is><t>Depth</t></is></c>"#,
+                        r#"<c r="B9" t="inlineStr"><is><t>Moisture</t></is></c></row></sheetData>"#
+                    ),
+                ),
+                (
+                    SHEET1,
+                    "</worksheet>",
+                    r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/_rels/sheet1.xml.rels",
+                    "",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                        "\n",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" "#,
+                        r#"Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" "#,
+                        r#"Target="../tables/table1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("xl/tables/table1.xml", "", &table),
+                (
+                    CONTENT_TYPES,
+                    "</Types>",
+                    concat!(
+                        r#"<Override PartName="/xl/tables/table1.xml" "#,
+                        r#"ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#,
+                        "</Types>"
+                    ),
+                ),
+            ],
+        )
+    })
+}
+
+/// The edits a block is refused over decide nothing on the way to them, so
+/// the block over `target` of `text` must be refused alike by the two passes
+/// and by the tree, in the same words; the binary must then refuse it as
+/// `refused`, saying `says`, and leave the package as it was.
+fn refused_on_either_path(package: &Path, target: &str, text: &str, says: &str) {
+    let before = std::fs::read(package).expect("the package reads");
+    let values = csv(package, "refused.csv", text);
+    let asked = Batch::of(Operation::Set {
+        target: target.to_owned(),
+        write_type: WriteType::Auto,
+        value: None,
+        csv: Some(values.clone()),
+        replace_formula: false,
+    });
+    let decided = |write_path: WritePath| match batch::decide(package, &asked, write_path) {
+        Ok(_) => panic!("{target}: the block is refused by either path"),
+        Err(err) => err,
+    };
+    let (two_passes, tree) = (decided(WritePath::TwoPasses), decided(WritePath::Tree));
+    assert_eq!(two_passes, tree, "{target}");
+
+    let out = block(package, target, &values, "auto", &[]);
+
+    let message = refused(&out, 4, "refused");
+    assert!(message.contains(says), "{target}: {message}");
+    assert_eq!(message, two_passes.message(), "{target}");
+    assert_eq!(
+        std::fs::read(package).expect("the package reads"),
+        before,
+        "{target}"
+    );
+}
+
+/// A block covering only part of a merged area is refused, naming the area,
+/// and writes nothing: one over a column of it, one over a corner of it, and
+/// one over a single cell of it that is not where its value is held. The
+/// feature fixture's Inputs sheet merges B2:C3.
+#[test]
+fn a_block_cutting_a_merged_area_is_refused_naming_the_area() {
+    for (target, text) in [
+        ("Inputs!B2", "1\n2\n"),
+        ("Inputs!A1", "1,2\n3,4\n"),
+        ("Inputs!C3", "x\n"),
+    ] {
+        let package = copy_of("merge-cut", "feature.xlsx");
+        refused_on_either_path(
+            &package,
+            target,
+            text,
+            "covers only part of the merged area Inputs!B2:C3",
+        );
+    }
+}
+
+/// A block over the whole of a merged area, or more, is written as the batch
+/// of single-cell writes it stands for, and the area stays merged.
+#[test]
+fn a_block_wholly_covering_a_merged_area_is_written_and_the_area_stays_merged() {
+    for (target, top_left, text) in [
+        ("Inputs!B2", (2, 2), "1,2\n3,4\n"),
+        ("Inputs!B1", (2, 1), ",\n5,\n,6\n"),
+    ] {
+        let blocked = copy_of("merge-whole", "feature.xlsx");
+        let single = copy_of("merge-whole-singly", "feature.xlsx");
+        let values = csv(&blocked, "whole.csv", text);
+
+        let out = block(&blocked, target, &values, "auto", &[]);
+        let one_by_one = applied(
+            &single,
+            &format!("[{}]", singles("Inputs", top_left, text, "auto").join(",")),
+        );
+
+        assert_eq!(out.0, 0, "{target}: {}", out.1);
+        assert_eq!(one_by_one.0, 0, "{}", one_by_one.1);
+        assert_same_parts(&single, &blocked);
+        let (exit, body) = run(&[
+            "merged",
+            blocked.to_str().expect("a temporary path is text"),
+            "Inputs",
+        ]);
+        assert_eq!(exit, 0, "{body}");
+        assert_eq!(
+            body["sheets"][0]["areas"][0]["area"],
+            serde_json::json!("B2:C3"),
+            "{body}"
+        );
+    }
+}
+
+/// A block over any cell of a table's header row is refused, naming the
+/// table by its display name with its range, and writes nothing: one over a
+/// header cell alone, and one reaching up into the header row from the body.
+#[test]
+fn a_block_over_a_tables_header_row_is_refused_naming_the_table() {
+    for (target, text) in [("Inputs!B9", "x\n"), ("Inputs!A8", "1\n2\n")] {
+        let package = with_a_table("header", None);
+        refused_on_either_path(
+            &package,
+            target,
+            text,
+            "header row of the table Samples, Inputs!A9:B11",
+        );
+    }
+}
+
+/// A table's body may be written: a block over it, and a block over the top
+/// row of a table with no header row, which has none to refuse, are each the
+/// batch of single-cell writes they stand for.
+#[test]
+fn a_block_over_a_tables_body_is_its_batch_of_single_cell_writes() {
+    for (header, target, top_left, text) in [
+        (None, "Inputs!A10", (1, 10), "1,2\nS-001,3\n"),
+        (Some("1"), "Inputs!B10", (2, 10), "7\n"),
+        (Some("0"), "Inputs!A9", (1, 9), "4,x\n5\n"),
+    ] {
+        let blocked = with_a_table("body", header);
+        let single = with_a_table("body-singly", header);
+        let values = csv(&blocked, "body.csv", text);
+
+        let out = block(&blocked, target, &values, "auto", &[]);
+        let one_by_one = applied(
+            &single,
+            &format!("[{}]", singles("Inputs", top_left, text, "auto").join(",")),
+        );
+
+        assert_eq!(out.0, 0, "{header:?} {target}: {}", out.1);
+        assert_eq!(one_by_one.0, 0, "{}", one_by_one.1);
+        assert_same_parts(&single, &blocked);
     }
 }
 

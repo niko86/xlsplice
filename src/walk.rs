@@ -5,7 +5,8 @@
 //! the cell with the byte range its `<c>` element sits at in the part, and
 //! keeps of the worksheet envelope only the sections the read verbs answer
 //! from: the column definitions, the sheet protection, the merged areas and
-//! the data validations. Those are small, so when the walk is over they are
+//! the data validations; and the table parts, which a write's first pass
+//! asks about (ADR-0012). Those are small, so when the walk is over they are
 //! handed back as a document of their own, under the part's own root
 //! element, and read by the same tree code the whole part used to be read
 //! by. What a cell holds is made sense of by the same functions as a cell
@@ -50,12 +51,14 @@ use crate::worksheet::{self, Formula, Stored};
 /// The byte-order mark a UTF-8 part may begin with.
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
-/// The envelope sections a read verb answers from, by local name.
-const ENVELOPE: [&str; 5] = [
+/// The envelope sections a read verb answers from, by local name, and the
+/// table parts a _block_'s guard asks about.
+const ENVELOPE: [&str; 6] = [
     "cols",
     "sheetProtection",
     "mergeCells",
     "dataValidations",
+    "tableParts",
     "extLst",
 ];
 
@@ -295,7 +298,7 @@ pub enum Piece {
 #[derive(Debug)]
 pub enum Walked {
     /// The part was walked to its end. `envelope` is its root element
-    /// holding the envelope sections the read verbs answer from, and
+    /// holding the envelope sections [`ENVELOPE`] names, and
     /// `failure` the first thing the visitor refused, if it refused one.
     Done {
         envelope: String,

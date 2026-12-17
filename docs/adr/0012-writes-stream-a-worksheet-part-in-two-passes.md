@@ -45,6 +45,15 @@ the one other part that grows with the cells, is streamed the same way.
 - Writes are held to ADR-0010's memory limit, 200 MB at peak whatever the
   sheet's size, on a benchmark that builds a sheet with a block filled down a
   million rows in code. Their rate is measured over a whole command, both
-  passes and the deflate, and recorded here as a floor once measured; no
-  number is set before it is, because deflate is slower than the inflate the
-  read rate was measured on.
+  passes and the deflate, and the floor writes are held to is 40 MB of sheet
+  XML a second. Measured 2026-12-17 on an Apple M5 by
+  `examples/stream_bench.rs`'s `clear` run at 1,000,000 rows: 1,234.7 MB of
+  sheet XML and a calc chain of 17,000,000 entries, the block of 2,000,000
+  shared formulas in its first two columns of formulas cleared in one batch,
+  took 31.2 s, 40 MB/s, and peaked at 99.7 MB resident. It is lower than the
+  read rate because deflate is slower than inflate, and because a part a
+  range is swept in is walked twice, once in each pass, where a single-cell
+  write walks it once and copies it the second time. The sweep's rule, a
+  parse of each row the range holds a cell in, is about a tenth of it, an
+  estimate from dry runs clearing one to four columns of 875,000 rows: about
+  1.2 µs a row and 0.35 µs a cell in each pass.

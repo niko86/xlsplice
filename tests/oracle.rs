@@ -76,6 +76,16 @@
 //! starts from as well as the one xlsplice wrote, so that a repair is never
 //! ambiguous about which of the two Excel objected to.
 //!
+//! Then the formula cells #135 will write, built by hand before any of it is
+//! (#137): a plain formula with no cached value and no calc chain entry, in a
+//! package with a chain and in one without; and one shared formula over 500
+//! rows, master and 499 children, none of them with a cached value or an
+//! entry. Each is asked about with full calc on load off and on, and what
+//! Excel shows in the written cells is printed for the record on #137. Beside
+//! them, a formula whose cached value is stale, under full calc on load off,
+//! says whether Excel calculated anything on opening that had a cached value
+//! already.
+//!
 //! And one package that is not about writing at all (#61): cells spelling
 //! their protection each of the ways that issue lists, built in code, where
 //! Excel is asked not whether it opens the package but whether each cell is
@@ -85,13 +95,15 @@ mod support;
 
 use std::path::Path;
 
-use excel_oracle::{Protection, Verdict, asked, asked_protection};
-use support::container::{SHEET1, WORKBOOK, part_text, parts};
+use excel_oracle::{Protection, Verdict, asked, asked_protection, asked_shown};
+use support::container::{
+    CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK, WORKBOOK_RELS, part_text, parts,
+};
 use support::corpus;
 use support::library::op;
 use support::library::{envelope, under_json};
 use support::workspace::{
-    ARRAY_OVER_E1_G1, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
+    ARRAY_OVER_E1_G1, Copied, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
     Workspace, built, copy_of, fixture,
 };
 use xlsplice::batch::Batch;
@@ -115,10 +127,11 @@ const FIXTURES: [&str; 4] = [
 /// Named up here, above the first case, so that the test that reads this file
 /// for them does not find its own body among the things it is looking for.
 /// They used to be spelled in halves and joined at run time for that reason.
-const REACHES_EXCEL: [&str; 3] = [
+const REACHES_EXCEL: [&str; 4] = [
     "assert_verdict(",
     "opens_clean_after_the_fixed_set(",
     "assert_protection_as_excel_reads_it(",
+    "shown_on_clean_opens(",
 ];
 
 /// The gate that keeps Excel out of an ordinary build, as a case carries it.
@@ -191,6 +204,50 @@ fn assert_protection_as_excel_reads_it(package: &Path) -> bool {
         disagreements.join("\n")
     );
     true
+}
+
+/// Ask Excel to open each of `packages`, named by its setting of full calc on
+/// load, and what it shows in each of `cells`; unless there is no oracle to
+/// ask, which is `None`. Answers what was shown, a list for each package in
+/// the order given.
+///
+/// What Excel said of every package is printed before any is held to opening
+/// clean, because #137's record is each case under both settings: a repair
+/// under one must not cost the answer under the other.
+fn shown_on_clean_opens(
+    packages: &[(&str, Copied)],
+    cells: &[&str],
+    what: &str,
+) -> Option<Vec<Vec<String>>> {
+    let mut answers = Vec::new();
+    for (setting, package) in packages {
+        let answer = asked_shown(package, cells)?;
+        match &answer {
+            Ok(shown) => {
+                for (cell, text) in cells.iter().zip(shown) {
+                    eprintln!(
+                        "{what}, full calc on load {setting}: Clean, and Excel shows {text:?} in {cell}"
+                    );
+                }
+            }
+            Err(verdict) => eprintln!("{what}, full calc on load {setting}: {verdict:?}"),
+        }
+        answers.push(answer);
+    }
+    Some(
+        answers
+            .into_iter()
+            .zip(packages)
+            .map(|(answer, (setting, _))| {
+                answer.unwrap_or_else(|verdict| {
+                    panic!(
+                        "{what}, full calc on load {setting}: Excel must open it clean, \
+                         and said {verdict:?}"
+                    )
+                })
+            })
+            .collect(),
+    )
 }
 
 #[test]
@@ -1102,6 +1159,289 @@ fn a_block_replacing_a_whole_shared_group_opens_clean() {
         &path,
         Verdict::Clean,
         "a block replacing a whole shared group",
+    );
+}
+
+/// The feature fixture's calculation element, as Excel for Mac saved it: full
+/// calc on load off.
+const CALC_AS_SAVED: &str = r#"<calcPr calcId="191029"/>"#;
+
+/// The two settings #137 asks each of its formula packages under: the
+/// fixture's calculation element, and the same with full calc on load. The
+/// `calcId` is the one Excel wrote when it saved the fixture, and it is kept
+/// in both, so that the flag is the only thing the two differ in. Each case
+/// takes Excel's answers back in this order, off and then on.
+const FULL_CALC_ON_LOAD: [(&str, &str); 2] = [
+    ("off", CALC_AS_SAVED),
+    ("on", r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#),
+];
+
+/// For a formula package without a calc chain: the relationship that reached
+/// the feature fixture's chain and its content-type override, both taken out,
+/// as a package with no chain has neither.
+const NO_CALC_CHAIN: [(&str, &str, &str); 2] = [
+    (
+        CONTENT_TYPES,
+        r#"<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>"#,
+        "",
+    ),
+    (
+        WORKBOOK_RELS,
+        r#"<Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>"#,
+        "",
+    ),
+];
+
+/// #137: the feature fixture with `edits` made, under each setting of
+/// [`FULL_CALC_ON_LOAD`], and without its calc chain where `chained` is
+/// false. Built by hand, because what is being asked is whether Excel opens
+/// these shapes before anything in xlsplice writes them.
+fn formula_packages(
+    label: &str,
+    edits: &[(&str, &str, &str)],
+    chained: bool,
+) -> Vec<(&'static str, Copied)> {
+    FULL_CALC_ON_LOAD
+        .iter()
+        .map(|(setting, calc)| {
+            let package = built(&format!("oracle-{label}-{setting}"), |workspace| {
+                let mut all = edits.to_vec();
+                all.push((WORKBOOK, CALC_AS_SAVED, calc));
+                let name = format!("{label}-{setting}.xlsx");
+                if chained {
+                    return workspace.feature_edited(&name, &all);
+                }
+                all.extend(NO_CALC_CHAIN);
+                let edited = workspace.feature_edited("edited.xlsx", &all);
+                workspace
+                    .like(&name, &edited)
+                    .without_part(CALC_CHAIN)
+                    .written()
+            });
+            (*setting, package)
+        })
+        .collect()
+}
+
+/// `Inputs!F1` holding a plain formula and nothing else: no cached value, no
+/// type, as #135 writes one. Row 1 holds A1 to A5's sum in `D1` already, so
+/// the formula is that times two, and a calculated `F1` shows 30.
+const F1_AS_WRITTEN: &str = r#"<c r="F1"><f>SUM(A1:A5)*2</f></c>"#;
+
+/// For [`formula_packages`]: [`F1_AS_WRITTEN`] put into row 1 after `E1`.
+const PLAIN_FORMULA_IN_F1: [(&str, &str, &str); 1] = [(
+    SHEET1,
+    r#"<c r="E1"><f>A1*2</f><v>2</v></c></row>"#,
+    concat!(
+        r#"<c r="E1"><f>A1*2</f><v>2</v></c>"#,
+        r#"<c r="F1"><f>SUM(A1:A5)*2</f></c>"#,
+        "</row>"
+    ),
+)];
+
+/// What a case asked under [`FULL_CALC_ON_LOAD`] was shown with full calc on
+/// load, which is the setting #135 tells a caller to add: the second of the
+/// answers, as the first is off.
+fn with_full_calc_on_load(shown: &[Vec<String>]) -> &[String] {
+    let [_off, on] = shown else {
+        panic!("one answer for each setting of full calc on load: {shown:?}")
+    };
+    on
+}
+
+/// #137: a plain formula with no cached value, in a package whose calc chain
+/// names the fixture's six formula cells but not this one.
+#[test]
+#[ignore = "drives Excel"]
+fn a_formula_with_no_value_and_no_chain_entry_opens_clean() {
+    let packages = formula_packages("formula-chained", &PLAIN_FORMULA_IN_F1, true);
+    for (_, package) in &packages {
+        assert!(
+            part_text(package, SHEET1).contains(F1_AS_WRITTEN),
+            "F1 must hold its formula and nothing else for this to be the case it is"
+        );
+        let chain = part_text(package, CALC_CHAIN);
+        assert!(
+            chain.contains(r#"<c r="D1" i="1"/>"#) && !chain.contains(r#"r="F1""#),
+            "the chain must name other cells and not F1: {chain}"
+        );
+    }
+
+    let Some(shown) = shown_on_clean_opens(&packages, &["F1"], "a formula with no chain entry")
+    else {
+        return;
+    };
+    assert_eq!(
+        with_full_calc_on_load(&shown),
+        ["30"],
+        "with full calc on load, Excel must show the formula's value"
+    );
+}
+
+/// #137: the same formula, in a package with no calc chain part at all, nor
+/// the relationship and override that would name one.
+#[test]
+#[ignore = "drives Excel"]
+fn a_formula_with_no_value_in_a_package_with_no_calc_chain_opens_clean() {
+    let packages = formula_packages("formula-unchained", &PLAIN_FORMULA_IN_F1, false);
+    for (_, package) in &packages {
+        assert!(
+            part_text(package, SHEET1).contains(F1_AS_WRITTEN),
+            "F1 must hold its formula and nothing else for this to be the case it is"
+        );
+        assert!(
+            !parts(package).iter().any(|part| part.path == CALC_CHAIN),
+            "the chain must have gone"
+        );
+        for part in [CONTENT_TYPES, WORKBOOK_RELS] {
+            assert!(
+                !part_text(package, part).contains("calcChain"),
+                "{part} must not name the chain"
+            );
+        }
+    }
+
+    let Some(shown) = shown_on_clean_opens(&packages, &["F1"], "a formula with no calc chain")
+    else {
+        return;
+    };
+    assert_eq!(
+        with_full_calc_on_load(&shown),
+        ["30"],
+        "with full calc on load, Excel must show the formula's value"
+    );
+}
+
+/// What gives #137's cases their meaning under full calc on load off: the
+/// feature fixture with `E1`, `A1*2`, holding a cached value of 99 where its
+/// value is 2. Excel showing 99 says it shows a formula's cached value rather
+/// than calculating it on opening, so a written formula showing its value was
+/// calculated because it had none. Excel showing 2 says it calculated the
+/// workbook whole on opening, and then the cases say nothing about formulas
+/// without cached values under that setting. Which it is, is printed for the
+/// record on #137; only the clean open is held to.
+#[test]
+#[ignore = "drives Excel"]
+fn a_stale_cached_value_with_full_calc_on_load_off_opens_clean() {
+    let package = built("oracle-stale-value", |workspace| {
+        workspace.feature_edited(
+            "stale-off.xlsx",
+            &[(
+                SHEET1,
+                r#"<c r="E1"><f>A1*2</f><v>2</v></c>"#,
+                r#"<c r="E1"><f>A1*2</f><v>99</v></c>"#,
+            )],
+        )
+    });
+    assert!(
+        part_text(&package, WORKBOOK).contains(CALC_AS_SAVED),
+        "full calc on load must be off for this to be the case it is"
+    );
+
+    shown_on_clean_opens(
+        &[("off", package)],
+        &["E1"],
+        "a stale cached value (99 for 2)",
+    );
+}
+
+/// For #137's shared formula: the feature fixture's sheet data, and the same
+/// with `Inputs!H1:H500` made one shared formula, `A1+ROW()`, that Excel did
+/// not write. The master in `H1` carries the text and the range, and each of
+/// the 499 children only the group; none has a cached value, and the chain
+/// gains no entry. The dimension and each held row's `spans` are left as the
+/// fixture has them, as xlsplice leaves them when it puts a cell in. The group is `si="1"`, one above the fixture's one group. `H` is
+/// past every cell the fixture holds, so each cell goes on the end of its
+/// row: rows 1 to 5 and 7 are the fixture's, and row 6 and rows 8 to 500 are
+/// put in. A calculated `H1` shows 2, `A1` being 1, and `H500` shows 500,
+/// `A500` being empty.
+fn shared_formula_over_h1_h500() -> (String, String) {
+    let sheet = part_text(&fixture("feature.xlsx"), SHEET1);
+    let start = sheet.find("<sheetData>").expect("the fixture's sheet data");
+    let end = sheet
+        .find("</sheetData>")
+        .expect("the fixture's sheet data")
+        + "</sheetData>".len();
+    let data = &sheet[start..end];
+    assert!(
+        data.contains(r#"si="0""#) && !data.contains(r#"si="1""#),
+        "the fixture's one group must be si 0, which makes 1 the next"
+    );
+    let inner = &data["<sheetData>".len()..data.len() - "</sheetData>".len()];
+    let mut held = inner
+        .split_inclusive("</row>")
+        .map(|row| {
+            let number: u32 = row["<row r=\"".len()..]
+                .split('"')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("a row of the fixture has a number: {row}"));
+            (number, row)
+        })
+        .peekable();
+    let mut rows = String::new();
+    for r in 1..=500 {
+        let cell = match r {
+            1 => r#"<c r="H1"><f t="shared" ref="H1:H500" si="1">A1+ROW()</f></c>"#.to_owned(),
+            _ => format!(r#"<c r="H{r}"><f t="shared" si="1"/></c>"#),
+        };
+        match held.next_if(|(number, _)| *number == r) {
+            Some((_, row)) => {
+                rows.push_str(row.strip_suffix("</row>").expect("a whole row"));
+                rows.push_str(&cell);
+                rows.push_str("</row>");
+            }
+            None => rows.push_str(&format!(r#"<row r="{r}">{cell}</row>"#)),
+        }
+    }
+    assert!(
+        held.next().is_none(),
+        "every row of the fixture is under 500"
+    );
+    (data.to_owned(), format!("<sheetData>{rows}</sheetData>"))
+}
+
+/// #137: one shared formula over 500 rows that Excel did not write, as
+/// [`shared_formula_over_h1_h500`] builds it, in the fixture's package with
+/// its chain naming none of the 500.
+#[test]
+#[ignore = "drives Excel"]
+fn a_shared_formula_over_500_rows_excel_did_not_write_opens_clean() {
+    let (was, now) = shared_formula_over_h1_h500();
+    let packages = formula_packages("shared-500", &[(SHEET1, &was, &now)], true);
+    for (_, package) in &packages {
+        let sheet = part_text(package, SHEET1);
+        assert!(
+            sheet
+                .contains(r#"<c r="H1"><f t="shared" ref="H1:H500" si="1">A1+ROW()</f></c></row>"#),
+            "the master must end row 1 for this to be the case it is"
+        );
+        assert_eq!(
+            sheet.matches(r#"<f t="shared" si="1"/></c></row>"#).count(),
+            499,
+            "each of the 499 children must end its row, with no value"
+        );
+        assert!(
+            sheet.contains(
+                r#"<row r="500"><c r="H500"><f t="shared" si="1"/></c></row></sheetData>"#
+            ),
+            "the last row must be put in after the fixture's"
+        );
+        assert!(
+            !part_text(package, CALC_CHAIN).contains(r#"r="H"#),
+            "the chain must name none of the 500"
+        );
+    }
+
+    let Some(shown) =
+        shown_on_clean_opens(&packages, &["H1", "H500"], "a shared formula over 500 rows")
+    else {
+        return;
+    };
+    assert_eq!(
+        with_full_calc_on_load(&shown),
+        ["2", "500"],
+        "with full calc on load, Excel must show the formula's value in master and child"
     );
 }
 

@@ -8,6 +8,9 @@
 #
 # The whole output, traced, is kept in target/oracle/last-run.log.
 #
+# `cargo mutants` cannot reach these cases, because they are ignored. To see a
+# new case fail, change one expected answer in it and run it by name here.
+#
 # Everything here is one thing: exporting what the suite reads, so that a
 # variable typed on a line of its own — which sets a shell variable the child
 # process never sees — cannot quietly turn `require` off and make a suite of

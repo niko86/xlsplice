@@ -100,7 +100,7 @@ _Avoid_: named range, label
 
 **Cached value**:
 The last result Excel stored in a formula cell.
-_Avoid_: result, computed value
+_Avoid_: result, computed value, saved value, stored value
 
 **Anchor**:
 The top-left cell of an area, the one cell the area comes down to. For a

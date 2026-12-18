@@ -92,8 +92,9 @@ impl Block {
     }
 }
 
-/// Refuse a `set` that does not give exactly one of a value and a file, and
-/// one giving a value under `auto`, which is for a block alone.
+/// Refuse a `set` that does not give exactly one of a value and a file, one
+/// giving a value under `auto`, which is for a block alone, and one giving a
+/// file under `formula`, which is for a single cell alone.
 pub(super) fn asked_once(
     write_type: WriteType,
     value: &Option<String>,
@@ -101,6 +102,12 @@ pub(super) fn asked_once(
 ) -> Result<()> {
     match (value, csv) {
         (Some(_), None) if write_type == WriteType::Auto => Err(auto_alone()),
+        (None, Some(_)) if write_type == WriteType::Formula => Err(Error::usage(
+            "write type formula writes one cell, and a block's fields are values: give the \
+             block number, text, bool, date or auto, or write each formula with a set of its \
+             own."
+                .to_owned(),
+        )),
         (Some(_), None) | (None, Some(_)) => Ok(()),
         _ => Err(Error::usage(
             "a set names what it writes with a value, or with a CSV file of values, \

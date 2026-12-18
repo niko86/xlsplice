@@ -265,12 +265,23 @@ pub enum Command {
     },
 
     /// Write a value into one cell, named by an address or a defined name,
-    /// or a block of values from a CSV file into the cells from it.
+    /// a formula into one cell, or a block of values from a CSV file into the
+    /// cells from it.
     ///
     /// The cell must not hold a formula. Every part of the package outside
     /// the cell is copied byte for byte.
+    ///
+    /// With `--type formula`, VALUE is the formula as the cell stores it,
+    /// without a leading `=`: text beginning with `=` is refused, and so is
+    /// empty text and text with a string, a quoted sheet name or a bracket
+    /// left open. A newer function is given with the `_xlfn.` prefix Excel
+    /// stores it with, such as `_xlfn.XLOOKUP`; xlsplice never adds it and
+    /// checks nothing else about the formula. The cell then holds the formula
+    /// and no value, and keeps its style. A formula sets nothing on the
+    /// workbook: for full calculation when it is next opened, run `calc
+    /// --full-calc-on-load` in the same batch with `apply`.
     #[command(
-        after_help = "Examples:\n  xlsplice set book.xlsx Inputs!A1 42 --type number\n  xlsplice set book.xlsx Inputs!B2 --csv values.csv --type auto"
+        after_help = "Examples:\n  xlsplice set book.xlsx Inputs!A1 42 --type number\n  xlsplice set --type formula -- book.xlsx Inputs!D3 A1+A2\n  xlsplice set book.xlsx Inputs!B2 --csv values.csv --type auto"
     )]
     Set {
         /// The package to write. Written in place unless `--out` is given.
@@ -307,7 +318,8 @@ pub enum Command {
         /// How to read VALUE, or each field of the CSV file, and store it: a
         /// number, text written as an inline string, a boolean or a date;
         /// with `--csv` alone, `auto`, a number where a field reads as one
-        /// and text otherwise.
+        /// and text otherwise; with VALUE alone, `formula`, the cell's
+        /// formula without its leading `=`.
         #[arg(long = "type", value_name = "TYPE", value_parser = write_type())]
         kind: WriteType,
 
@@ -554,12 +566,12 @@ fn write_type() -> impl TypedValueParser<Value = WriteType> {
 }
 
 /// What `props set --type` accepts: the write types, but for `auto`, which
-/// is for a block of cells alone.
+/// is for a block of cells alone, and `formula`, which is for a cell alone.
 fn property_type() -> impl TypedValueParser<Value = WriteType> {
     offering(
         WriteType::ALL
             .into_iter()
-            .filter(|write_type| *write_type != WriteType::Auto)
+            .filter(|write_type| !matches!(write_type, WriteType::Auto | WriteType::Formula))
             .collect(),
     )
 }

@@ -168,6 +168,7 @@ xlsplice set --type text -- book.xlsx Inputs!A2 hello
 xlsplice set --type bool -- book.xlsx Inputs!A3 true
 xlsplice set --type date -- book.xlsx Inputs!A4 2026-09-13
 xlsplice set --type auto --csv values.csv -- book.xlsx Inputs!B2
+xlsplice set --type formula -- book.xlsx Inputs!D3 A1+A2
 xlsplice clear -- book.xlsx Inputs!A1
 xlsplice clear -- book.xlsx Inputs!B2:D9
 xlsplice props set --type text -- book.xlsx Stamp.Text hydrated
@@ -188,6 +189,20 @@ A write to a cell the sheet does not hold puts the cell in, and the row it
 sits in with it. A write to a cell holding a formula is refused unless
 `--replace-formula` says otherwise; a shared formula's master is refused even
 then, because overwriting it orphans the rest of its range.
+
+`set --type formula` writes a formula into one cell. The value is the formula
+as the cell stores it, without a leading `=`: text beginning with `=` is
+refused, so one formula has one spelling, and so is empty text and text with a
+string, a quoted sheet name or a bracket left open. A newer function is given
+with the `_xlfn.` prefix Excel stores it with, `_xlfn.XLOOKUP(...)` and not
+`XLOOKUP(...)`; xlsplice never adds it, and checks nothing else about the
+formula, because there is no formula engine. The cell holds the formula and no
+value, so `get` reads `raw` and `value` as null until Excel calculates it, and
+it keeps its style. It lands where a value lands, under the same rules about a
+formula already there. A replaced formula's calc chain entry goes with it, and
+the written formula is given none. Nothing is set on the workbook: put a `calc`
+with `full_calc_on_load` in the same batch so that Excel works the workbook out
+when it next opens it. A block and `props set` refuse the type.
 
 `clear` also takes a range by address, `Sheet!B2:D9`: the clear of every cell
 in it. A cell the sheet does not hold is not put in, and no row is put in or
@@ -259,6 +274,7 @@ made of it:
   {"op": "set", "target": "Inputs!A1", "type": "number", "value": "42"},
   {"op": "set", "target": "Inputs!A2", "type": "text", "value": "hello"},
   {"op": "set", "target": "Inputs!B2", "type": "auto", "csv": "values.csv"},
+  {"op": "set", "target": "Inputs!D3", "type": "formula", "value": "SUM(A1:A2)"},
   {"op": "clear", "target": "Inputs!A3"},
   {"op": "clear", "range": "Inputs!C1:D9"},
   {"op": "props.set", "name": "Run.At", "type": "date", "value": "2026-09-13"},

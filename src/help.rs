@@ -111,6 +111,7 @@ operation it came from by its place in the array.
   [
     {{\"op\": \"set\", \"target\": \"Inputs!A1\", \"type\": \"number\", \"value\": \"42\"}},
     {{\"op\": \"set\", \"target\": \"Inputs!A2\", \"type\": \"auto\", \"csv\": \"values.csv\"}},
+    {{\"op\": \"set\", \"target\": \"Inputs!D3\", \"type\": \"formula\", \"value\": \"SUM(A1:A2)\"}},
     {{\"op\": \"clear\", \"target\": \"Inputs!B1\"}},
     {{\"op\": \"clear\", \"range\": \"Inputs!C1:D9\"}},
     {{\"op\": \"props.set\", \"name\": \"Run.At\", \"type\": \"date\", \"value\": \"2026-09-13\"}},
@@ -128,6 +129,16 @@ the batch carries what the caller wrote rather than what JSON made of it. The
 types:
 
 {types}
+
+A `set` of type \"formula\" stores its text as the cell's formula, and the
+cell then holds no value; it lands where any single set lands. The value is the formula
+as the cell stores it, without a leading `=`: one beginning with `=` is
+refused, as is an empty one and one with a string, a quoted sheet name or a
+bracket left open. A newer function is given with the `_xlfn.` prefix Excel
+stores it with, such as _xlfn.XLOOKUP; xlsplice never adds it and checks
+nothing else about the formula. A formula is a single cell's: a block and a
+\"props.set\" refuse the type. It sets nothing on the workbook: a \"calc\" in
+the same batch sets full calculation on load.
 
 A `set` or a `clear` takes an optional \"replace_formula\": true, which licenses
 dropping a formula the target cell holds. Without it a cell holding one is

@@ -16,6 +16,8 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 A ticket is the spec its builder works from, and nobody reviews it the way a diff is reviewed. So a line in a ticket that says how Excel, a corpus package or this code behaves names where that was seen: an oracle run, a corpus count from `scripts/corpus.py`, a test, or the code at a named symbol. A line with no such source is written as a hypothesis, and the ticket's tests are what settle it. In the #99 and #103 run, #122's ticket said a write grows the dimension, which no write does, and #127's said Excel writes `<sheetData/>` until a corpus count replaced it.
 
+A field, flag or message a ticket names is spelt in `CONTEXT.md`'s words. Before posting, check each new name against the glossary's terms and its _Avoid_ lines, because a name a builder publishes is harder to change than the ticket. #136's ticket called its expected answers `groups`, where the glossary already gives "group" to a shared formula, and only the review of the built change caught it.
+
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
 ## Pull requests as a triage surface

@@ -430,3 +430,35 @@ fn a_formula_set_answers_as_a_single_value_set_does() {
     assert_eq!(formula["operations"], value["operations"]);
     assert_eq!(formula["parts"], value["parts"]);
 }
+
+/// A formula declares no type, so a cell that declared one loses it with its
+/// value: a shared string's index, a boolean, and an inline string's text all
+/// go, and what is left is the formula alone.
+#[test]
+fn a_formula_over_a_typed_cell_takes_its_type_away() {
+    // In plain.xlsx, B1 holds shared string 0 and D1 a boolean.
+    for (target, before, after) in [
+        (
+            "Sheet1!B1",
+            r#"<c r="B1" t="s"><v>0</v></c>"#,
+            r#"<c r="B1"><f>A1</f></c>"#,
+        ),
+        (
+            "Sheet1!D1",
+            r#"<c r="D1" t="b"><v>1</v></c>"#,
+            r#"<c r="D1"><f>A1</f></c>"#,
+        ),
+    ] {
+        let package = copy_of(&format!("typed-{target}"), "plain.xlsx");
+
+        formula_set(&package, target, "A1", false);
+
+        assert_only_these_differ(&fixture("plain.xlsx"), &package, &[SHEET1]);
+        assert_spliced(
+            &part_text(&fixture("plain.xlsx"), SHEET1),
+            &part_text(&package, SHEET1),
+            before,
+            after,
+        );
+    }
+}

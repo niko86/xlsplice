@@ -45,7 +45,7 @@ quick-xml = { version = "0.42.0", default-features = false }
 # Pinned by `rev`, because the oracle's behaviour is part of what a verdict
 # means, so moving to a newer one is a change to review here. Its cases are
 # ignored, so CI only builds it. How it drives Excel is the crate's ADR-0001.
-excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "67cb959d2daafa4c9d68ca09ecb820667ff1bd43" }
+excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "224f32fbd45bc519b2a4f06a6ba464024b28a7d8" }
 # The VBA reader: the fixture hygiene check reads each committed VBA project's
 # compressed streams through it, because compression can split a string that
 # only decompressing makes whole again. Pinned by `rev`, as the oracle is.

@@ -261,14 +261,15 @@ a dry run.
 _Avoid_: summary, result, log
 
 **Write type**:
-What a write says a value is to become in the cell: `number`, `text`, `bool`
-or `date`; for a _block_ alone, `auto`, which is a `number` where the value
-reads as one and `text` otherwise, and never a `bool` or a `date`; and, for a
-single cell alone, `formula`, which stores the text, given without a leading
-`=`, as the cell's formula, with no value and no declared type. Not a _stored
-type_, which is how the cell then spells it: a write type of `text` is stored
-as `inlineStr`, and one of `number` declares no type at all. A `date` is a
-`number` too, under whatever format the cell already carries.
+What a write says the text it is given is to become in the cell: `number`,
+`text`, `bool` or `date`; for a _block_ alone, `auto`, which is a `number`
+where the text reads as one and `text` otherwise, and never a `bool` or a
+`date`; and, for a single cell alone, `formula`, which stores the text, given
+without a leading `=`, as the cell's formula, with no value and no declared
+type. Not a _stored type_, which is how the cell then spells it: a write type
+of `text` is stored as `inlineStr`, and one of `number` declares no type at
+all. A `date` is a `number` too, under whatever format the cell already
+carries.
 _Avoid_: value type, data type
 
 **Block**:

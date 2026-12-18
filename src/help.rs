@@ -62,7 +62,7 @@ impl Topic {
 fn json() -> String {
     let kinds = Kind::ALL.map(|kind| format!("  {kind}")).join("\n");
     let types = WriteType::ALL
-        .map(|write_type| format!("  {:<8} {}", write_type.as_str(), write_type.description()))
+        .map(|write_type| format!("  {:<7} {}", write_type.as_str(), write_type.description()))
         .join("\n");
     format!(
         "THE JSON ENVELOPE
@@ -130,8 +130,8 @@ types:
 
 {types}
 
-A `set` of type \"formula\" writes its value as the cell's formula, with no
-value beside it, and lands where any single set lands. The value is the formula
+A `set` of type \"formula\" stores its text as the cell's formula, and the
+cell then holds no value; it lands where any single set lands. The value is the formula
 as the cell stores it, without a leading `=`: one beginning with `=` is
 refused, as is an empty one and one with a string, a quoted sheet name or a
 bracket left open. A newer function is given with the `_xlfn.` prefix Excel

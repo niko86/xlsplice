@@ -170,6 +170,11 @@ fn a_leading_equals_sign_empty_text_and_unreadable_text_are_refused() {
              formula's text, or use clear to empty the cell.",
         ),
         (
+            "=",
+            "operation at index 0 (set Sheet1!A1): the formula for Sheet1!A1 is empty. Give the \
+             formula's text, or use clear to empty the cell.",
+        ),
+        (
             r#"CONCAT("open,A1)"#,
             r#"operation at index 0 (set Sheet1!A1): the formula for Sheet1!A1, 'CONCAT("open,A1)', cannot be read to its end, so it is not stored. A string, a quoted sheet name or a bracket left open is the usual cause; nothing else about a formula is checked."#,
         ),

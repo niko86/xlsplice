@@ -999,9 +999,12 @@ pub enum Written {
     Bool(bool),
     /// A formula: its text, without a leading `=`, stored as the cell's
     /// formula element and nothing else. The cell declares no type and holds
-    /// no value, which is the cell Excel is left to calculate; a cached value
-    /// it held belonged to the formula or value it had, and would be shown as
-    /// this one's until Excel calculated it.
+    /// no value, which is the cell Excel is left to calculate. A cached value
+    /// it held belonged to the formula or value it had, and Excel would show
+    /// it as this one's: on the oracle run of #137 (Excel for Mac 16.118,
+    /// 2026-12-18) a formula cell holding a stale cached value showed it with
+    /// full calc on load off, and a formula cell holding none showed its
+    /// calculated value.
     Formula(String),
     /// Nothing at all: the cell keeps its element and its style and loses its
     /// value, its type and its formula. What `clear` writes, and what Excel

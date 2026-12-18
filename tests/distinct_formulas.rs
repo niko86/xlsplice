@@ -2,9 +2,15 @@
 //!
 //! `formulas` answers each sheet's distinct formulas: one row per R1C1 form,
 //! with the first cell holding it in part order and how many cells do. A
-//! formula with no R1C1 form is a row of its own, keyed by its A1 text. What
-//! is asserted here is the grouping and the counting; how each form is
-//! spelled is asserted in `src/r1c1.rs`.
+//! formula with no R1C1 form is a row of its own, keyed by its A1 text.
+//!
+//! Which cells are one distinct formula is asserted by the formula cases of
+//! `tests/formula-cases.json`, which `formula_cases.rs` runs, and how each
+//! form is spelled in `src/r1c1.rs`. What is asserted here is what a formula
+//! case cannot say: a formula with no form, a data table, the order of
+//! sheets, the rows as text, the counts against `cells`, the errors and the
+//! command line. So a sheet here holds one formula cell wherever more would
+//! assert a grouping a formula case already does.
 //!
 //! (`formulas.rs` is the formula guard's suite, which is older than the verb.)
 
@@ -68,31 +74,6 @@ fn fill_down(rows: u32) -> String {
         .collect()
 }
 
-#[test]
-fn a_fill_down_over_a_thousand_rows_is_one_row_counting_them_all() {
-    let package = package_with("fill-down", &fill_down(1000));
-
-    assert_eq!(
-        of_inputs(&package),
-        json!([{"r1c1": "RC[-1]*2", "text": "A1*2", "first": "Inputs!B1", "count": 1000}])
-    );
-}
-
-/// Two plain formulas, each with its own A1 text, are one distinct formula
-/// when their R1C1 forms agree: that is what the form is for.
-#[test]
-fn two_texts_with_one_r1c1_form_are_one_row_counting_both() {
-    let package = package_with(
-        "same-form",
-        r#"<row r="1"><c r="B1"><f>A1</f><v>0</v></c></row><row r="2"><c r="B2"><f>A2</f><v>0</v></c></row>"#,
-    );
-
-    assert_eq!(
-        of_inputs(&package),
-        json!([{"r1c1": "RC[-1]", "text": "A1", "first": "Inputs!B1", "count": 2}])
-    );
-}
-
 /// A text the translation cannot read through has no form, and is keyed by
 /// its text instead: the same text twice is one row, another is another.
 #[test]
@@ -112,46 +93,19 @@ fn a_formula_with_no_r1c1_form_is_a_row_of_its_own_keyed_by_its_text() {
     );
 }
 
-/// Rows come in the order each form is first met, row by row and across
-/// each row, and a later cell with an earlier form adds to its count.
+/// A data table's formula is held in attributes the translation does not
+/// read, so it has no form and is keyed by its text, which is empty.
 #[test]
-fn rows_come_in_the_order_each_form_is_first_met_in_part_order() {
+fn a_data_table_formula_has_no_form_and_is_keyed_by_its_empty_text() {
     let package = package_with(
-        "order",
-        r#"<row r="1"><c r="C1"><f>SUM(A1:B1)</f><v>0</v></c><c r="D1"><f>$A$1</f><v>0</v></c></row>
-<row r="2"><c r="C2"><f>SUM(A2:B2)</f><v>0</v></c><c r="D2"><f>B2+1</f><v>0</v></c><c r="E2"><f>$A$1</f><v>0</v></c></row>"#,
-    );
-
-    assert_eq!(
-        of_inputs(&package),
-        json!([
-            {"r1c1": "SUM(RC[-2]:RC[-1])", "text": "SUM(A1:B1)", "first": "Inputs!C1", "count": 2},
-            {"r1c1": "R1C1", "text": "$A$1", "first": "Inputs!D1", "count": 2},
-            {"r1c1": "RC[-2]+1", "text": "B2+1", "first": "Inputs!D2", "count": 1},
-        ])
-    );
-}
-
-/// An array formula is one cell holding a formula, as `cells --formulas`
-/// counts it. A data table's formula is held in attributes the translation
-/// does not read, so it has no form and is keyed by its text, which is
-/// empty.
-#[test]
-fn array_and_data_table_formulas_count_like_any_other() {
-    let package = package_with(
-        "array-table",
-        r#"<row r="1"><c r="C1"><f t="array" ref="C1:C2">SUM(A1:A2*B1:B2)</f><v>0</v></c><c r="D1"><f>SUM(A1:A2*B1:B2)</f><v>0</v></c></row>
-<row r="2"><c r="C2"><v>0</v></c><c r="E2"><f t="dataTable" ref="E2:F3" dt2D="0" dtr="0" r1="A1"/><v>0</v></c></row>
+        "data-table",
+        r#"<row r="2"><c r="E2"><f t="dataTable" ref="E2:F3" dt2D="0" dtr="0" r1="A1"/><v>0</v></c></row>
 <row r="3"><c r="E3"><f t="dataTable" ref="E3:F3" dt2D="0" dtr="0" r1="A2"/><v>0</v></c></row>"#,
     );
 
     assert_eq!(
         of_inputs(&package),
-        json!([
-            {"r1c1": "SUM(RC[-2]:R[1]C[-2]*RC[-1]:R[1]C[-1])", "text": "SUM(A1:A2*B1:B2)", "first": "Inputs!C1", "count": 1},
-            {"r1c1": "SUM(RC[-3]:R[1]C[-3]*RC[-2]:R[1]C[-2])", "text": "SUM(A1:A2*B1:B2)", "first": "Inputs!D1", "count": 1},
-            {"r1c1": null, "text": "", "first": "Inputs!E2", "count": 2},
-        ])
+        json!([{"r1c1": null, "text": "", "first": "Inputs!E2", "count": 2}])
     );
 }
 
@@ -178,28 +132,12 @@ fn a_group_with_no_form_keeps_its_children_on_its_masters_row() {
     );
 }
 
-/// The first cell of a form is reported where it is, even when that is a
-/// shared group's child, and its text is then its master's.
-#[test]
-fn a_form_first_met_at_a_masters_group_is_the_masters_text() {
-    let package = package_with(
-        "master-text",
-        r#"<row r="1"><c r="B1"><f t="shared" ref="B1:B2" si="0">A1+1</f><v>0</v></c><c r="C1"><f>B1+1</f><v>0</v></c></row>
-<row r="2"><c r="B2"><f t="shared" si="0"/><v>0</v></c></row>"#,
-    );
-
-    assert_eq!(
-        of_inputs(&package),
-        json!([{"r1c1": "RC[-1]+1", "text": "A1+1", "first": "Inputs!B1", "count": 3}])
-    );
-}
-
 /// One block per sheet named, in the order named and in the package's own
 /// spelling; a sheet holding no formula answers with none, and one named
 /// twice is answered twice.
 #[test]
 fn one_block_per_sheet_in_the_order_named() {
-    let package = package_with("blocks", &fill_down(3));
+    let package = package_with("blocks", &fill_down(1));
 
     let body = formulas(&package, &["notes", "INPUTS", "Notes"]);
 
@@ -207,7 +145,7 @@ fn one_block_per_sheet_in_the_order_named() {
         body["sheets"],
         json!([
             {"sheet": "Notes", "formulas": []},
-            {"sheet": "Inputs", "formulas": [{"r1c1": "RC[-1]*2", "text": "A1*2", "first": "Inputs!B1", "count": 3}]},
+            {"sheet": "Inputs", "formulas": [{"r1c1": "RC[-1]*2", "text": "A1*2", "first": "Inputs!B1", "count": 1}]},
             {"sheet": "Notes", "formulas": []},
         ])
     );
@@ -219,7 +157,7 @@ fn one_block_per_sheet_in_the_order_named() {
 fn the_rows_are_one_per_distinct_formula_with_the_sheet_beside_it() {
     let package = package_with(
         "rows",
-        r#"<row r="1"><c r="B1"><f>A1</f><v>0</v></c><c r="C1"><f>"open</f><v>0</v></c></row><row r="2"><c r="B2"><f>A2</f><v>0</v></c></row>"#,
+        r#"<row r="1"><c r="B1"><f>A1</f><v>0</v></c><c r="C1"><f>"open</f><v>0</v></c></row>"#,
     );
 
     let out = in_text(verb::formulas(
@@ -232,7 +170,7 @@ fn the_rows_are_one_per_distinct_formula_with_the_sheet_beside_it() {
     assert_eq!(out.stderr, "");
     assert_eq!(
         out.stdout,
-        "Inputs\tRC[-1]\tA1\tInputs!B1\t2\n\
+        "Inputs\tRC[-1]\tA1\tInputs!B1\t1\n\
          Inputs\t\t\"open\tInputs!C1\t1\n"
     );
 }
@@ -335,12 +273,15 @@ fn formulas_needs_a_package_and_at_least_one_sheet() {
 
 #[test]
 fn formulas_runs_from_the_command_line() {
-    let package = package_with("binary", &fill_down(4));
+    let package = package_with("binary", &fill_down(1));
     let path = package.to_str().expect("a UTF-8 path");
 
     let out = run(&["formulas", "--json", "--", path, "Inputs"]);
 
     assert_eq!(exit_code(&out), 0);
     let body: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
-    assert_eq!(body["sheets"][0]["formulas"][0]["count"], json!(4));
+    assert_eq!(
+        body["sheets"][0]["formulas"][0]["first"],
+        json!("Inputs!B1")
+    );
 }

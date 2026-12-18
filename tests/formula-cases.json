@@ -1,0 +1,218 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a relative reference copied down",
+      "why": "Excel's R1C1 form is RC[-1]*2 in B1 and B2, two texts with one form, and RC[-1]*3 in B3.",
+      "cells": [
+        {"at": "B1", "formula": "A1*2"},
+        {"at": "B2", "formula": "A2*2"},
+        {"at": "B3", "formula": "A3*3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "a relative reference copied across",
+      "why": "Excel's R1C1 form is R[-1]C+1 in A2 and B2. C2 holds B2's text one column on, so its form is R[-1]C[-1]+1.",
+      "cells": [
+        {"at": "A2", "formula": "A1+1"},
+        {"at": "B2", "formula": "B1+1"},
+        {"at": "C2", "formula": "B1+1"}
+      ],
+      "distinct": [["A2", "B2"], ["C2"]]
+    },
+    {
+      "name": "an absolute reference",
+      "why": "Excel's R1C1 form of $A$1 is R1C1 in every cell, and that of $A$2 is R2C1.",
+      "cells": [
+        {"at": "B1", "formula": "$A$1"},
+        {"at": "C1", "formula": "$A$1"},
+        {"at": "B2", "formula": "$A$1"},
+        {"at": "C2", "formula": "$A$2"}
+      ],
+      "distinct": [["B1", "C1", "B2"], ["C2"]]
+    },
+    {
+      "name": "mixed references copied down and across",
+      "why": "Excel's R1C1 form is RC1*R1C in B2, C2, B3 and C3. D2 fixes the column of its second reference too, so its form is RC1*R1C2.",
+      "cells": [
+        {"at": "B2", "formula": "$A2*B$1"},
+        {"at": "C2", "formula": "$A2*C$1"},
+        {"at": "D2", "formula": "$A2*$B$1"},
+        {"at": "B3", "formula": "$A3*B$1"},
+        {"at": "C3", "formula": "$A3*C$1"}
+      ],
+      "distinct": [["B2", "C2", "B3", "C3"], ["D2"]]
+    },
+    {
+      "name": "one mixed text in two columns",
+      "why": "Excel's R1C1 form of A$1 is R1C[-1] in B2 and B3, and R1C[-2] in C2: the same text is two formulas.",
+      "cells": [
+        {"at": "B2", "formula": "A$1"},
+        {"at": "C2", "formula": "A$1"},
+        {"at": "B3", "formula": "A$1"}
+      ],
+      "distinct": [["B2", "B3"], ["C2"]]
+    },
+    {
+      "name": "whole columns copied along and across",
+      "why": "Excel's R1C1 form is SUM(C[-1]) in B1, C1 and B2, SUM(C1) in D1 and E1, and SUM(C[-5]) in F1, which holds B1's text four columns on.",
+      "cells": [
+        {"at": "B1", "formula": "SUM(A:A)"},
+        {"at": "C1", "formula": "SUM(B:B)"},
+        {"at": "D1", "formula": "SUM($A:$A)"},
+        {"at": "E1", "formula": "SUM($A:$A)"},
+        {"at": "F1", "formula": "SUM(A:A)"},
+        {"at": "B2", "formula": "SUM(A:A)"}
+      ],
+      "distinct": [["B1", "C1", "B2"], ["D1", "E1"], ["F1"]]
+    },
+    {
+      "name": "whole rows copied along and across",
+      "why": "Excel's R1C1 form is SUM(R[-1]) in A2, B2 and A3, SUM(R1) in A4 and A5, and SUM(R[-5]) in A6, which holds A2's text four rows down.",
+      "cells": [
+        {"at": "A2", "formula": "SUM(1:1)"},
+        {"at": "B2", "formula": "SUM(1:1)"},
+        {"at": "A3", "formula": "SUM(2:2)"},
+        {"at": "A4", "formula": "SUM($1:$1)"},
+        {"at": "A5", "formula": "SUM($1:$1)"},
+        {"at": "A6", "formula": "SUM(1:1)"}
+      ],
+      "distinct": [["A2", "B2", "A3"], ["A4", "A5"], ["A6"]]
+    },
+    {
+      "name": "a bare sheet prefix",
+      "why": "Excel's R1C1 form keeps the prefix as written: Sheet2!RC[-1] in B1 and B2, and Sheet3!RC[-1] in B3.",
+      "cells": [
+        {"at": "B1", "formula": "Sheet2!A1"},
+        {"at": "B2", "formula": "Sheet2!A2"},
+        {"at": "B3", "formula": "Sheet3!A3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "a quoted sheet prefix",
+      "why": "Excel's R1C1 form keeps the quoted prefix, a doubled quote included: 'My Sheet'!RC[-1] in B1 and B2, 'Year''s'!RC[-1] in B3, and 'A1'!RC[-1] in B4 and B5, where A1 is a sheet's name.",
+      "cells": [
+        {"at": "B1", "formula": "'My Sheet'!A1"},
+        {"at": "B2", "formula": "'My Sheet'!A2"},
+        {"at": "B3", "formula": "'Year''s'!A3"},
+        {"at": "B4", "formula": "'A1'!A4"},
+        {"at": "B5", "formula": "'A1'!A5"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"], ["B4", "B5"]]
+    },
+    {
+      "name": "a defined name that looks like a cell",
+      "why": "A1_rate and A3_rate are names, which Excel's R1C1 form copies as written: A1_rate*RC[-1] in B1 and B2, and A3_rate*RC[-1] in B3.",
+      "cells": [
+        {"at": "B1", "formula": "A1_rate*A1"},
+        {"at": "B2", "formula": "A1_rate*A2"},
+        {"at": "B3", "formula": "A3_rate*A3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "a table column that looks like a cell",
+      "why": "Q1 and Q3 are columns of the table Sales, which Excel's R1C1 form copies as written: Sales[Q1]*RC[-1] in B1 and B2, and Sales[Q3]*RC[-1] in B3.",
+      "cells": [
+        {"at": "B1", "formula": "Sales[Q1]*A1"},
+        {"at": "B2", "formula": "Sales[Q1]*A2"},
+        {"at": "B3", "formula": "Sales[Q3]*A3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "a function that looks like a cell",
+      "why": "LOG10 and ATAN2 are functions, which Excel's R1C1 form copies as written: LOG10(RC[-1]) in B1 and B2, and LOG10(RC[-1])+ATAN2(RC[-1],1) in B3.",
+      "cells": [
+        {"at": "B1", "formula": "LOG10(A1)"},
+        {"at": "B2", "formula": "LOG10(A2)"},
+        {"at": "B3", "formula": "LOG10(A3)+ATAN2(A3,1)"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "a string holding an address",
+      "why": "Excel's R1C1 form copies a string as written: \"A1\"&RC[-1] in B1 and B2, and \"A3\"&RC[-1] in B3.",
+      "cells": [
+        {"at": "B1", "formula": "\"A1\"&A1"},
+        {"at": "B2", "formula": "\"A1\"&A2"},
+        {"at": "B3", "formula": "\"A3\"&A3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "an external reference",
+      "why": "Excel's R1C1 form is [1]Sheet1!R1C1*RC[-1] in B1 and B2, and B3 names [2] where they name [1]. The external reference is absolute here, so the form does not turn on how a tool spells a relative one.",
+      "cells": [
+        {"at": "B1", "formula": "[1]Sheet1!$A$1*A1"},
+        {"at": "B2", "formula": "[1]Sheet1!$A$1*A2"},
+        {"at": "B3", "formula": "[2]Sheet1!$A$1*A3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
+      "name": "a shared formula copied down",
+      "why": "A child takes its master's formula, so Excel's R1C1 form is RC[-1]*2 in every cell of the shared formula.",
+      "needs_roles": true,
+      "cells": [
+        {"at": "B1", "formula": "A1*2", "role": "shared_master", "group": 0, "range": "B1:B5"},
+        {"at": "B2", "role": "shared_child", "group": 0},
+        {"at": "B3", "role": "shared_child", "group": 0},
+        {"at": "B4", "role": "shared_child", "group": 0},
+        {"at": "B5", "role": "shared_child", "group": 0}
+      ],
+      "distinct": [["B1", "B2", "B3", "B4", "B5"]]
+    },
+    {
+      "name": "a shared formula beside a plain copy of it",
+      "why": "Excel's R1C1 form is RC[-1]+1 in the master B1, its child B2 and the plain C1: how a formula is stored is no part of what it is.",
+      "needs_roles": true,
+      "cells": [
+        {"at": "B1", "formula": "A1+1", "role": "shared_master", "group": 0, "range": "B1:B2"},
+        {"at": "C1", "formula": "B1+1"},
+        {"at": "B2", "role": "shared_child", "group": 0}
+      ],
+      "distinct": [["B1", "C1", "B2"]]
+    },
+    {
+      "name": "an array formula beside plain formulas",
+      "why": "Excel's R1C1 form is SUM(RC[-2]:R[1]C[-2]*RC[-1]:R[1]C[-1]) in the array formula C1 and the plain C3; D3 holds C3's text one column on. That an array formula and a plain one of the same form are one distinct formula is xlsplice's choice.",
+      "needs_roles": true,
+      "cells": [
+        {"at": "C1", "formula": "SUM(A1:A2*B1:B2)", "role": "array", "ref": "C1:C2"},
+        {"at": "C3", "formula": "SUM(A3:A4*B3:B4)"},
+        {"at": "D3", "formula": "SUM(A3:A4*B3:B4)"}
+      ],
+      "distinct": [["C1", "C3"], ["D3"]]
+    },
+    {
+      "name": "a reference in lower case",
+      "why": "This is xlsplice's choice, not Excel's display: Excel stores a reference in upper case, so a1 comes from another writer. xlsplice reads it as A1, and both cells have the form RC[-1]*2.",
+      "cells": [
+        {"at": "B1", "formula": "a1*2"},
+        {"at": "B2", "formula": "A2*2"}
+      ],
+      "distinct": [["B1", "B2"]]
+    },
+    {
+      "name": "a function name in lower case",
+      "why": "This is xlsplice's choice, not Excel's display: Excel stores a function name in upper case, so sum comes from another writer. xlsplice copies a function name as written, and the two cells are two formulas.",
+      "cells": [
+        {"at": "B1", "formula": "SUM(A1)"},
+        {"at": "B2", "formula": "sum(A2)"}
+      ],
+      "distinct": [["B1"], ["B2"]]
+    },
+    {
+      "name": "a space",
+      "why": "This is xlsplice's choice, not Excel's display: Excel drops this space when the formula is typed, so it comes from another writer. xlsplice copies a space as written, and the two cells are two formulas.",
+      "cells": [
+        {"at": "B1", "formula": "A1+1"},
+        {"at": "B2", "formula": "A2 +1"}
+      ],
+      "distinct": [["B1"], ["B2"]]
+    }
+  ]
+}

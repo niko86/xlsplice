@@ -282,15 +282,9 @@ fn a_range_over_a_whole_shared_group_replaces_it_with_the_licence() {
         [SHEET1, CALC_CHAIN]
     );
 
-    let body = applied_set(&package);
+    let body = written_over(&package, "Inputs!E2:E5", "A2*3", true);
     assert_eq!(body["operations"][0]["cells"], serde_json::json!(4));
     assert_eq!(body["operations"][0]["formulas"], serde_json::json!(4));
-}
-
-/// The command-line write `written_over` does, licensed, over
-/// `Inputs!E2:E5`, for its answer.
-fn applied_set(package: &Path) -> serde_json::Value {
-    written_over(package, "Inputs!E2:E5", "A2*3", true)
 }
 
 /// The failure of the batch document holding the one operation `operation`
@@ -431,6 +425,15 @@ fn a_formula_over_a_range_is_refused_where_a_block_is() {
         ),
         (
             &*arrayed,
+            over("Inputs!E1:F1", "A1", true),
+            "operation at index 0 (set Inputs!E1:F1): xl/worksheets/sheet1.xml: range \
+             Inputs!E1:F1 cuts the array formula 'A1:C1*2' anchored at Inputs!E1 over E1:G1: \
+             it goes only with its whole ref, and the one cell it leaves outside the range is \
+             G1. Take all of Inputs!E1:G1 into the range, or leave Inputs!E1 out of it; no flag \
+             licenses a cut.",
+        ),
+        (
+            &*arrayed,
             over("Inputs!F1:F2", "A1", true),
             "operation at index 0 (set Inputs!F1:F2): xl/worksheets/sheet1.xml: cell \
              Inputs!F1 is a spill cell of the array formula 'A1:C1*2' anchored at E1 over \
@@ -449,10 +452,11 @@ fn a_formula_over_a_range_is_refused_where_a_block_is() {
         (
             &*topped,
             over("Inputs!A3:A4", "A1", false),
-            "operation at index 0 (set Inputs!A3:A4): sheet 'Inputs' holds shared group \
-             4294967295, the highest there can be, so a formula written over a range has no \
-             group above it to be stored under. Write the formula into each cell with a set of \
-             its own.",
+            "operation at index 0 (set Inputs!A3:A4): xl/worksheets/sheet1.xml: sheet \
+             'Inputs' holds shared group 4294967295, the highest there can be, so a formula \
+             written over a range has no group above it to be stored under. Write the formula \
+             into each cell with a set of its own instead, each with its references as they \
+             are in that cell.",
         ),
     ] {
         let (exit, message) = refused(package, operation.clone());
@@ -514,4 +518,88 @@ fn a_formula_range_in_a_batch_writes_what_the_command_line_writes() {
         "{written}"
     );
     assert_eq!(written, part_text(&by_verb, SHEET1));
+}
+
+/// The group a batch has already given a formula written over a range of a
+/// sheet counts as one the sheet holds: where it is the highest there can
+/// be, the next such formula of the batch on that sheet is refused, saying
+/// which group is in the way and that the batch gave it.
+#[test]
+fn a_group_the_batch_took_is_one_the_next_range_must_go_above() {
+    let package = built("next-to-top", |workspace| {
+        workspace.sheet_package(
+            "next-to-top.xlsx",
+            "",
+            r#"<c r="A1"><f t="shared" ref="A1:B1" si="4294967294">1</f><v>1</v></c><c r="B1"><f t="shared" si="4294967294"/><v>1</v></c>"#,
+        )
+    });
+    let document = serde_json::json!([
+        over("Inputs!A3:A4", "A1", false),
+        over("Inputs!B3:B4", "B1", false)
+    ])
+    .to_string();
+    let file = package.workspace().file("batch.json", document.as_bytes());
+
+    let out = under_json(verb::apply(
+        &package,
+        &file,
+        false,
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    ));
+
+    assert_eq!(out.exit, 4);
+    assert_eq!(
+        envelope(&out)["error"]["message"],
+        serde_json::json!(
+            "operation at index 1 (set Inputs!B3:B4): xl/worksheets/sheet1.xml: a formula \
+             written over another range of sheet 'Inputs' in this batch takes shared group \
+             4294967295, the highest there can be, so a formula written over a range has no \
+             group above it to be stored under. Write the formula into each cell with a set of \
+             its own instead, each with its references as they are in that cell."
+        )
+    );
+}
+
+/// The two passes and the tree write the same package for a formula written
+/// over a range that puts cells into rows the sheet holds, puts in rows it
+/// does not, writes over held cells of every stored type, and takes two
+/// groups in one batch.
+#[test]
+fn the_two_passes_and_the_tree_write_a_formula_range_alike() {
+    for (fixture_name, operations) in [
+        (
+            "plain.xlsx",
+            serde_json::json!([over("Sheet1!A1:F600", "$A1*2", false)]),
+        ),
+        (
+            "feature.xlsx",
+            serde_json::json!([
+                over("Inputs!F1:G9", "A1", false),
+                over("Inputs!H3:H3", "B1", false),
+                over("Inputs!I2:J4", "C1", false)
+            ]),
+        ),
+    ] {
+        let package = copy_of(&format!("paths-{fixture_name}"), fixture_name);
+        let asked = Batch::parse(&operations.to_string()).expect("the batch parses");
+        let written = |write_path: WritePath, name: &str| {
+            let out = package.beside(name);
+            batch::decide(&package, &asked, write_path)
+                .and_then(|decided| decided.write(&Destination::Out(out.clone())))
+                .unwrap_or_else(|err| panic!("{fixture_name} {write_path:?} must write: {err}"));
+            out
+        };
+
+        let two_passes = written(WritePath::TwoPasses, "two-passes.xlsx");
+        let tree = written(WritePath::Tree, "tree.xlsx");
+
+        assert_ne!(
+            part_text(&two_passes, SHEET1),
+            part_text(&fixture(fixture_name), SHEET1),
+            "{fixture_name}: the batch writes the sheet"
+        );
+        assert_same_parts(&two_passes, &tree);
+    }
 }

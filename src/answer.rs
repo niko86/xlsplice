@@ -1247,8 +1247,9 @@ struct OperationEntry {
     address: Option<String>,
     /// The cell in A1 form, or `null` for an operation that names no cell.
     cell: Option<String>,
-    /// How many cells a range clear emptied, or a block changed. Carried by
-    /// every entry of a report holding a range clear or a block, `null` on
+    /// How many cells a range clear emptied, or a block or a formula written
+    /// over a range changed. Carried by every entry of a report holding a
+    /// range clear, a block or a formula written over a range, `null` on
     /// the others, so that every member of the list carries the keys the
     /// others do; absent from a report holding neither, which is every
     /// report written before there were range clears, written as it always
@@ -1262,8 +1263,8 @@ struct OperationEntry {
     /// entry of a report holding a block, `null` on the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     cleared: Option<Option<usize>>,
-    /// How many formulas a range clear took out, or a block replaced,
-    /// carried as `cells` is.
+    /// How many formulas a range clear took out, or a block or a formula
+    /// written over a range replaced, carried as `cells` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     formulas: Option<Option<usize>>,
     /// How many cells a block put in, carried as `cleared` is.

@@ -39,7 +39,8 @@ use crate::sweep::{self, Cells, Census, Insertions, LISTED, Outside, Rule, Sweep
 use crate::target::{Resolution, resolve_sheet};
 use crate::worksheet::{self, Worksheet, Written};
 
-/// What a range clear came to, for its report.
+/// What a range clear came to, for its report, and what a formula written
+/// over a range came to, which reports as a range clear does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cleared {
     /// The sheet, in the package's own spelling.
@@ -49,8 +50,11 @@ pub struct Cleared {
     pub area: Area,
     /// How many cells it emptied: cells the sheet held that held something.
     /// A cell carrying only its style was already empty and is not counted.
+    /// For a formula written over a range, how many cells it wrote, those
+    /// it put in among them.
     pub cells: usize,
-    /// How many formulas it took out, each with its calc chain entry.
+    /// How many formulas it took out, each with its calc chain entry, or,
+    /// for a formula written over a range, replaced.
     pub formulas: usize,
 }
 

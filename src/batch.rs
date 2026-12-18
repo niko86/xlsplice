@@ -608,9 +608,10 @@ impl WriteType {
             WriteType::Bool => read_boolean(text),
             WriteType::Date => date::serial(text, dates).map(Written::Number),
             WriteType::Auto => Ok(read_number(text).unwrap_or_else(|_| Written::text(text))),
-            // A formula is a single cell's write alone, and is read against
-            // that cell, by `read_formula`: a block refuses the type before
-            // a field is read, and a property refuses it too.
+            // A formula is read against the cell it goes in, or the top-left
+            // cell of the range it is written over, by `read_formula`: a
+            // block refuses the type before a field is read, and a property
+            // refuses it too.
             WriteType::Formula => Err(Error::internal(
                 "a formula was read as a field, and only a single cell takes one".to_owned(),
             )),
@@ -811,8 +812,9 @@ pub struct Asked {
     /// or rows into sheet data written so, would each open it. So the batch
     /// puts in what goes into each element once ([`put_the_insertions_in`]).
     pub insertions: Vec<NewCell>,
-    /// What a range clear came to, for its report; `None` for every other
-    /// operation, which reports no counts.
+    /// What a range clear or a formula written over a range came to, for
+    /// its report; `None` for every other operation, which reports no
+    /// counts, or reports a block's.
     pub cleared: Option<Cleared>,
     /// What a block came to, for its report; `None` for every other
     /// operation.
@@ -1008,15 +1010,22 @@ impl<R: Read + Seek> Opened<R> {
     /// under: one above `highest`, the highest any cell of the part carries,
     /// and above every group this batch has already handed to such a
     /// formula in the part, so that two of them in one batch never share
-    /// one. `None` where there is no group above them.
-    pub(crate) fn group_above(&mut self, part: &str, highest: Option<u32>) -> Option<u32> {
+    /// one. Where there is no group above them, the group in the way, and
+    /// whether this batch handed it out rather than the part holding it.
+    pub(crate) fn group_above(
+        &mut self,
+        part: &str,
+        highest: Option<u32>,
+    ) -> std::result::Result<u32, (u32, bool)> {
         let handed = self.groups.get(part).copied();
         let group = match highest.max(handed) {
-            Some(highest) => highest.checked_add(1)?,
+            Some(top) => top
+                .checked_add(1)
+                .ok_or((top, handed.is_some_and(|handed| Some(handed) > highest)))?,
             None => 0,
         };
         self.groups.insert(part.to_owned(), group);
-        Some(group)
+        Ok(group)
     }
 
     /// The cell and part a target names.
@@ -1326,8 +1335,9 @@ pub struct OperationReport {
     pub address: Option<Address>,
     /// Whether it changed a byte. A write of the value already there did not.
     pub changed: bool,
-    /// What a range clear came to: the range, top-left first, and how many
-    /// cells it emptied and formulas it took out. `None` for every other
+    /// What a range clear or a formula written over a range came to: the
+    /// range, top-left first, how many cells it emptied or wrote, and how
+    /// many formulas it took out or replaced. `None` for every other
     /// operation.
     pub cleared: Option<Cleared>,
     /// What a block came to: the range, top-left first, and its counts.

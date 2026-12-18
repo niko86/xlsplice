@@ -1008,7 +1008,10 @@ pub enum Written {
     Formula(String),
     /// The master of a shared formula written over the range `range`: the
     /// formula's text, the range and the group every cell of it carries,
-    /// stored as Excel stores a master, `t="shared"`, then `ref`, then `si`.
+    /// stored as Excel stores a master, `t="shared"`, then `ref`, then `si`,
+    /// as in the master of the feature fixture, which Excel saved:
+    /// `<f t="shared" ref="E2:E5" si="0">`. A child is stored as its
+    /// children are, `<f t="shared" si="0"/>`.
     /// Like a plain formula it declares no type and holds no value.
     SharedMaster {
         text: String,

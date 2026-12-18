@@ -265,8 +265,8 @@ pub enum Command {
     },
 
     /// Write a value into one cell, named by an address or a defined name,
-    /// a formula into one cell, or a block of values from a CSV file into the
-    /// cells from it.
+    /// a formula into one cell or over a range, or a block of values from a
+    /// CSV file into the cells from it.
     ///
     /// The cell must not hold a formula. Every part of the package outside
     /// the cell is copied byte for byte.

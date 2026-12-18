@@ -125,7 +125,9 @@ pub(super) fn written<R: Read + Seek>(
                 true => 0,
                 false => opened
                     .group_above(&part, highest)
-                    .ok_or_else(|| no_group_above(&anchor, highest))?,
+                    .map_err(|(top, by_the_batch)| {
+                        no_group_above(&anchor.sheet, top, by_the_batch).within(&part)
+                    })?,
             };
             Ok(Rule::Formula(Shared { text, area, group }))
         },
@@ -144,15 +146,22 @@ pub(super) fn written<R: Read + Seek>(
     })
 }
 
-/// The refusal of a formula written over a range in a sheet one of whose
-/// cells carries the highest shared group there can be, so that there is no
-/// group above it to store the formula under.
-fn no_group_above(anchor: &Address, highest: Option<u32>) -> Error {
+/// The refusal of a formula written over a range in the sheet `sheet`,
+/// where `top`, the highest shared group there can be, is taken: by a cell
+/// of the sheet, or, where `by_the_batch` says so, by a formula this batch
+/// writes over another range of it. There is no group above it to store the
+/// formula under.
+fn no_group_above(sheet: &str, top: u32, by_the_batch: bool) -> Error {
+    let taken = match by_the_batch {
+        true => format!(
+            "a formula written over another range of sheet '{sheet}' in this batch takes \
+             shared group {top}"
+        ),
+        false => format!("sheet '{sheet}' holds shared group {top}"),
+    };
     Error::refused(format!(
-        "sheet '{}' holds shared group {}, the highest there can be, so a formula written \
-         over a range has no group above it to be stored under. Write the formula into each \
-         cell with a set of its own.",
-        anchor.sheet,
-        highest.unwrap_or(u32::MAX)
+        "{taken}, the highest there can be, so a formula written over a range has no group \
+         above it to be stored under. Write the formula into each cell with a set of its own \
+         instead, each with its references as they are in that cell."
     ))
 }

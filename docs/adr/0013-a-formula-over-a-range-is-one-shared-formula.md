@@ -22,10 +22,17 @@ A child's formula is its master's, moved from the master's cell to the
 child's: every relative reference shifts by the distance between them, and
 every absolute one stays. Excel does that shifting when it reads the part, so
 a shared formula is the one way to write a formula over a range without
-shifting a reference here. Excel finds a child's master by its group number
-alone. The range a master carries is advisory: 1,070 of 76,432 groups in the
-corpus cover a cell that is not a member, and Excel wrote every one of them
-(`docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
+shifting a reference here. #137's oracle run (Excel for Mac 16.118,
+2026-12-18) saw it: a hand-written group over `H1:H500` with the master text
+`A1+ROW()` showed 2 in H1 and 500 in H500, which is `A500+ROW()` with A500
+empty, not `A1+ROW()`, which would be 501.
+
+What puts a cell in a group is its `si` and nothing else, and the range a
+master carries is advisory: 1,070 of 76,432 groups in the corpus cover a cell
+that is not a member, and Excel wrote every one of them
+(`docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`). In
+#137's run the group was `si="1"` in a sheet whose only other group was
+`si="0"`, and Excel read it.
 
 ## Considered options
 
@@ -63,3 +70,7 @@ corpus cover a cell that is not a member, and Excel wrote every one of them
   so with `calc` in the same batch.
 - A value written over a range is still a block's, from a CSV file. `set`
   with a range and any type but `formula` is refused, pointing at a block.
+- Not yet seen: Excel opening a group whose `si` leaves unused numbers below
+  it, as one above the highest does in a sheet whose groups are not numbered
+  from 0 without gaps, or a very large `si`. #140's oracle run is the place to
+  ask.

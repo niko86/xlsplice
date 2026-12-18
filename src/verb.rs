@@ -271,10 +271,7 @@ pub fn set(
     dry_run: bool,
     trace: &Trace,
 ) -> crate::Result<Answer> {
-    let (target, range) = match target.contains(':') {
-        true => (None, Some(target.to_owned())),
-        false => (Some(target.to_owned()), None),
-    };
+    let (target, range) = target_or_range(target);
     let batch = Batch::of(Operation::Set {
         target,
         range,
@@ -310,6 +307,17 @@ pub fn block(
     run(file, &batch, destination, dry_run, trace)
 }
 
+/// A command-line operand as a batch names it: a range where it holds a
+/// colon, which neither a sheet name nor a defined name may hold, and a
+/// target otherwise. The first of the pair is the target, the second the
+/// range.
+fn target_or_range(operand: &str) -> (Option<String>, Option<String>) {
+    match operand.contains(':') {
+        true => (None, Some(operand.to_owned())),
+        false => (Some(operand.to_owned()), None),
+    }
+}
+
 /// `clear`: empty one target, or every cell of a range, keeping the style
 /// each renders under.
 ///
@@ -324,10 +332,7 @@ pub fn clear(
     dry_run: bool,
     trace: &Trace,
 ) -> crate::Result<Answer> {
-    let (target, range) = match target.contains(':') {
-        true => (None, Some(target.to_owned())),
-        false => (Some(target.to_owned()), None),
-    };
+    let (target, range) = target_or_range(target);
     let batch = Batch::of(Operation::Clear {
         target,
         range,

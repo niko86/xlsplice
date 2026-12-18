@@ -94,7 +94,8 @@ impl Block {
 
 /// Refuse a `set` that does not give exactly one of a value and a file, one
 /// giving a value under `auto`, which is for a block alone, and one giving a
-/// file under `formula`, which is for a single cell alone.
+/// file under `formula`, which is written into one cell or over a range,
+/// never from a file.
 pub(super) fn asked_once(
     write_type: WriteType,
     value: &Option<String>,
@@ -103,9 +104,10 @@ pub(super) fn asked_once(
     match (value, csv) {
         (Some(_), None) if write_type == WriteType::Auto => Err(auto_alone()),
         (None, Some(_)) if write_type == WriteType::Formula => Err(Error::usage(
-            "write type formula writes one cell, and a block's fields are values: give the \
-             block number, text, bool, date or auto, or write each formula with a set of its \
-             own."
+            "a block's fields are values, and write type formula is not one: give the block \
+             number, text, bool, date or auto. To write one formula over a range, name the \
+             range in place of the target: as TARGET on the command line, or with \"range\" \
+             in a batch."
                 .to_owned(),
         )),
         (Some(_), None) | (None, Some(_)) => Ok(()),
@@ -299,7 +301,12 @@ pub(super) fn landed<R: Read + Seek>(
             (census, shape, None, Some(rule))
         }
         None => {
-            let highest = opened.read_part(&at.part, highest_group)?;
+            // Only a formula written over a range takes a group, so a
+            // block's part is not read for one.
+            let highest = match swept {
+                Swept::Formula => opened.read_part(&at.part, highest_group)?,
+                Swept::Block | Swept::Range => None,
+            };
             let rows = rule(highest, opened)?
                 .rows(area)?
                 .ok_or_else(|| Error::internal("a sweep giving values gives none".to_owned()))?;

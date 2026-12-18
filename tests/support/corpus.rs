@@ -297,7 +297,8 @@ pub fn applied_by(
 /// exercises is the ordinary write.
 fn writing(target: &str, write_type: WriteType, value: &str) -> Operation {
     Operation::Set {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
+        range: None,
         write_type,
         value: Some(value.to_owned()),
         csv: None,

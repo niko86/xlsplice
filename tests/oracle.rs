@@ -1120,7 +1120,8 @@ fn a_block_replacing_a_whole_shared_group_opens_clean() {
     let rendered = under_json(verb::run(
         &path,
         &Batch::of(xlsplice::batch::Operation::Set {
-            target: "Inputs!E2".to_owned(),
+            target: Some("Inputs!E2".to_owned()),
+            range: None,
             write_type: WriteType::Number,
             value: None,
             csv: Some(values),

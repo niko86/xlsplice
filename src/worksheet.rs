@@ -1006,6 +1006,18 @@ pub enum Written {
     /// full calc on load off, and a formula cell holding none showed its
     /// calculated value.
     Formula(String),
+    /// The master of a shared formula written over the range `range`: the
+    /// formula's text, the range and the group every cell of it carries,
+    /// stored as Excel stores a master, `t="shared"`, then `ref`, then `si`.
+    /// Like a plain formula it declares no type and holds no value.
+    SharedMaster {
+        text: String,
+        range: String,
+        group: u32,
+    },
+    /// A cell of a shared formula other than its master: the group alone,
+    /// which says the cell takes its formula from the master carrying it.
+    SharedChild { group: u32 },
     /// Nothing at all: the cell keeps its element and its style and loses its
     /// value, its type and its formula. What `clear` writes, and what Excel
     /// leaves behind when a cell's contents are deleted.
@@ -1023,7 +1035,11 @@ impl Written {
     /// to declare.
     fn declares(&self) -> Option<&'static str> {
         match self {
-            Written::Number(_) | Written::Formula(_) | Written::Nothing => None,
+            Written::Number(_)
+            | Written::Formula(_)
+            | Written::SharedMaster { .. }
+            | Written::SharedChild { .. }
+            | Written::Nothing => None,
             Written::Text(_) => Some(StoredType::InlineString.as_str()),
             Written::Bool(_) => Some(StoredType::Bool.as_str()),
         }
@@ -1051,6 +1067,11 @@ impl Written {
                 escape(text)
             ),
             Written::Formula(text) => format!("<{prefix}f>{}</{prefix}f>", escape(text)),
+            Written::SharedMaster { text, range, group } => format!(
+                r#"<{prefix}f t="shared" ref="{range}" si="{group}">{}</{prefix}f>"#,
+                escape(text)
+            ),
+            Written::SharedChild { group } => format!(r#"<{prefix}f t="shared" si="{group}"/>"#),
             Written::Nothing => String::new(),
         }
     }

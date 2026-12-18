@@ -25,7 +25,8 @@ pub mod op {
     /// One `set` operation.
     pub fn writing(target: &str, write_type: WriteType, value: &str) -> Operation {
         Operation::Set {
-            target: target.to_owned(),
+            target: Some(target.to_owned()),
+            range: None,
             write_type,
             value: Some(value.to_owned()),
             csv: None,
@@ -74,12 +75,14 @@ pub mod op {
         match operation {
             Operation::Set {
                 target,
+                range,
                 write_type,
                 value,
                 csv,
                 ..
             } => Operation::Set {
                 target,
+                range,
                 write_type,
                 value,
                 csv,

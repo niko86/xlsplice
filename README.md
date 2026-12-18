@@ -9,6 +9,7 @@ engine and no whole-file re-serialisation.
 ```
 xlsplice set --type number -- book.xlsx Inputs!A1 42
 xlsplice set --type formula -- book.xlsx Inputs!D3 A1+A2
+xlsplice set --type formula -- book.xlsx Inputs!D3:D502 A3+1
 xlsplice props set --type date -- book.xlsx Run.At 2026-09-13
 xlsplice calc --full-calc-on-load -- book.xlsx
 xlsplice diff -- template.xlsx book.xlsx
@@ -18,7 +19,9 @@ A formula is written as the cell stores it, without a leading `=`, which is
 refused; a newer function carries the `_xlfn.` prefix Excel stores it with,
 which xlsplice never adds. The cell holds the formula and no value. Nothing is
 recalculated here, so put a `calc` with `full_calc_on_load` in the same `apply`
-batch as the formulas it writes.
+batch as the formulas it writes. A formula written over a range is the formula
+at its top-left cell, stored as one shared formula, so Excel moves it to each
+cell and nothing is shifted here (ADR-0013).
 
 `SKILL.md` is the whole of what an agent needs to drive it, and ships in every
 release archive beside the binary. `xlsplice help json` and

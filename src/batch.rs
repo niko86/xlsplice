@@ -31,7 +31,8 @@
 //!
 //! Two operations write a cell, `set` and `clear`, and each may write many: a
 //! `clear` the cells of a _range_ ([`range`]), and a `set` a _block_, values
-//! from a CSV file over the range at its target ([`block`]). A cell the sheet does not
+//! from a CSV file over the range at its target ([`block`]), or one formula
+//! over a range, stored as one shared formula ([`formula_over`]). A cell the sheet does not
 //! hold is put there by a `set`, and the row it sits in with it, because a
 //! template carries an element only for the cells something is already in; a
 //! `clear` puts nothing in, because an absent cell already holds nothing. A
@@ -93,6 +94,7 @@ pub use block::Block;
 pub use range::Cleared;
 
 mod block;
+mod formula_over;
 mod range;
 
 /// One thing to do to a package.
@@ -104,11 +106,18 @@ mod range;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
     /// Write a value into the cell a target names, or a _block_ of them
-    /// from a CSV file into the range whose top-left cell it names. Exactly
-    /// one of `value` and `csv` is given.
+    /// from a CSV file into the range whose top-left cell it names, or one
+    /// formula over a range. Exactly one of `value` and `csv` is given, and
+    /// exactly one of `target` and `range`.
     Set {
         /// The cell, by address or by defined name; a block's top-left cell.
-        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        /// The range a formula is written over, by address alone, as a range
+        /// clear names one: `Sheet!D3:D502`, or one cell. Only a formula is
+        /// written over a range, as one shared formula ([`formula_over`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
         /// What the value is to become in the cell.
         #[serde(rename = "type")]
         write_type: WriteType,
@@ -271,8 +280,9 @@ impl Operation {
     /// rather than anything resolved from it.
     pub fn target(&self) -> Option<&str> {
         match self {
-            Operation::Set { target, .. } => Some(target),
-            Operation::Clear { target, range, .. } => target.as_deref().or(range.as_deref()),
+            Operation::Set { target, range, .. } | Operation::Clear { target, range, .. } => {
+                target.as_deref().or(range.as_deref())
+            }
             Operation::PropsSet { name, .. } | Operation::PropsUnset { name } => Some(name),
             Operation::Calc { .. } | Operation::StringsBlank => None,
         }
@@ -305,13 +315,14 @@ impl Operation {
         match self {
             Operation::Set {
                 target,
+                range,
                 write_type,
                 value,
                 csv,
                 ..
             } => {
                 block::asked_once(*write_type, value, csv)?;
-                opened.resolve(target).map(Some)
+                formula_over::resolved(opened, *write_type, target, range).map(Some)
             }
             Operation::Clear { target, range, .. } => range::resolved(opened, target, range),
             Operation::Calc { .. }
@@ -333,6 +344,9 @@ impl Operation {
         match (self, at) {
             (
                 Operation::Clear {
+                    range: Some(range), ..
+                }
+                | Operation::Set {
                     range: Some(range), ..
                 },
                 _,
@@ -367,6 +381,12 @@ impl Operation {
     ) -> Result<Asked> {
         match self {
             Operation::Calc { full_calc_on_load } => calculated(*full_calc_on_load, opened),
+            Operation::Set {
+                range: Some(_),
+                value: Some(text),
+                replace_formula,
+                ..
+            } => formula_over::written(text, at, area, *replace_formula, opened),
             Operation::Set {
                 write_type,
                 csv: Some(csv),
@@ -614,7 +634,7 @@ impl WriteType {
 /// prefix in the formula's text: over the corpus on 2026-12-18, 5,310 of
 /// 628,533 formulas, in 413 of 1,583 packages, carry it, `XLOOKUP` among
 /// them 620 times as `_xlfn.XLOOKUP(`.
-fn read_formula(text: &str, address: &Address) -> Result<Written> {
+pub(super) fn read_formula(text: &str, address: &Address) -> Result<Written> {
     if text.is_empty() || text == "=" {
         return Err(Error::usage(format!(
             "the formula for {address} is empty. Give the formula's text, or use clear to \
@@ -827,6 +847,9 @@ pub struct Opened<R> {
     /// What streaming the calc chain with the entries a batch takes out of
     /// it came to, once it has been streamed.
     unchained: Option<(Vec<(u32, Taken)>, Unchained)>,
+    /// The highest shared group handed to a formula written over a range,
+    /// by the worksheet part it is written into.
+    groups: BTreeMap<String, u32>,
 }
 
 /// One worksheet part a batch writes into, on its way through the first pass.
@@ -871,6 +894,7 @@ impl<R: Read + Seek> Opened<R> {
             sheets: BTreeMap::new(),
             two_passes: false,
             unchained: None,
+            groups: BTreeMap::new(),
         })
     }
 
@@ -907,6 +931,14 @@ impl<R: Read + Seek> Opened<R> {
                     },
                     Some(area),
                 ) => keep.range(*area, Rule::Block(block::fields(csv, *write_type, dates))),
+                (
+                    Operation::Set {
+                        range: Some(_),
+                        value: Some(text),
+                        ..
+                    },
+                    Some(area),
+                ) => keep.range(*area, formula_over::counted_as(text, *area)),
                 _ => keep.cell(at.address.cell.row()),
             }
         }
@@ -970,6 +1002,21 @@ impl<R: Read + Seek> Opened<R> {
             .map_err(|err| err.within(part))?;
         self.unchained = Some((taking.to_vec(), unchained));
         Ok(unchained)
+    }
+
+    /// The shared group a formula written over a range in `part` is stored
+    /// under: one above `highest`, the highest any cell of the part carries,
+    /// and above every group this batch has already handed to such a
+    /// formula in the part, so that two of them in one batch never share
+    /// one. `None` where there is no group above them.
+    pub(crate) fn group_above(&mut self, part: &str, highest: Option<u32>) -> Option<u32> {
+        let handed = self.groups.get(part).copied();
+        let group = match highest.max(handed) {
+            Some(highest) => highest.checked_add(1)?,
+            None => 0,
+        };
+        self.groups.insert(part.to_owned(), group);
+        Some(group)
     }
 
     /// The cell and part a target names.
@@ -2116,7 +2163,8 @@ mod tests {
     #[test]
     fn a_failure_of_an_operation_names_the_operation_it_came_from() {
         let operation = Operation::Set {
-            target: "Inputs!A1".to_owned(),
+            target: Some("Inputs!A1".to_owned()),
+            range: None,
             write_type: WriteType::Number,
             value: Some("hello".to_owned()),
             csv: None,
@@ -2142,7 +2190,8 @@ mod tests {
 
     fn writing(target: &str, write_type: WriteType, value: &str) -> Operation {
         Operation::Set {
-            target: target.to_owned(),
+            target: Some(target.to_owned()),
+            range: None,
             write_type,
             value: Some(value.to_owned()),
             csv: None,
@@ -2161,7 +2210,8 @@ mod tests {
             operations: vec![
                 writing("Inputs!A1", WriteType::Number, "42.5"),
                 Operation::Set {
-                    target: "Total".to_owned(),
+                    target: Some("Total".to_owned()),
+                    range: None,
                     write_type: WriteType::Text,
                     value: Some(" kept ".to_owned()),
                     csv: None,
@@ -2704,7 +2754,8 @@ mod tests {
     fn a_part_two_operations_both_read_is_read_once() {
         let mut opened = opened(&[]);
         let write = |target: &str| Operation::Set {
-            target: target.to_owned(),
+            target: Some(target.to_owned()),
+            range: None,
             write_type: WriteType::Number,
             value: Some("7".to_owned()),
             csv: None,
@@ -2801,7 +2852,8 @@ mod tests {
             std::env::temp_dir().join(format!("xlsplice-block-{}-{label}.csv", std::process::id()));
         std::fs::write(&path, csv).expect("the test writes its CSV");
         let batch = Batch::of(Operation::Set {
-            target: target.to_owned(),
+            target: Some(target.to_owned()),
+            range: None,
             write_type: WriteType::Auto,
             value: None,
             csv: Some(path.clone()),

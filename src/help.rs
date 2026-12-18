@@ -112,6 +112,7 @@ operation it came from by its place in the array.
     {{\"op\": \"set\", \"target\": \"Inputs!A1\", \"type\": \"number\", \"value\": \"42\"}},
     {{\"op\": \"set\", \"target\": \"Inputs!A2\", \"type\": \"auto\", \"csv\": \"values.csv\"}},
     {{\"op\": \"set\", \"target\": \"Inputs!D3\", \"type\": \"formula\", \"value\": \"SUM(A1:A2)\"}},
+    {{\"op\": \"set\", \"range\": \"Inputs!E3:E502\", \"type\": \"formula\", \"value\": \"A3*2\"}},
     {{\"op\": \"clear\", \"target\": \"Inputs!B1\"}},
     {{\"op\": \"clear\", \"range\": \"Inputs!C1:D9\"}},
     {{\"op\": \"props.set\", \"name\": \"Run.At\", \"type\": \"date\", \"value\": \"2026-09-13\"}},
@@ -136,9 +137,19 @@ as the cell stores it, without a leading `=`: one beginning with `=` is
 refused, as is an empty one and one with a string, a quoted sheet name or a
 bracket left open. A newer function is given with the `_xlfn.` prefix Excel
 stores it with, such as _xlfn.XLOOKUP; xlsplice never adds it and checks
-nothing else about the formula. A formula is a single cell's: a block and a
-\"props.set\" refuse the type. It sets nothing on the workbook: a \"calc\" in
-the same batch sets full calculation on load.
+nothing else about the formula. A block and a \"props.set\" refuse the type.
+It sets nothing on the workbook: a \"calc\" in the same batch sets full
+calculation on load.
+
+A `set` of type \"formula\" names a \"range\" in place of a \"target\" to write
+one formula over a range, the text being the formula at its top-left cell. A
+range of more than one cell is stored as one shared formula, the top-left cell
+its master and every other cell taking the master's formula moved to its place,
+under a group one above the highest the sheet holds; a range of one cell is a
+plain formula. It lands where a block lands, and is refused where a block is.
+Its entry in the report gives the range where a cell would go, and \"cells\"
+written and \"formulas\" replaced, as a range clear's does. Only a formula is
+written over a range.
 
 A `set` or a `clear` takes an optional \"replace_formula\": true, which licenses
 dropping a formula the target cell holds. Without it a cell holding one is

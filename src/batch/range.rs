@@ -98,26 +98,30 @@ pub(super) fn resolved<R: Read + Seek>(
 ) -> Result<Option<Resolution>> {
     match (target, range) {
         (Some(target), None) => opened.resolve(target).map(Some),
-        (None, Some(range)) => {
-            let (sheet, area) = parsed(range)?;
-            let (sheet, part) =
-                resolve_sheet(&opened.package, &opened.rels, &opened.workbook, &sheet)?;
-            Ok(Some(Resolution {
-                target: range.clone(),
-                name: None,
-                address: Address {
-                    sheet,
-                    cell: area.anchor(),
-                },
-                part,
-            }))
-        }
+        (None, Some(range)) => landing(opened, range).map(Some),
         _ => Err(Error::usage(
             "a clear names what it empties with \"target\", one cell, or with \"range\", a \
              rectangle of cells: one of the two, and not both."
                 .to_owned(),
         )),
     }
+}
+
+/// Where the range `range` lands, before any part is read: its top-left cell
+/// and the part its sheet is in. What a range clear and a formula written
+/// over a range both resolve their range by.
+pub(super) fn landing<R: Read + Seek>(opened: &Opened<R>, range: &str) -> Result<Resolution> {
+    let (sheet, area) = parsed(range)?;
+    let (sheet, part) = resolve_sheet(&opened.package, &opened.rels, &opened.workbook, &sheet)?;
+    Ok(Resolution {
+        target: range.to_owned(),
+        name: None,
+        address: Address {
+            sheet,
+            cell: area.anchor(),
+        },
+        part,
+    })
 }
 
 /// The edits that empty every cell of `range` the sheet holds, and take the
@@ -219,18 +223,30 @@ fn counted_off_the_tree(xml: &str, area: Area) -> Result<(Census, ArrayFormulas,
 }
 
 /// What a sweep of cells is, for the words its refusals are made in: a
-/// range clear or a block, held to the same rules.
+/// range clear, a block, or a formula written over a range, held to the same
+/// rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Swept {
     Range,
     Block,
+    Formula,
 }
 
 impl Swept {
-    fn noun(self) -> &'static str {
+    /// What a refusal calls the cells it covers.
+    pub(super) fn noun(self) -> &'static str {
         match self {
-            Swept::Range => "range",
+            Swept::Range | Swept::Formula => "range",
             Swept::Block => "block",
+        }
+    }
+
+    /// What a refusal calls the operation, as the subject of a rule.
+    pub(super) fn what(self) -> &'static str {
+        match self {
+            Swept::Range => "a range clear",
+            Swept::Block => "a block",
+            Swept::Formula => "a formula written over a range",
         }
     }
 
@@ -238,7 +254,7 @@ impl Swept {
     fn verb(self) -> &'static str {
         match self {
             Swept::Range => "clears",
-            Swept::Block => "writes",
+            Swept::Block | Swept::Formula => "writes",
         }
     }
 
@@ -246,7 +262,7 @@ impl Swept {
     fn replacing(self) -> &'static str {
         match self {
             Swept::Range => "clear them",
-            Swept::Block => "write over them",
+            Swept::Block | Swept::Formula => "write over them",
         }
     }
 }
@@ -417,6 +433,7 @@ pub(super) fn refuse_a_cell_inside_a_range(
         .zip(areas)
         .map(|((operation, at), area)| {
             let swept = match operation {
+                Operation::Set { range: Some(_), .. } => Swept::Formula,
                 Operation::Set { .. } => Swept::Block,
                 _ => Swept::Range,
             };

@@ -12,6 +12,9 @@
 //! CSV file at the cell's place, read under the block's write type, an empty
 //! field being the clear ([`Rule::Block`], [`Fields`]). The file is read a
 //! row at a time as the part's rows pass, and never held whole ([`Rows`]).
+//! A formula written over a range gives every cell of it a value, its part of
+//! one shared formula ([`Rule::Formula`], [`Shared`]), and is otherwise read
+//! as a block whose every field is given.
 //! The first of ADR-0012's two passes applies the rule to validate and
 //! count, and the second to write.
 //!
@@ -145,15 +148,50 @@ pub enum Rule {
     /// The field of a CSV file at the cell's place in the range, which is a
     /// _block_; a field the file's row does not reach is empty.
     Block(Fields),
+    /// The cell's part of one formula written over the range.
+    Formula(Shared),
 }
 
 impl Rule {
-    /// The rows of the file this rule reads, for a sweep of `area`, opened
-    /// at its first row; `None` for a rule that reads none.
+    /// The rows this rule gives values in, for a sweep of `area`, opened at
+    /// its first row; `None` for a rule that gives none.
     pub fn rows(&self, area: Area) -> Result<Option<Rows>> {
         match self {
             Rule::Clear => Ok(None),
             Rule::Block(fields) => Rows::open(fields.clone(), area).map(Some),
+            Rule::Formula(shared) => Ok(Some(Rows::over(shared.clone(), area))),
+        }
+    }
+}
+
+/// One formula written over a range: its text, as the cell at the range's
+/// top-left stores it, and the shared group it is stored under.
+///
+/// A range of more than one cell is one shared formula: its master at the
+/// top-left cell carries the text and the range, and every other cell is a
+/// child carrying the group alone, which Excel reads as the master's formula
+/// moved to the child's place. So no reference is shifted here, and no
+/// formula engine is wanted for it (ADR-0013). A range of one cell is a plain
+/// formula, the cell a single formula's write leaves, and carries no group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub text: String,
+    pub area: Area,
+    pub group: u32,
+}
+
+impl Shared {
+    /// What the formula puts into `cell` of its range.
+    pub fn written(&self, cell: Cell) -> Written {
+        let area = self.area.top_left_first();
+        match (area.anchor() == area.far_corner(), cell == area.anchor()) {
+            (true, _) => Written::Formula(self.text.clone()),
+            (false, true) => Written::SharedMaster {
+                text: self.text.clone(),
+                range: area.a1(),
+                group: self.group,
+            },
+            (false, false) => Written::SharedChild { group: self.group },
         }
     }
 }
@@ -181,11 +219,12 @@ impl Fields {
     }
 }
 
-/// A block's CSV file, read a row at a time in step with the rows of the
-/// sheet it is written into, the file's first row being the range's.
+/// The rows a rule gives values in, read a row at a time in step with the
+/// rows of the sheet it is written into: a block's CSV file, the file's first
+/// row being the range's, or a formula written over a range, every row of
+/// which gives every cell of the range a value.
 pub struct Rows {
-    records: Records<File>,
-    fields: Fields,
+    source: Source,
     area: Area,
     /// The sheet row the file's next row is bound for.
     next: u32,
@@ -193,39 +232,88 @@ pub struct Rows {
     current: Option<(u32, Vec<String>)>,
 }
 
+/// Where the values of [`Rows`] come from.
+enum Source {
+    /// A block's file, and how its fields are read.
+    Csv {
+        records: Records<File>,
+        fields: Fields,
+    },
+    /// A formula written over the range.
+    Formula(Shared),
+}
+
+impl Source {
+    /// The next row of values: a block file's next record, a row past its
+    /// end being empty, and for a formula nothing, since every row of it
+    /// gives every cell a value.
+    fn next_row(&mut self) -> Result<Vec<String>> {
+        match self {
+            Source::Csv { records, .. } => Ok(records.next_record()?.unwrap_or_default()),
+            Source::Formula(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// One row of values read off this source, as [`Line`].
+    fn line<'a>(&self, row: &'a [String]) -> Line<'a> {
+        match self {
+            Source::Csv { .. } => Line::Fields(row),
+            Source::Formula(_) => Line::Whole,
+        }
+    }
+}
+
+/// Which cells of one row of a range a rule gives a value.
+#[derive(Debug, Clone, Copy)]
+pub enum Line<'a> {
+    /// A block file's row: the cells whose field is not empty.
+    Fields(&'a [String]),
+    /// Every cell of the row: a formula written over the range.
+    Whole,
+}
+
 impl Rows {
     /// The file `fields` names, read for the range `area`.
     pub fn open(fields: Fields, area: Area) -> Result<Self> {
+        let records = Records::open(&fields.csv)?;
+        Ok(Rows::of(Source::Csv { records, fields }, area))
+    }
+
+    /// The formula `shared`, written over the range `area`.
+    pub fn over(shared: Shared, area: Area) -> Self {
+        Rows::of(Source::Formula(shared), area)
+    }
+
+    fn of(source: Source, area: Area) -> Self {
         let area = area.top_left_first();
-        Ok(Rows {
-            records: Records::open(&fields.csv)?,
+        Rows {
+            source,
             next: area.anchor().row(),
             current: None,
-            fields,
             area,
-        })
+        }
     }
 
     /// Read on to the file's row bound for sheet row `row`, handing
     /// `passed` every row of the file read on the way that is bound for a
     /// row before it, with the row it is bound for. A row the file does not
     /// reach is a row of empty fields.
-    pub fn to(&mut self, row: u32, mut passed: impl FnMut(u32, &[String])) -> Result<()> {
+    pub fn to(&mut self, row: u32, mut passed: impl FnMut(u32, Line)) -> Result<()> {
         if let Some((at, _)) = &self.current
             && *at > row
         {
             return Err(Error::internal(format!(
-                "the rows of {} are read for sheet row {row} after row {at}",
-                self.records.name()
+                "the rows of range {} are read for sheet row {row} after row {at}",
+                self.area.a1()
             )));
         }
         while self.next <= row && self.next <= self.area.far_corner().row() {
-            let record = self.records.next_record()?.unwrap_or_default();
+            let record = self.source.next_row()?;
             let at = self.next;
             self.next += 1;
             match at == row {
                 true => self.current = Some((at, record)),
-                false => passed(at, &record),
+                false => passed(at, self.source.line(&record)),
             }
         }
         if self.current.as_ref().is_some_and(|(at, _)| *at != row) {
@@ -236,11 +324,11 @@ impl Rows {
 
     /// Read every row of the file not yet read, handing each to `passed` as
     /// [`Rows::to`] does: what is left once the sheet has ended.
-    pub fn finish(&mut self, mut passed: impl FnMut(u32, &[String])) -> Result<()> {
+    pub fn finish(&mut self, mut passed: impl FnMut(u32, Line)) -> Result<()> {
         self.current = None;
         while self.next <= self.area.far_corner().row() {
-            let record = self.records.next_record()?.unwrap_or_default();
-            passed(self.next, &record);
+            let record = self.source.next_row()?;
+            passed(self.next, self.source.line(&record));
             self.next += 1;
         }
         Ok(())
@@ -248,22 +336,26 @@ impl Rows {
 
     /// What the rule puts into `cell`, of the sheet row last read to.
     pub fn written(&self, cell: Cell) -> Result<Written> {
-        let fields = match &self.current {
-            Some((row, fields)) if *row == cell.row() => fields.as_slice(),
+        let fields = match &self.source {
+            Source::Formula(shared) => return Ok(shared.written(cell)),
+            Source::Csv { fields, .. } => fields,
+        };
+        let row = match &self.current {
+            Some((row, values)) if *row == cell.row() => values.as_slice(),
             _ => &[],
         };
         let column = cell.column() - self.area.anchor().column();
-        let field = fields.get(column as usize).map_or("", String::as_str);
-        self.fields.written(field)
+        let field = row.get(column as usize).map_or("", String::as_str);
+        fields.written(field)
     }
 
-    /// The fields of sheet row `row`, where the file's row bound for it is
-    /// the one last read.
-    pub fn current(&self, row: u32) -> Option<&[String]> {
+    /// The values of sheet row `row`, where the row bound for it is the one
+    /// last read.
+    pub fn current(&self, row: u32) -> Option<Line<'_>> {
         self.current
             .as_ref()
             .filter(|(at, _)| *at == row)
-            .map(|(_, fields)| fields.as_slice())
+            .map(|(_, values)| self.source.line(values))
     }
 
     /// The sheet row the file's next row is bound for, where the range
@@ -276,32 +368,37 @@ impl Rows {
     /// gives a value and that `held` says the sheet does not hold, in column
     /// order, with what it is given: the cells of the row a block puts in.
     pub fn missing(&self, row: u32, held: impl Fn(Cell) -> bool) -> Result<Vec<(Cell, Written)>> {
-        let Some(fields) = self.current(row) else {
+        let Some(line) = self.current(row) else {
             return Ok(Vec::new());
         };
-        missing(self.area, row, fields, held)
-            .map(|(cell, field)| Ok((cell, self.fields.written(field)?)))
+        missing(self.area, row, line, held)
+            .map(|cell| Ok((cell, self.written(cell)?)))
             .collect()
     }
 }
 
-/// Each cell of sheet row `row`, in a block over `area` whose file's row
-/// bound for it holds `fields`, that is given a value and that `held` says
-/// the sheet does not hold, in column order, with its field: the cells a
-/// block puts in. An empty field puts nothing in, as the clear of a cell the
+/// Each cell of sheet row `row`, in a sweep over `area` whose row bound for
+/// it is `line`, that is given a value and that `held` says the sheet does
+/// not hold, in column order: the cells a block or a formula written over a
+/// range puts in. An empty field puts nothing in, as the clear of a cell the
 /// sheet does not hold puts nothing in.
-fn missing(
+fn missing<'a>(
     area: Area,
     row: u32,
-    fields: &[String],
-    held: impl Fn(Cell) -> bool,
-) -> impl Iterator<Item = (Cell, &str)> {
-    fields
-        .iter()
-        .zip(area.top_left_first().anchor().column()..)
-        .filter(|(field, _)| !field.is_empty())
-        .filter_map(move |(field, column)| Some((Cell::new(column, row)?, field.as_str())))
-        .filter(move |(cell, _)| !held(*cell))
+    line: Line<'a>,
+    held: impl Fn(Cell) -> bool + 'a,
+) -> impl Iterator<Item = Cell> + 'a {
+    let area = area.top_left_first();
+    let first = area.anchor().column();
+    (first..=area.far_corner().column())
+        .filter(move |column| match line {
+            Line::Whole => true,
+            Line::Fields(fields) => fields
+                .get((column - first) as usize)
+                .is_some_and(|field| !field.is_empty()),
+        })
+        .filter_map(move |column| Cell::new(column, row))
+        .filter(move |cell| !held(*cell))
 }
 
 /// What the first pass found of a range: how many cells the sheet holds in
@@ -535,6 +632,10 @@ pub struct Census {
     /// The cells in the range holding a formula, whose calc chain entries go
     /// with them.
     pub formulas: Runs,
+    /// The highest shared group any cell of the sheet carries, anywhere in
+    /// it, or `None` where none carries one: what a formula written over a
+    /// range takes its group above.
+    pub highest_group: Option<u32>,
 }
 
 impl Census {
@@ -551,19 +652,13 @@ impl Census {
         }
     }
 
-    /// Sheet row `row` of a block over `area`, whose file's row bound for it
-    /// holds `fields` and of whose cells `held` says which the sheet holds:
-    /// each cell it gives a value and the sheet does not hold is counted, and
-    /// the first kept where none was found before. Rows are met in order, so
+    /// Sheet row `row` of a block or a formula written over `area`, whose
+    /// row bound for it is `line` and of whose cells `held` says which the
+    /// sheet holds: each cell it gives a value and the sheet does not hold is
+    /// counted, and the first kept where none was found before. Rows are met in order, so
     /// the first found is the first in row order.
-    pub fn missing_in(
-        &mut self,
-        area: Area,
-        row: u32,
-        fields: &[String],
-        held: impl Fn(Cell) -> bool,
-    ) {
-        for (cell, _) in missing(area, row, fields, held) {
+    pub fn missing_in(&mut self, area: Area, row: u32, line: Line, held: impl Fn(Cell) -> bool) {
+        for cell in missing(area, row, line, held) {
             self.inserted(cell);
         }
     }
@@ -577,8 +672,10 @@ impl Census {
     }
 
     /// A cell carrying shared group `group`, anywhere in the sheet: counted
-    /// against its group where it lies outside the range `area`.
+    /// against its group where it lies outside the range `area`, and noted
+    /// where its group is the highest yet met.
     pub fn member(&mut self, area: Area, group: u32, at: Cell) {
+        self.highest_group = self.highest_group.max(Some(group));
         if !area.contains(at) {
             self.outside.entry(group).or_default().add(at);
         }

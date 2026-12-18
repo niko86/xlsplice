@@ -11,7 +11,10 @@
 //! put through the sweep's rule, each shared formula's members outside it,
 //! and for a block every cell it gives a value that the sheet does not hold,
 //! each of them an _insertion_, is counted as the rows pass, into its
-//! [`Census`], a block's file being read a row at a time beside them. With
+//! [`Census`], a block's file being read a row at a time beside them. A
+//! formula written over a range is swept as a block is, its rows giving
+//! every cell of the range a value, and its census also notes the highest
+//! shared group the sheet holds, which it takes its own group above. With
 //! the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write

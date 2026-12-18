@@ -249,7 +249,11 @@ pub fn calc(
     answer::calculation(flag)
 }
 
-/// `set`: write one value into one target.
+/// `set`: write one value into one target, or one formula over a range.
+///
+/// An operand holding a colon is a range, as it is for `clear`, because
+/// neither a sheet name nor a defined name may hold one; only a formula is
+/// written over one, which the batch says when it is given anything else.
 ///
 /// As many arguments as the command line has operands and flags, because that
 /// is what it is: `FILE TARGET VALUE --type --replace-formula --out
@@ -267,8 +271,13 @@ pub fn set(
     dry_run: bool,
     trace: &Trace,
 ) -> crate::Result<Answer> {
+    let (target, range) = match target.contains(':') {
+        true => (None, Some(target.to_owned())),
+        false => (Some(target.to_owned()), None),
+    };
     let batch = Batch::of(Operation::Set {
-        target: target.to_owned(),
+        target,
+        range,
         write_type,
         value: Some(value.to_owned()),
         csv: None,
@@ -291,7 +300,8 @@ pub fn block(
     trace: &Trace,
 ) -> crate::Result<Answer> {
     let batch = Batch::of(Operation::Set {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
+        range: None,
         write_type,
         value: None,
         csv: Some(csv.to_owned()),

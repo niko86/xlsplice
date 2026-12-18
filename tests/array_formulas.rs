@@ -343,7 +343,8 @@ fn replacing_block(dir: &Path, target: &str, text: &str) -> Operation {
     let csv = dir.join("block.csv");
     std::fs::write(&csv, text).expect("the test writes its CSV");
     op::replacing(Operation::Set {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
+        range: None,
         write_type: WriteType::Number,
         value: None,
         csv: Some(csv),

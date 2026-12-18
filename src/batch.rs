@@ -73,6 +73,7 @@ use crate::declared;
 use crate::error::{Error, Result};
 use crate::package::{Content, FromBytes, FromFile, Package};
 use crate::properties;
+use crate::r1c1;
 use crate::reference::{Address, Area};
 use crate::relationships::{PACKAGE_ROOT, Relationships, SHARED_STRINGS, part_or_conventional};
 use crate::splice::{self, Splice};
@@ -427,6 +428,11 @@ impl Operation {
                 other => Err(Error::internal(format!("a boolean was read as {other:?}"))),
             },
             WriteType::Date => date::utc(value).map(properties::Value::Moment),
+            WriteType::Formula => Err(Error::usage(
+                "write type formula is for a cell alone; a property takes number, text, bool \
+                 or date."
+                    .to_owned(),
+            )),
         }
     }
 
@@ -439,7 +445,7 @@ impl Operation {
     ) -> Result<Asked> {
         match at {
             Some(at) => {
-                let written = self.written(opened.dates())?;
+                let written = self.written(opened.dates(), &at.address)?;
                 let licensed = self.replaces_a_formula();
                 let wrote =
                     opened.read_part(&at.part, |xml| splices_of(xml, &at, &written, licensed))?;
@@ -463,13 +469,20 @@ impl Operation {
         }
     }
 
-    /// What this operation puts in the cell, read the way it says to.
+    /// What this operation puts in the cell `address`, read the way it says
+    /// to.
     ///
     /// `dates` is the workbook's, because a date is a number only once the
     /// workbook's date system has had its say, and clearing a cell puts
-    /// nothing in it.
-    fn written(&self, dates: DateSystem) -> Result<Written> {
+    /// nothing in it. A formula is read against the cell it goes in, so that
+    /// a refusal of its text can name the cell.
+    fn written(&self, dates: DateSystem, address: &Address) -> Result<Written> {
         match self {
+            Operation::Set {
+                write_type: WriteType::Formula,
+                value: Some(value),
+                ..
+            } => read_formula(value, address),
             Operation::Set {
                 write_type,
                 value: Some(value),
@@ -508,16 +521,20 @@ pub enum WriteType {
     /// otherwise; never a boolean or a date. Only a block takes it, since a
     /// caller writing one value knows what it is.
     Auto,
+    /// A formula's text without its leading `=`, stored as the cell's
+    /// formula with no value. Not a property's type, nor a block's.
+    Formula,
 }
 
 impl WriteType {
     /// Every write type, in the order a caller is offered them.
-    pub const ALL: [WriteType; 5] = [
+    pub const ALL: [WriteType; 6] = [
         WriteType::Number,
         WriteType::Text,
         WriteType::Bool,
         WriteType::Date,
         WriteType::Auto,
+        WriteType::Formula,
     ];
 
     /// The type as a caller spells it, in a batch and after `--type`.
@@ -528,6 +545,7 @@ impl WriteType {
             WriteType::Bool => "bool",
             WriteType::Date => "date",
             WriteType::Auto => "auto",
+            WriteType::Formula => "formula",
         }
     }
 
@@ -552,6 +570,9 @@ impl WriteType {
             WriteType::Auto => {
                 "With --csv alone: a number where a field reads as one, text otherwise"
             }
+            WriteType::Formula => {
+                "A formula, without its leading =, stored as the cell's formula with no value"
+            }
         }
     }
 
@@ -567,8 +588,48 @@ impl WriteType {
             WriteType::Bool => read_boolean(text),
             WriteType::Date => date::serial(text, dates).map(Written::Number),
             WriteType::Auto => Ok(read_number(text).unwrap_or_else(|_| Written::text(text))),
+            // A formula is a single cell's write alone, and is read against
+            // that cell, by `read_formula`: a block refuses the type before
+            // a field is read, and a property refuses it too.
+            WriteType::Formula => Err(Error::internal(
+                "a formula was read as a field, and only a single cell takes one".to_owned(),
+            )),
         }
     }
+}
+
+/// Read a formula's text for the cell `address`, or say why it is not one
+/// to store.
+///
+/// The text is the formula as the cell stores it, without a leading `=`, and
+/// one given with it is refused rather than taken off, so that one formula
+/// has one spelling wherever a caller writes it. Empty text is no formula.
+/// Beyond that, the one check is that [`r1c1::form`] reads the text to its
+/// end, which an unclosed string, quoted sheet name or bracket stops: there
+/// is no formula engine here to say whether a function exists, how many
+/// arguments it takes, or whether a newer one carries its `_xlfn.` prefix,
+/// which is the caller's to give and never added here.
+fn read_formula(text: &str, address: &Address) -> Result<Written> {
+    if let Some(stored) = text.strip_prefix('=') {
+        return Err(Error::usage(format!(
+            "the formula for {address} begins with '=', and a formula is given as the cell \
+             stores it, without one: give '{stored}'."
+        )));
+    }
+    if text.is_empty() {
+        return Err(Error::usage(format!(
+            "the formula for {address} is empty. Give the formula's text, or use clear to \
+             empty the cell."
+        )));
+    }
+    if r1c1::form(text, address.cell).is_none() {
+        return Err(Error::usage(format!(
+            "the formula for {address}, '{text}', cannot be read to its end, so it is not \
+             stored. A string, a quoted sheet name or a bracket left open is the usual cause; \
+             nothing else about a formula is checked."
+        )));
+    }
+    Ok(Written::Formula(text.to_owned()))
 }
 
 /// Read a number.
@@ -1990,12 +2051,13 @@ mod tests {
     /// fails the test. A caller spells a write type one way whatever is
     /// reading it: `--type`, a JSON batch, and whatever a batch is written
     /// back out as.
-    const NAMES: [(WriteType, &str); 5] = [
+    const NAMES: [(WriteType, &str); 6] = [
         (WriteType::Number, "number"),
         (WriteType::Text, "text"),
         (WriteType::Bool, "bool"),
         (WriteType::Date, "date"),
         (WriteType::Auto, "auto"),
+        (WriteType::Formula, "formula"),
     ];
 
     /// The 1900 system, which is what a workbook that says nothing is on: the
@@ -2056,8 +2118,12 @@ mod tests {
             replace_formula: false,
         };
 
+        let at = Address {
+            sheet: "Inputs".to_owned(),
+            cell: Cell::parse("A1").expect("A1 is a cell"),
+        };
         let err = operation
-            .written(DATES)
+            .written(DATES, &at)
             .expect_err("hello is not a number")
             .within(operation.within(1));
 

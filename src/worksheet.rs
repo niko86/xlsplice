@@ -981,8 +981,8 @@ pub(crate) fn cell_address(declared: Option<&str>, column: u32, row: u32) -> Res
 
 /// A value on its way into a cell, in the form it will be stored in.
 ///
-/// The three the write path knows are the three write types a caller may ask
-/// for. Reading a caller's text into one belongs to
+/// What the write path knows is what the write types a caller may ask for
+/// come to: a number, text, a boolean, or a formula. Reading a caller's text into one belongs to
 /// [`WriteType`](crate::batch::WriteType), in the batch, with the workbook
 /// open: whether a caller's text is a number is no part of a worksheet's
 /// business, and a date is a number only once the workbook's date system has
@@ -997,6 +997,12 @@ pub enum Written {
     Text(String),
     /// A boolean, stored as `1` or `0`.
     Bool(bool),
+    /// A formula: its text, without a leading `=`, stored as the cell's
+    /// formula element and nothing else. The cell declares no type and holds
+    /// no value, which is the cell Excel is left to calculate; a cached value
+    /// it held belonged to the formula or value it had, and would be shown as
+    /// this one's until Excel calculated it.
+    Formula(String),
     /// Nothing at all: the cell keeps its element and its style and loses its
     /// value, its type and its formula. What `clear` writes, and what Excel
     /// leaves behind when a cell's contents are deleted.
@@ -1014,7 +1020,7 @@ impl Written {
     /// to declare.
     fn declares(&self) -> Option<&'static str> {
         match self {
-            Written::Number(_) | Written::Nothing => None,
+            Written::Number(_) | Written::Formula(_) | Written::Nothing => None,
             Written::Text(_) => Some(StoredType::InlineString.as_str()),
             Written::Bool(_) => Some(StoredType::Bool.as_str()),
         }
@@ -1041,6 +1047,7 @@ impl Written {
                 space_attribute(text),
                 escape(text)
             ),
+            Written::Formula(text) => format!("<{prefix}f>{}</{prefix}f>", escape(text)),
             Written::Nothing => String::new(),
         }
     }

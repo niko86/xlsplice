@@ -152,6 +152,72 @@ was seen to do. The oracle itself is the
 [`excel-oracle`](https://github.com/niko86/excel-oracle) crate, a dev-dependency
 pinned by `rev`; its ADR-0001, once ADR-0006 here, says how it drives Excel.
 
+## The formula cases
+
+`formulas` decides when two cells hold the same formula. What it decides is
+published as a list of formula cases in
+[`tests/formula-cases.json`](tests/formula-cases.json), so that another tool
+that groups formula cells can hold itself to the same answers. This
+repository's own suite runs from that file and nothing else: a case added to
+it is run with no change to any code.
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a shared formula beside a plain copy of it",
+      "why": "Excel's R1C1 form is RC[-1]+1 in the master B1, its child B2 and the plain C1: how a formula is stored is no part of what it is.",
+      "needs_roles": true,
+      "cells": [
+        {"at": "B1", "formula": "A1+1", "role": "shared_master", "group": 0, "range": "B1:B2"},
+        {"at": "C1", "formula": "B1+1"},
+        {"at": "B2", "role": "shared_child", "group": 0}
+      ],
+      "distinct": [["B1", "C1", "B2"]]
+    }
+  ]
+}
+```
+
+A case is one sheet.
+
+- `name` says what the case holds, and no two cases share one.
+- `why` says where the expected answer comes from. For most cases that is
+  the R1C1 form of each cell in Excel's notation. A few say instead that the
+  answer is xlsplice's choice, because the text in question is not one Excel
+  is known to store: a reference or a function name in lower case, or a
+  space before an operator.
+- `cells` are the sheet's formula cells in the order the sheet holds them,
+  row by row and left to right, so a reader never has to sort. `at` is the
+  cell and `formula` its A1 text as the package stores it, without a leading
+  `=`.
+- `role` is how the package stores the formula, where that is not as a plain
+  one. A `shared_master` carries the `group` and `range` of a shared formula;
+  a `shared_child` carries its `group` and no `formula`, because it takes its
+  master's; an `array` carries the `ref` its result fills.
+- `needs_roles` is `true` on a case holding any role. A tool that works from
+  each cell's text alone skips those cases, because a child has no text to
+  work from.
+- `distinct` holds the distinct formulas expected: each is the list of every
+  cell holding one formula, the first cell first, and the lists come in the
+  order each formula is first met. The R1C1 form itself is not in the file,
+  so a tool that tells formulas apart some other way can still be held to it.
+
+`version` rises only when a field changes what it means. A case added, or a
+`why` reworded, leaves it alone, so a copy of the file taken at a release can
+tell a new case from a changed format. Nothing more is promised: there is no
+schema file and no separate crate.
+
+Every R1C1 form a `why` gives was worked out by hand from Excel's R1C1
+notation, as the fixture set in `src/r1c1.rs` was. None was read off a running
+Excel, and what a `why` says Excel stores or drops is likewise from knowledge
+of Excel and not from a recorded run, so treat each as a worked example.
+
+The file holds no formula xlsplice cannot give an R1C1 form, such as one
+whose string never closes, and no data table. How `formulas` answers for
+those is this tool's own business and is tested beside the suite.
+
 ## Origin
 
 Grilled out of the findings of an OfficeCLI trial on 2026-09-10 (upstream bugs

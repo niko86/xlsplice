@@ -218,6 +218,17 @@ order, and how many cells do. What `formulas` answers with, so a sheet filled
 down a million rows answers with a handful.
 _Avoid_: unique formula, formula pattern, template formula
 
+**Role**:
+How a cell stores its formula: plain, a _shared formula_'s master or child, an
+_array formula_, or a data table. No part of what makes a formula _distinct_.
+_Avoid_: formula type, formula kind
+
+**Formula case**:
+A small sheet of formula cells with the _distinct formulas_ expected of it,
+published so another tool can hold its own grouping to the same answers. Not
+a fixture, which is a package Excel saved.
+_Avoid_: fixture
+
 ### Writing
 
 **Operation**:

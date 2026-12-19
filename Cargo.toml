@@ -49,7 +49,7 @@ quick-xml = { version = "0.42.0", default-features = false }
 # branch that can be deleted: a change needing a new oracle question merges
 # there first. #144 merged pinning a branch's head while excel-oracle#23 was
 # still open.
-excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "335e4d243cf21922069983500e44e6292b8f07e4" }
+excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "e09893f9c2582dfcd087da6a85338add5907a81f" }
 # The VBA reader: the fixture hygiene check reads each committed VBA project's
 # compressed streams through it, because compression can split a string that
 # only decompressing makes whole again. Pinned by `rev`, as the oracle is.

@@ -6,9 +6,14 @@
 //! prefixes quoted or bare, external workbook indexes, structured
 //! references, error literals, numbers, names and functions. It reads only
 //! as far as it has to in order to tell a reference from everything else,
-//! and copies everything else through as written. Text it cannot read
-//! through, such as a string with no closing quote, has no R1C1 form here,
-//! and the caller reports `null` for it rather than failing the read.
+//! and copies everything else through as written. A reference into another
+//! workbook is a reference like any other: its index, `[1]`, is copied as
+//! part of its sheet prefix, and the reference after it is spelled relative
+//! to the cell, so `[1]Sheet1!A1` in B1 and `[1]Sheet1!A2` in B2 are one
+//! form, as Excel for Mac 16.118 gave them (#151). A structured reference's
+//! selector is copied as written. Text it cannot read through, such as a
+//! string with no closing quote, has no R1C1 form here, and the caller
+//! reports `null` for it rather than failing the read.
 //!
 //! A shared formula's children carry no text of their own, and every cell of
 //! a fill-down has the same R1C1 form, so a child is given its master's form
@@ -27,7 +32,6 @@ pub fn form(text: &str, at: Cell) -> Option<String> {
         rest: text,
         out: String::with_capacity(text.len() + text.len() / 2),
         at,
-        untouched: false,
     };
     translation.run()?;
     Some(translation.out)
@@ -76,9 +80,6 @@ struct Translation<'a> {
     rest: &'a str,
     out: String,
     at: Cell,
-    /// Whether the reference being read follows an external workbook's
-    /// prefix, which leaves it as written, up to the end of its range.
-    untouched: bool,
 }
 
 /// One coordinate of a reference: a row or a column number, and whether a
@@ -178,16 +179,10 @@ fn dollar(text: &str) -> (bool, &str) {
 impl Translation<'_> {
     fn run(&mut self) -> Option<()> {
         while let Some(first) = self.rest.chars().next() {
-            if first != ':' && !begins_word(first) && !first.is_ascii_digit() {
-                self.untouched = false;
-            }
             match first {
                 '"' => self.string()?,
                 '\'' => self.quoted_prefix()?,
-                '[' => {
-                    self.bracketed()?;
-                    self.untouched = true;
-                }
+                '[' => self.bracketed()?,
                 '#' => self.error(),
                 '$' if self.rest[1..].starts_with(|ch: char| ch.is_ascii_digit()) => {
                     self.digits()?;
@@ -206,15 +201,10 @@ impl Translation<'_> {
         self.rest = &self.rest[length..];
     }
 
-    /// Put `spelled` for the first `length` bytes, or copy them where they
-    /// follow an external workbook's prefix.
+    /// Put `spelled` for the first `length` bytes.
     fn put(&mut self, length: usize, spelled: impl FnOnce(Cell) -> String) {
-        match self.untouched {
-            true => self.out.push_str(&self.rest[..length]),
-            false => self.out.push_str(&spelled(self.at)),
-        }
+        self.out.push_str(&spelled(self.at));
         self.rest = &self.rest[length..];
-        self.untouched = self.untouched && self.rest.starts_with(':');
     }
 
     /// A string literal, its doubled quotes included.
@@ -231,9 +221,8 @@ impl Translation<'_> {
         Some(())
     }
 
-    /// A quoted sheet prefix, `'My Sheet'!`, kept exactly as written. One
-    /// naming another workbook, which holds a `[`, leaves the reference after
-    /// it as written too.
+    /// A quoted sheet prefix, `'My Sheet'!` or `'[1]My Sheet'!`, kept exactly
+    /// as written.
     fn quoted_prefix(&mut self) -> Option<()> {
         let mut at = 1;
         loop {
@@ -246,9 +235,7 @@ impl Translation<'_> {
         if !self.rest[at..].starts_with('!') {
             return None;
         }
-        let external = self.rest[..at].contains('[');
         self.copy(at + 1);
-        self.untouched = external;
         Some(())
     }
 
@@ -432,16 +419,18 @@ mod tests {
             "C3",
             r#""A1"&R[-2]C[-2]&"say ""B2""""#,
         ),
-        // A structured reference and external ones, as written.
+        // A structured reference, as written.
         (
             "SUM(Table1[Col])+Table1[[#This Row],[B2]]",
             "C3",
             "SUM(Table1[Col])+Table1[[#This Row],[B2]]",
         ),
+        // Another workbook's cells, spelled like this workbook's. Excel
+        // shows the workbook's path and file where the index is kept here.
         (
             "[1]Sheet1!A1+[1]Sheet1!B2:C3+'[2]My Sheet'!$A$1",
             "C3",
-            "[1]Sheet1!A1+[1]Sheet1!B2:C3+'[2]My Sheet'!$A$1",
+            "[1]Sheet1!R[-2]C[-2]+[1]Sheet1!R[-1]C[-1]:RC+'[2]My Sheet'!R1C1",
         ),
         // Errors, numbers and booleans, as written.
         (
@@ -471,6 +460,26 @@ mod tests {
     fn every_copy_of_a_mixed_anchor_fill_down_has_one_form() {
         for (a1, holder) in [("$A2*B$1", "C2"), ("$A3*B$1", "C3"), ("$A4*B$1", "C4")] {
             assert_eq!(form(a1, at(holder)).as_deref(), Some("RC1*R1C[-1]"));
+        }
+    }
+
+    /// Excel for Mac 16.118 gave `[1]Sheet1!A1` in B1 and `[1]Sheet1!A2` in
+    /// B2 one form, `'<path>/[first.xlsx]Sheet1'!RC[-1]`, in the #142 run.
+    #[test]
+    fn a_reference_into_another_workbook_moves_with_its_cell() {
+        for (a1, holder) in [("[1]Sheet1!A1", "B1"), ("[1]Sheet1!A2", "B2")] {
+            assert_eq!(
+                form(a1, at(holder)).as_deref(),
+                Some("[1]Sheet1!RC[-1]"),
+                "{a1} at {holder}"
+            );
+        }
+        for (a1, holder) in [("[1]Sheet1!$A$1", "B1"), ("'[2]My Sheet'!$A$1", "B9")] {
+            assert_eq!(
+                form(a1, at(holder)).as_deref(),
+                Some(&*a1.replace("$A$1", "R1C1")),
+                "{a1} at {holder}"
+            );
         }
     }
 

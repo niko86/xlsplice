@@ -232,10 +232,10 @@ case, so `SUM(A1)` and `sum(A2)` are one formula to Excel and two here. What a
 `why` says Excel does when a formula is typed comes from knowledge of Excel,
 not from a recorded run.
 
-The file has no case for a relative reference into another workbook copied
-down. Excel gives `[1]Sheet1!A1` in B1 and `[1]Sheet1!A2` in B2 one form, and
-`formulas` gives two. #151 changes `formulas` and adds the
-case.
+The grouping of the case "a relative external reference copied down" was read
+off Excel in the same #142 run, like the others: Excel gives `[1]Sheet1!A1` in
+B1 and `[1]Sheet1!A2` in B2 one form. The case joined the file with #151,
+which made `formulas` give them one formula too.
 
 The file holds no formula xlsplice cannot give an R1C1 form, such as one
 whose string never closes, and no data table. How `formulas` answers for

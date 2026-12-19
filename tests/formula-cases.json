@@ -153,6 +153,16 @@
       "distinct": [["B1", "B2"], ["B3"]]
     },
     {
+      "name": "a relative external reference copied down",
+      "why": "Excel's R1C1 form moves a reference into another workbook with its cell, as it moves one into this workbook: '<path>/[first.xlsx]Sheet1'!RC[-1] in B1 and B2, and '<path>/[second.xlsx]Sheet1'!RC[-1] in B3, which names the second workbook where they name the first. Read off Excel for Mac 16.118 by the #142 run.",
+      "cells": [
+        {"at": "B1", "formula": "[1]Sheet1!A1"},
+        {"at": "B2", "formula": "[1]Sheet1!A2"},
+        {"at": "B3", "formula": "[2]Sheet1!A3"}
+      ],
+      "distinct": [["B1", "B2"], ["B3"]]
+    },
+    {
       "name": "a shared formula copied down",
       "why": "A child takes its master's formula, so Excel's R1C1 form is RC[-1]*2 in every cell of the shared formula.",
       "needs_roles": true,

@@ -273,10 +273,11 @@ pub enum Command {
     ///
     /// With `--type formula`, VALUE is the formula as the cell stores it,
     /// without a leading `=`: text beginning with `=` is refused, and so is
-    /// empty text and text with a string, a quoted sheet name or a bracket
-    /// left open. A newer function is given with the `_xlfn.` prefix Excel
-    /// stores it with, such as `_xlfn.XLOOKUP`; xlsplice never adds it and
-    /// checks nothing else about the formula. The cell then holds the formula
+    /// empty text and text with a string, a quoted sheet name or a square
+    /// bracket left open. A newer function is given with the `_xlfn.` prefix
+    /// Excel stores it with, such as `_xlfn.XLOOKUP`; xlsplice never adds it
+    /// and checks nothing else about the formula, so a parenthesis left open,
+    /// a trailing operator or an unknown function is written as given. The cell then holds the formula
     /// and no value, and keeps its style. A formula sets nothing on the
     /// workbook: for full calculation when it is next opened, run `calc
     /// --full-calc-on-load` in the same batch with `apply`.

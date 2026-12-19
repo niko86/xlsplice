@@ -3,7 +3,8 @@
 //! A formula case is a small sheet of formula cells with the distinct
 //! formulas expected of it. The file is published so another tool can hold
 //! its own grouping to the same answers, and `README.md` describes its
-//! format. Here each case is built as a package, `formulas` is held to each
+//! format. Here each case is built as a package by `support::formula_cases`,
+//! which the oracle suite builds it by too (#142), `formulas` is held to each
 //! distinct formula's first cell and count, and `cells --r1c1` to which
 //! cells hold it: every cell of one distinct formula has one R1C1 form, and
 //! no two distinct formulas have the same.
@@ -17,152 +18,11 @@ mod support;
 use std::collections::HashMap;
 use std::path::Path;
 
-use serde::Deserialize;
 use serde_json::Value;
-use support::container::SHEET1;
+use support::formula_cases::{Case, PUBLISHED, SHEET, grouped, package_of, read};
 use support::library::{envelope, targets, under_json};
-use support::workspace::built;
 use xlsplice::cells::Filter;
-use xlsplice::reference::Cell;
 use xlsplice::verb::{self, Trace};
-
-/// The published file.
-const PUBLISHED: &str = include_str!("formula-cases.json");
-
-/// The one version of the format this suite reads.
-const VERSION: u32 = 1;
-
-/// The sheet every case is built as.
-const SHEET: &str = "Inputs";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Published {
-    version: u32,
-    cases: Vec<Case>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Case {
-    name: String,
-    /// Where the expected answer comes from. Read by people, and required
-    /// of every case by being a field with no default.
-    #[serde(rename = "why")]
-    _why: String,
-    #[serde(default)]
-    needs_roles: bool,
-    cells: Vec<CaseCell>,
-    distinct: Vec<Vec<String>>,
-}
-
-/// One cell of a case: where it is, its A1 text, and its role where it has
-/// one. A shared formula's child carries no text, as in the package.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CaseCell {
-    at: String,
-    formula: Option<String>,
-    #[serde(default)]
-    role: Role,
-    group: Option<u32>,
-    range: Option<String>,
-    #[serde(rename = "ref")]
-    array_ref: Option<String>,
-}
-
-#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Role {
-    #[default]
-    Plain,
-    SharedMaster,
-    SharedChild,
-    Array,
-}
-
-impl CaseCell {
-    /// The field `name` of this cell, which its role cannot do without.
-    fn needed<T: Copy>(&self, field: Option<T>, name: &str) -> Result<T, String> {
-        field.ok_or_else(|| format!("{} has no `{name}`", self.at))
-    }
-
-    /// The formula element the package holds for this cell.
-    fn formula_element(&self) -> Result<String, String> {
-        let text = || {
-            let text = self.needed(self.formula.as_deref(), "formula")?;
-            Ok::<_, String>(
-                text.replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;"),
-            )
-        };
-        Ok(match self.role {
-            Role::Plain => format!("<f>{}</f>", text()?),
-            Role::SharedMaster => format!(
-                r#"<f t="shared" ref="{}" si="{}">{}</f>"#,
-                self.needed(self.range.as_deref(), "range")?,
-                self.needed(self.group, "group")?,
-                text()?
-            ),
-            Role::SharedChild => format!(
-                r#"<f t="shared" si="{}"/>"#,
-                self.needed(self.group, "group")?
-            ),
-            Role::Array => format!(
-                r#"<f t="array" ref="{}">{}</f>"#,
-                self.needed(self.array_ref.as_deref(), "ref")?,
-                text()?
-            ),
-        })
-    }
-}
-
-/// The worksheet part of `case`, or what is wrong with the case as written:
-/// its cells out of part order, a role missing a field, or a `needs_roles`
-/// that does not say what its cells hold.
-fn sheet_of(case: &Case) -> Result<String, String> {
-    let mut rows = String::new();
-    let mut last = None;
-    for cell in &case.cells {
-        let at = Cell::parse(&cell.at).ok_or_else(|| format!("`{}` is not a cell", cell.at))?;
-        let here = (at.row(), at.column());
-        if last.is_some_and(|last| last >= here) {
-            return Err(
-                "its cells are not in part order: list them row by row and left to right, \
-                 each once"
-                    .to_owned(),
-            );
-        }
-        if last.map(|(row, _)| row) != Some(at.row()) {
-            if last.is_some() {
-                rows.push_str("</row>");
-            }
-            rows.push_str(&format!(r#"<row r="{}">"#, at.row()));
-        }
-        rows.push_str(&format!(
-            r#"<c r="{}">{}<v>0</v></c>"#,
-            cell.at,
-            cell.formula_element()?
-        ));
-        last = Some(here);
-    }
-    if last.is_some() {
-        rows.push_str("</row>");
-    }
-
-    let roles = case.cells.iter().any(|cell| cell.role != Role::Plain);
-    if roles != case.needs_roles {
-        return Err(format!(
-            "`needs_roles` is {} where its cells say {roles}",
-            case.needs_roles
-        ));
-    }
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
-    ))
-}
 
 /// What `formulas` answers for the sheet of `package`: each distinct
 /// formula's first cell and count.
@@ -209,13 +69,7 @@ fn forms_by_cell(package: &Path) -> Result<HashMap<String, String>, String> {
 
 /// Build `case` and hold `formulas` and `cells --r1c1` to it.
 fn checked(case: &Case) -> Result<(), String> {
-    let sheet = sheet_of(case)?;
-    let package = built("formula-case", move |w| {
-        let base = w.feature_package("base.xlsx");
-        w.like("case.xlsx", &base)
-            .with_part(SHEET1, &sheet)
-            .written()
-    });
+    let package = package_of(case)?;
 
     let expected: Vec<(String, u64)> = case
         .distinct
@@ -233,45 +87,18 @@ fn checked(case: &Case) -> Result<(), String> {
         ));
     }
 
-    let forms = forms_by_cell(&package)?;
-    let mut seen: HashMap<&str, &str> = HashMap::new();
-    for cells in &case.distinct {
-        let first = cells[0].as_str();
-        let Some(form) = forms.get(first) else {
-            return Err(format!("`cells --r1c1` gave {first} no R1C1 form"));
-        };
-        if let Some(other) = cells.iter().find(|at| forms.get(*at) != Some(form)) {
-            return Err(format!(
-                "`cells --r1c1` gave {other} another form than {first}, which the case \
-                 expects it to be one distinct formula with"
-            ));
-        }
-        if let Some(earlier) = seen.insert(form, first) {
-            return Err(format!(
-                "`cells --r1c1` gave {first} and {earlier} the one form `{form}`, where the \
-                 case expects two distinct formulas"
-            ));
-        }
-    }
-    Ok(())
+    grouped(case, &forms_by_cell(&package)?, "`cells --r1c1`")
 }
 
 /// Every problem with `file`, each a sentence: a file this suite cannot
 /// read, a case it cannot build as written, or a case `formulas` or
 /// `cells --r1c1` does not answer as the case expects.
 fn problems(file: &str) -> Vec<String> {
-    let published: Published = match serde_json::from_str(file) {
-        Ok(published) => published,
-        Err(err) => return vec![format!("The file is not in the format: {err}.")],
+    let cases = match read(file) {
+        Ok(cases) => cases,
+        Err(why) => return vec![why],
     };
-    if published.version != VERSION {
-        return vec![format!(
-            "The file is version {} and this suite reads version {VERSION}.",
-            published.version
-        )];
-    }
-    published
-        .cases
+    cases
         .iter()
         .filter_map(|case| {
             let problem = checked(case).err()?;

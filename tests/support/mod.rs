@@ -20,6 +20,8 @@ pub mod corpus;
 pub mod binary;
 /// Reading a package back, and the comparison that holds the guarantee.
 pub mod container;
+/// The published formula cases, and the package each is built as.
+pub mod formula_cases;
 /// Calling a verb in process, and the operations a batch is made of.
 pub mod library;
 /// Somewhere to put a package, and the packages a test builds itself.

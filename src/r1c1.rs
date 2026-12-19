@@ -10,10 +10,10 @@
 //! workbook is a reference like any other: its index, `[1]`, is copied as
 //! part of its sheet prefix, and the reference after it is spelled relative
 //! to the cell, so `[1]Sheet1!A1` in B1 and `[1]Sheet1!A2` in B2 are one
-//! form, as Excel for Mac 16.118 gave them (#151). A structured reference's
-//! selector is copied as written. Text it cannot read through, such as a
-//! string with no closing quote, has no R1C1 form here, and the caller
-//! reports `null` for it rather than failing the read.
+//! form, as Excel for Mac 16.118 gave them in the #142 run. A structured
+//! reference's selector is copied as written. Text it cannot read through,
+//! such as a string with no closing quote, has no R1C1 form here, and the
+//! caller reports `null` for it rather than failing the read.
 //!
 //! A shared formula's children carry no text of their own, and every cell of
 //! a fill-down has the same R1C1 form, so a child is given its master's form
@@ -427,6 +427,9 @@ mod tests {
         ),
         // Another workbook's cells, spelled like this workbook's. Excel
         // shows the workbook's path and file where the index is kept here.
+        // Only a relative reference after a bare index was read off Excel
+        // (#142); that a range, an absolute reference and a quoted prefix
+        // follow it is xlsplice's choice.
         (
             "[1]Sheet1!A1+[1]Sheet1!B2:C3+'[2]My Sheet'!$A$1",
             "C3",
@@ -474,11 +477,11 @@ mod tests {
                 "{a1} at {holder}"
             );
         }
-        for (a1, holder) in [("[1]Sheet1!$A$1", "B1"), ("'[2]My Sheet'!$A$1", "B9")] {
+        for holder in ["B1", "B9"] {
             assert_eq!(
-                form(a1, at(holder)).as_deref(),
-                Some(&*a1.replace("$A$1", "R1C1")),
-                "{a1} at {holder}"
+                form("[1]Sheet1!$A$1", at(holder)).as_deref(),
+                Some("[1]Sheet1!R1C1"),
+                "at {holder}"
             );
         }
     }

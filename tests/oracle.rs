@@ -1839,9 +1839,9 @@ fn r1c1_forms_as_excel_gives_them(
 /// The formula cases whose grouping is xlsplice's choice and not Excel's
 /// display, as each one's `why` says: a writer other than Excel put the text
 /// there. Excel's forms for them are printed for the record and not held to
-/// the file. On Excel for Mac 16.118 on 2026-12-19 Excel read `a1` as `A1`
-/// and kept the space in `A2 +1`, as the file does, and gave `sum` in upper
-/// case, so `SUM(A1)` and `sum(A2)` had one form where the file has two.
+/// the file; what Excel gave them is in the README's section "The formula
+/// cases". The file has no field to say this, so the names are kept here and
+/// each is checked to be in the file.
 const XLSPLICE_CHOICES: [&str; 3] = [
     "a reference in lower case",
     "a function name in lower case",

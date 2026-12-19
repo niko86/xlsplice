@@ -168,8 +168,8 @@ fn a_case_with_the_right_counts_and_the_wrong_cells_is_reported() {
     assert_eq!(
         problems(&file),
         [
-            "The case \"wrongly dealt\" fails: `cells --r1c1` gave B2 another form than \
-             B1, which the case expects it to be one distinct formula with."
+            "The case \"wrongly dealt\" fails: `cells --r1c1` gave B2 the form `R1C1` and \
+             B1 the form `RC[-1]`, where the case expects them to be one distinct formula."
         ]
     );
 }
@@ -224,6 +224,6 @@ fn a_case_holding_a_role_it_does_not_declare_is_refused() {
 fn a_file_of_another_version_is_not_read() {
     assert_eq!(
         problems(r#"{"version": 2, "cases": []}"#),
-        ["The file is version 2 and this suite reads version 1."]
+        ["The file is version 2 and these suites read version 1."]
     );
 }

@@ -103,10 +103,12 @@ its `text`, as `r1c1`: every reference spelled relative to the cell holding
 it, as Excel shows it in R1C1 mode, so `$A2*B$1` at C2 is `RC1*R1C[-1]`, and
 so is every copy of it filled down. A shared formula's child, whose `text` is
 `""`, has its master's form, whether or not the master was read or kept.
-Strings, names, functions, sheet prefixes, structured references and
-external references (`[1]Sheet1!A1`) are left as written. A formula whose
-text cannot be read through, a data table, or a child met before its master
-has `"r1c1": null`, and the read goes on. Without `--json` the form is one
+Strings, names, functions, sheet prefixes, structured references and another
+workbook's index are left as written, and a reference after the index moves
+with its cell, as Excel's form has it: `[1]Sheet1!A1` at B1 is
+`[1]Sheet1!RC[-1]`. A formula whose text cannot be read through, a data
+table, or a child met before its master has `"r1c1": null`, and the read goes
+on. Without `--json` the form is one
 more field, the last of a row, empty where there is none. Without the flag
 there is no `r1c1` key and no such field.
 

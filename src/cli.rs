@@ -265,8 +265,8 @@ pub enum Command {
     },
 
     /// Write a value into one cell, named by an address or a defined name,
-    /// a formula into one cell, or a block of values from a CSV file into the
-    /// cells from it.
+    /// a formula into one cell or over a range, or a block of values from a
+    /// CSV file into the cells from it.
     ///
     /// The cell must not hold a formula. Every part of the package outside
     /// the cell is copied byte for byte.
@@ -280,8 +280,14 @@ pub enum Command {
     /// and no value, and keeps its style. A formula sets nothing on the
     /// workbook: for full calculation when it is next opened, run `calc
     /// --full-calc-on-load` in the same batch with `apply`.
+    ///
+    /// A formula written over a range is the formula at the range's top-left
+    /// cell, stored as one shared formula: the top-left cell is its master,
+    /// and every other cell takes the master's formula moved to its place,
+    /// so nothing is shifted here. A range of one cell is a plain formula.
+    /// It lands where a block lands, and is refused where a block is.
     #[command(
-        after_help = "Examples:\n  xlsplice set book.xlsx Inputs!A1 42 --type number\n  xlsplice set --type formula -- book.xlsx Inputs!D3 A1+A2\n  xlsplice set book.xlsx Inputs!B2 --csv values.csv --type auto"
+        after_help = "Examples:\n  xlsplice set book.xlsx Inputs!A1 42 --type number\n  xlsplice set --type formula -- book.xlsx Inputs!D3 A1+A2\n  xlsplice set --type formula -- book.xlsx Inputs!D3:D502 A3+1\n  xlsplice set book.xlsx Inputs!B2 --csv values.csv --type auto"
     )]
     Set {
         /// The package to write. Written in place unless `--out` is given.
@@ -290,7 +296,9 @@ pub enum Command {
 
         /// The cell to write: `Sheet!A1`, a workbook-scoped defined name, or
         /// `Sheet!Name` for one scoped to a sheet. A name resolves to its
-        /// anchor. With `--csv`, the block's top-left cell.
+        /// anchor. With `--csv`, the block's top-left cell. With `--type
+        /// formula`, a range by address, `Sheet!D3:D502`, to write one
+        /// formula over.
         #[arg(value_name = "TARGET")]
         target: String,
 

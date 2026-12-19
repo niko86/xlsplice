@@ -329,9 +329,10 @@ fn a_property_and_a_block_refuse_the_formula_write_type() {
         (
             "block",
             serde_json::json!({"op": "set", "target": "Inputs!F1", "type": "formula", "csv": csv}),
-            "operation at index 0 (set Inputs!F1): write type formula writes one cell, and a \
-             block's fields are values: give the block number, text, bool, date or auto, or \
-             write each formula with a set of its own.",
+            "operation at index 0 (set Inputs!F1): a block's fields are values, and write \
+             type formula is not one: give the block number, text, bool, date or auto. To \
+             write one formula over a range, name the range in place of the target: as TARGET \
+             on the command line, or with \"range\" in a batch.",
         ),
     ] {
         let (exit, message) = refused_batch(label, operation);

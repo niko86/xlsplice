@@ -16,10 +16,8 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use support::binary::{self, exit_code, json};
-use support::container::{
-    CALC_CHAIN, CONTENT_TYPES, SHEET1, assert_same_bytes, assert_same_parts, part_text,
-};
-use support::workspace::{ARRAY_OVER_E1_G1, Copied, built, copy_of, fixture};
+use support::container::{CALC_CHAIN, SHEET1, assert_same_bytes, assert_same_parts, part_text};
+use support::workspace::{ARRAY_OVER_E1_G1, built, copy_of, fixture, with_a_table};
 use xlsplice::batch::{self, Batch, Operation, WritePath, WriteType};
 
 /// Write `text` as a CSV file beside `package`, and answer its path.
@@ -413,82 +411,6 @@ fn a_block_over_a_formula_is_refused_as_a_range_clear_is() {
     }
 }
 
-/// The feature fixture with a table on its Inputs sheet over A9:B11, whose
-/// `displayName` is Samples and whose `name` is Table1: row 9 names its two
-/// columns, put in after the sheet's last row, and rows 10 and 11, its body,
-/// are rows the sheet does not hold. `header` is its `headerRowCount`,
-/// absent where it is `None`, which is a header row of one.
-///
-/// No fixture holds a table, so the table part, the worksheet's relationship
-/// to it, its content type and the worksheet's `<tableParts>` are put in
-/// here, each by an edit that must change its part.
-fn with_a_table(label: &str, header: Option<&str>) -> Copied {
-    let count = header
-        .map(|count| format!(r#" headerRowCount="{count}""#))
-        .unwrap_or_default();
-    let filter = match header {
-        Some("0") => "",
-        _ => r#"<autoFilter ref="A9:B11"/>"#,
-    };
-    let table = format!(
-        concat!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-            "\n",
-            r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
-            r#"id="1" name="Table1" displayName="Samples" ref="A9:B11"{count} "#,
-            r#"totalsRowShown="0">{filter}<tableColumns count="2">"#,
-            r#"<tableColumn id="1" name="Depth"/><tableColumn id="2" name="Moisture"/>"#,
-            r#"</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" "#,
-            r#"showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#
-        ),
-        count = count,
-        filter = filter
-    );
-    let name = format!("{label}.xlsx");
-    built(label, |workspace| {
-        workspace.feature_edited(
-            &name,
-            &[
-                (
-                    SHEET1,
-                    "</row></sheetData>",
-                    concat!(
-                        r#"</row><row r="9"><c r="A9" t="inlineStr"><is><t>Depth</t></is></c>"#,
-                        r#"<c r="B9" t="inlineStr"><is><t>Moisture</t></is></c></row></sheetData>"#
-                    ),
-                ),
-                (
-                    SHEET1,
-                    "</worksheet>",
-                    r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
-                ),
-                (
-                    "xl/worksheets/_rels/sheet1.xml.rels",
-                    "",
-                    concat!(
-                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                        "\n",
-                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-                        r#"<Relationship Id="rId1" "#,
-                        r#"Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" "#,
-                        r#"Target="../tables/table1.xml"/></Relationships>"#
-                    ),
-                ),
-                ("xl/tables/table1.xml", "", &table),
-                (
-                    CONTENT_TYPES,
-                    "</Types>",
-                    concat!(
-                        r#"<Override PartName="/xl/tables/table1.xml" "#,
-                        r#"ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#,
-                        "</Types>"
-                    ),
-                ),
-            ],
-        )
-    })
-}
-
 /// The edits a block is refused over decide nothing on the way to them, so
 /// the block over `target` of `text` must be refused alike by the two passes
 /// and by the tree, in the same words; the binary must then refuse it as
@@ -497,7 +419,8 @@ fn refused_on_either_path(package: &Path, target: &str, text: &str, says: &str) 
     let before = std::fs::read(package).expect("the package reads");
     let values = csv(package, "refused.csv", text);
     let asked = Batch::of(Operation::Set {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
+        range: None,
         write_type: WriteType::Auto,
         value: None,
         csv: Some(values.clone()),

@@ -169,6 +169,7 @@ xlsplice set --type bool -- book.xlsx Inputs!A3 true
 xlsplice set --type date -- book.xlsx Inputs!A4 2026-09-13
 xlsplice set --type auto --csv values.csv -- book.xlsx Inputs!B2
 xlsplice set --type formula -- book.xlsx Inputs!D3 A1+A2
+xlsplice set --type formula -- book.xlsx Inputs!D3:D502 A3+1
 xlsplice clear -- book.xlsx Inputs!A1
 xlsplice clear -- book.xlsx Inputs!B2:D9
 xlsplice props set --type text -- book.xlsx Stamp.Text hydrated
@@ -203,6 +204,22 @@ formula already there. A replaced formula's calc chain entry goes with it, and
 the written formula is given none. Nothing is set on the workbook: put a `calc`
 with `full_calc_on_load` in the same batch so that Excel works the workbook out
 when it next opens it. A block and `props set` refuse the type.
+
+A formula is also written over a range: a `Sheet!D3:D502` target on the
+command line, or `"range"` in place of `"target"` in a batch, with type
+`formula` alone. The text is the formula at the range's top-left cell, held to
+the same checks. A range of more than one cell is stored as one shared
+formula: the top-left cell is its master, carrying the text and the range, and
+every other cell takes the master's formula moved to its place, as Excel moves
+a formula, so nothing is shifted here and `formulas` lists the range as one
+distinct formula counted over every cell. Its group is one above the highest
+the sheet holds. A range of one cell is a plain formula. It lands where a block
+lands: a cell holding a value is written over, a formula needs
+`--replace-formula`, a shared or array formula goes only whole and a cut is
+refused, and a spill cell, part of a merged area and a table's header row are
+refused. A cell or row the sheet does not hold is put in. The report gives the
+range where a cell would go and counts `cells` written and `formulas`
+replaced, as a range clear's does. Values over a range are a block's to write.
 
 `clear` also takes a range by address, `Sheet!B2:D9`: the clear of every cell
 in it. A cell the sheet does not hold is not put in, and no row is put in or
@@ -275,6 +292,7 @@ made of it:
   {"op": "set", "target": "Inputs!A2", "type": "text", "value": "hello"},
   {"op": "set", "target": "Inputs!B2", "type": "auto", "csv": "values.csv"},
   {"op": "set", "target": "Inputs!D3", "type": "formula", "value": "SUM(A1:A2)"},
+  {"op": "set", "range": "Inputs!E3:E502", "type": "formula", "value": "A3*2"},
   {"op": "clear", "target": "Inputs!A3"},
   {"op": "clear", "range": "Inputs!C1:D9"},
   {"op": "props.set", "name": "Run.At", "type": "date", "value": "2026-09-13"},

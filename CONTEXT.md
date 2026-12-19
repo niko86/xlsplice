@@ -89,8 +89,8 @@ _Avoid_: ref, coordinate, location
 
 **Range**:
 A rectangle of cells on one sheet named by two corners, `Sheet!D10:CI1000000`:
-what a clear can be pointed at instead of one cell, and what a _block_ is
-written into. Only an address names one for a write; a defined name that
+what a clear can be pointed at instead of one cell, what a _block_ is
+written into, and what one formula can be written over. Only an address names one for a write; a defined name that
 refers to a rectangle still resolves to its _anchor_. Not the range a _shared
 formula_'s master carries, which is advisory.
 _Avoid_: area, selection
@@ -152,6 +152,8 @@ child is left, because that orphans the child: it goes only with its whole
 group, in a clear of a _range_ that is no _cut_. The _group_ is what puts a cell in a shared formula; the
 range is advisory, and covers cells that are in no group at all in templates
 Excel wrote (see `docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
+A formula written over a _range_ of more than one cell is stored as one, under
+a group one above the highest its sheet holds (ADR-0013).
 _Avoid_: filled formula, formula group
 
 **Cut**:
@@ -264,12 +266,12 @@ _Avoid_: summary, result, log
 What a write says the text it is given is to become in the cell: `number`,
 `text`, `bool` or `date`; for a _block_ alone, `auto`, which is a `number`
 where the text reads as one and `text` otherwise, and never a `bool` or a
-`date`; and, for a single cell alone, `formula`, which stores the text, given
-without a leading `=`, as the cell's formula, with no value and no declared
-type. Not a _stored type_, which is how the cell then spells it: a write type
-of `text` is stored as `inlineStr`, and one of `number` declares no type at
-all. A `date` is a `number` too, under whatever format the cell already
-carries.
+`date`; and `formula`, for one cell or written over a _range_ but never in a
+block, which stores the text, given without a leading `=`, as the cell's
+formula, with no value and no declared type. Not a _stored type_, which is how
+the cell then spells it: a write type of `text` is stored as `inlineStr`, and
+one of `number` declares no type at all. A `date` is a `number` too, under
+whatever format the cell already carries.
 _Avoid_: value type, data type
 
 **Block**:

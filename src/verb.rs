@@ -249,7 +249,11 @@ pub fn calc(
     answer::calculation(flag)
 }
 
-/// `set`: write one value into one target.
+/// `set`: write one value into one target, or one formula over a range.
+///
+/// An operand holding a colon is a range, as it is for `clear`, because
+/// neither a sheet name nor a defined name may hold one; only a formula is
+/// written over one, which the batch says when it is given anything else.
 ///
 /// As many arguments as the command line has operands and flags, because that
 /// is what it is: `FILE TARGET VALUE --type --replace-formula --out
@@ -267,8 +271,10 @@ pub fn set(
     dry_run: bool,
     trace: &Trace,
 ) -> crate::Result<Answer> {
+    let (target, range) = target_or_range(target);
     let batch = Batch::of(Operation::Set {
-        target: target.to_owned(),
+        target,
+        range,
         write_type,
         value: Some(value.to_owned()),
         csv: None,
@@ -291,13 +297,25 @@ pub fn block(
     trace: &Trace,
 ) -> crate::Result<Answer> {
     let batch = Batch::of(Operation::Set {
-        target: target.to_owned(),
+        target: Some(target.to_owned()),
+        range: None,
         write_type,
         value: None,
         csv: Some(csv.to_owned()),
         replace_formula,
     });
     run(file, &batch, destination, dry_run, trace)
+}
+
+/// A command-line operand as a batch names it: a range where it holds a
+/// colon, which neither a sheet name nor a defined name may hold, and a
+/// target otherwise. The first of the pair is the target, the second the
+/// range.
+fn target_or_range(operand: &str) -> (Option<String>, Option<String>) {
+    match operand.contains(':') {
+        true => (None, Some(operand.to_owned())),
+        false => (Some(operand.to_owned()), None),
+    }
 }
 
 /// `clear`: empty one target, or every cell of a range, keeping the style
@@ -314,10 +332,7 @@ pub fn clear(
     dry_run: bool,
     trace: &Trace,
 ) -> crate::Result<Answer> {
-    let (target, range) = match target.contains(':') {
-        true => (None, Some(target.to_owned())),
-        false => (Some(target.to_owned()), None),
-    };
+    let (target, range) = target_or_range(target);
     let batch = Batch::of(Operation::Clear {
         target,
         range,

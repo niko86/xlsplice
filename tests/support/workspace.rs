@@ -797,3 +797,79 @@ pub const SHARED_STRINGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" sta
   <si><t>merged</t></si>
   <si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh><phoneticPr fontId="1"/></si>
 </sst>"#;
+
+/// The feature fixture with a table on its Inputs sheet over A9:B11, whose
+/// `displayName` is Samples and whose `name` is Table1: row 9 names its two
+/// columns, put in after the sheet's last row, and rows 10 and 11, its body,
+/// are rows the sheet does not hold. `header` is its `headerRowCount`,
+/// absent where it is `None`, which is a header row of one.
+///
+/// No fixture holds a table, so the table part, the worksheet's relationship
+/// to it, its content type and the worksheet's `<tableParts>` are put in
+/// here, each by an edit that must change its part.
+pub fn with_a_table(label: &str, header: Option<&str>) -> Copied {
+    let count = header
+        .map(|count| format!(r#" headerRowCount="{count}""#))
+        .unwrap_or_default();
+    let filter = match header {
+        Some("0") => "",
+        _ => r#"<autoFilter ref="A9:B11"/>"#,
+    };
+    let table = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            "\n",
+            r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
+            r#"id="1" name="Table1" displayName="Samples" ref="A9:B11"{count} "#,
+            r#"totalsRowShown="0">{filter}<tableColumns count="2">"#,
+            r#"<tableColumn id="1" name="Depth"/><tableColumn id="2" name="Moisture"/>"#,
+            r#"</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" "#,
+            r#"showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>"#
+        ),
+        count = count,
+        filter = filter
+    );
+    let name = format!("{label}.xlsx");
+    built(label, |workspace| {
+        workspace.feature_edited(
+            &name,
+            &[
+                (
+                    SHEET1,
+                    "</row></sheetData>",
+                    concat!(
+                        r#"</row><row r="9"><c r="A9" t="inlineStr"><is><t>Depth</t></is></c>"#,
+                        r#"<c r="B9" t="inlineStr"><is><t>Moisture</t></is></c></row></sheetData>"#
+                    ),
+                ),
+                (
+                    SHEET1,
+                    "</worksheet>",
+                    r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/_rels/sheet1.xml.rels",
+                    "",
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                        "\n",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                        r#"<Relationship Id="rId1" "#,
+                        r#"Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" "#,
+                        r#"Target="../tables/table1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("xl/tables/table1.xml", "", &table),
+                (
+                    CONTENT_TYPES,
+                    "</Types>",
+                    concat!(
+                        r#"<Override PartName="/xl/tables/table1.xml" "#,
+                        r#"ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>"#,
+                        "</Types>"
+                    ),
+                ),
+            ],
+        )
+    })
+}

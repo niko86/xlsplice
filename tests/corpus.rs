@@ -390,7 +390,8 @@ fn writes_as_its_cells(package: &Path) -> (CameTo, bool) {
                         (
                             field.to_owned(),
                             Operation::Set {
-                                target,
+                                target: Some(target),
+                                range: None,
                                 write_type,
                                 value: Some(field.to_owned()),
                                 csv: None,
@@ -417,7 +418,8 @@ fn writes_as_its_cells(package: &Path) -> (CameTo, bool) {
         &|_| true,
     );
     let block = |name: &str, target: String, text: String| Operation::Set {
-        target,
+        target: Some(target),
+        range: None,
         write_type: WriteType::Auto,
         value: None,
         csv: Some(by_block.file(name, text.as_bytes())),
@@ -471,7 +473,8 @@ fn cut_is_refused(package: &Path, sheet: &str, area: Area) {
     let rows = (area.far_corner().row() - area.anchor().row() + 1) as usize;
     let text = format!("{row}\n").repeat(rows);
     let batch = Batch::of(Operation::Set {
-        target: format!("{sheet}!{}", area.anchor()),
+        target: Some(format!("{sheet}!{}", area.anchor())),
+        range: None,
         write_type: WriteType::Auto,
         value: None,
         csv: Some(workspace.file("cut.csv", text.as_bytes())),

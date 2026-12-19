@@ -86,6 +86,15 @@
 //! says whether Excel calculated anything on opening that had a cached value
 //! already.
 //!
+//! Then the formula writes of #135 themselves, as xlsplice writes them
+//! (#140): a single formula into an empty cell and over a value, a formula
+//! written over 500 rows under both settings of full calc on load, a shared
+//! group Excel wrote replaced whole, a formula over a range in the
+//! macro-enabled fixture, and formulas in one batch with `calc`. Each prints
+//! what Excel shows in the written cells. Beside them, the two group numbers
+//! #139 can write that #137 did not show Excel: one above unused numbers, and
+//! one near the top of what `si` holds.
+//!
 //! And one package that is not about writing at all (#61): cells spelling
 //! their protection each of the ways that issue lists, built in code, where
 //! Excel is asked not whether it opens the package but whether each cell is
@@ -104,7 +113,7 @@ use support::library::op;
 use support::library::{envelope, under_json};
 use support::workspace::{
     ARRAY_OVER_E1_G1, Copied, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
-    Workspace, built, copy_of, fixture,
+    Workspace, built, copy_from, copy_of, fixture,
 };
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
@@ -1444,6 +1453,343 @@ fn a_shared_formula_over_500_rows_excel_did_not_write_opens_clean() {
         ["2", "500"],
         "with full calc on load, Excel must show the formula's value in master and child"
     );
+}
+
+/// #140: `package` with the batch `operations` applied to it in place by
+/// `apply`, which must succeed: what a caller of the formula writes of #135
+/// would have.
+fn formula_written(package: &Copied, operations: serde_json::Value) -> serde_json::Value {
+    let batch = package.beside("batch.json");
+    std::fs::write(&batch, operations.to_string()).expect("the case writes its batch");
+    let rendered = under_json(verb::apply(
+        package,
+        &batch,
+        false,
+        &Destination::InPlace,
+        false,
+        &Trace::Off,
+    ));
+    assert_eq!(rendered.exit, 0, "{}", rendered.stdout);
+    envelope(&rendered)
+}
+
+/// #140: the bytes `wanted` must be in the package's first sheet for the
+/// case to be the case it says it is.
+fn assert_written(package: &Path, wanted: &[&str]) {
+    let sheet = part_text(package, SHEET1);
+    for wanted in wanted {
+        assert!(
+            sheet.contains(wanted),
+            "the write must have left {wanted} for this to be the case it is: {sheet}"
+        );
+    }
+}
+
+/// #140: a single formula written by `set --type formula` into a cell the
+/// sheet does not hold, `Inputs!F1`, after `E1` in row 1. Full calc on load
+/// is off, as the fixture saved it, so what Excel shows is what it worked
+/// out for a cell with no cached value: 30, from `SUM(A1:A5)*2`.
+#[test]
+#[ignore = "drives Excel"]
+fn a_single_formula_written_into_an_empty_cell_opens_clean() {
+    let package = copy_of("oracle-140-single-empty", "feature.xlsx");
+    formula_written(
+        &package,
+        serde_json::json!([
+            {"op": "set", "target": "Inputs!F1", "type": "formula", "value": "SUM(A1:A5)*2"}
+        ]),
+    );
+    assert_written(
+        &package,
+        &[r#"<c r="E1"><f>A1*2</f><v>2</v></c><c r="F1"><f>SUM(A1:A5)*2</f></c></row>"#],
+    );
+
+    let Some(shown) = shown_on_clean_opens(
+        &[("off", package)],
+        &["F1"],
+        "a single formula written into an empty cell",
+    ) else {
+        return;
+    };
+    assert_eq!(shown, [["30"]], "Excel must show the formula's value");
+}
+
+/// #140: a single formula written over a value, `Inputs!A5`, which held 5.
+/// The cells that refer to it, `D1`'s sum and `E5`'s shared child, keep the
+/// cached values they had, 15 and 10, and full calc on load is off; what
+/// Excel shows in them is printed for the record, and only `A5`, which has no
+/// cached value, is held to its value, 14.
+#[test]
+#[ignore = "drives Excel"]
+fn a_single_formula_written_over_a_value_opens_clean() {
+    let package = copy_of("oracle-140-single-value", "feature.xlsx");
+    formula_written(
+        &package,
+        serde_json::json!([
+            {"op": "set", "target": "Inputs!A5", "type": "formula", "value": "A4+10"}
+        ]),
+    );
+    assert_written(&package, &[r#"<c r="A5"><f>A4+10</f></c>"#]);
+
+    let Some(shown) = shown_on_clean_opens(
+        &[("off", package)],
+        &["A5", "D1", "E5"],
+        "a single formula written over a value",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        shown[0][0], "14",
+        "Excel must show the written formula's value"
+    );
+}
+
+/// #140: `A1+ROW()` written over `Inputs!H1:H500` by `set`, which stores it
+/// as one shared formula under `si="1"`, the fixture's one group being 0:
+/// #137's hand-built shape, as xlsplice writes it. The two differ in `H7`,
+/// which takes row 7's custom format here, as a cell put into a row whose
+/// format is custom does. Asked under both settings of full calc on load.
+#[test]
+#[ignore = "drives Excel"]
+fn a_formula_written_over_500_rows_opens_clean() {
+    let packages: Vec<(&str, Copied)> = FULL_CALC_ON_LOAD
+        .iter()
+        .map(|(setting, calc)| {
+            let package = built(&format!("oracle-140-range-{setting}"), |workspace| {
+                workspace.feature_edited(
+                    &format!("range-{setting}.xlsx"),
+                    &[(WORKBOOK, CALC_AS_SAVED, calc)],
+                )
+            });
+            let body = formula_written(
+                &package,
+                serde_json::json!([
+                    {"op": "set", "range": "Inputs!H1:H500", "type": "formula", "value": "A1+ROW()"}
+                ]),
+            );
+            assert_eq!(body["operations"][0]["cells"], serde_json::json!(500));
+            (*setting, package)
+        })
+        .collect();
+    for (_, package) in &packages {
+        assert_written(
+            package,
+            &[
+                r#"<c r="H1"><f t="shared" ref="H1:H500" si="1">A1+ROW()</f></c></row>"#,
+                r#"<c r="G7" s="3"/><c r="H7" s="1"><f t="shared" si="1"/></c></row>"#,
+                r#"<row r="500"><c r="H500"><f t="shared" si="1"/></c></row></sheetData>"#,
+            ],
+        );
+        assert!(
+            !part_text(package, CALC_CHAIN).contains(r#"r="H"#),
+            "the chain must name none of the 500"
+        );
+    }
+
+    let Some(shown) = shown_on_clean_opens(
+        &packages,
+        &["H1", "H7", "H500"],
+        "a formula written over 500 rows",
+    ) else {
+        return;
+    };
+    for answer in &shown {
+        assert_eq!(
+            answer,
+            &["2", "7", "500"],
+            "master and children show their values"
+        );
+    }
+}
+
+/// #140: the shared group Excel wrote over `Inputs!E2:E5`, replaced whole by
+/// a formula written over the same range under `replace_formula`: a new
+/// master in `E2` under group 1, three children, and the four calc chain
+/// entries of the old group gone. `A2*3` shows 6 in `E2` and 15 in `E5`.
+#[test]
+#[ignore = "drives Excel"]
+fn a_shared_group_replaced_whole_by_a_formula_over_its_range_opens_clean() {
+    let package = copy_of("oracle-140-group-replaced", "feature.xlsx");
+    let body = formula_written(
+        &package,
+        serde_json::json!([{
+            "op": "set", "range": "Inputs!E2:E5", "type": "formula", "value": "A2*3",
+            "replace_formula": true
+        }]),
+    );
+    assert_eq!(body["operations"][0]["formulas"], serde_json::json!(4));
+    assert_written(
+        &package,
+        &[
+            r#"<c r="E2"><f t="shared" ref="E2:E5" si="1">A2*3</f></c>"#,
+            r#"<c r="E5"><f t="shared" si="1"/></c>"#,
+        ],
+    );
+    let chain = part_text(&package, CALC_CHAIN);
+    assert!(
+        !chain.contains(r#"r="E2""#) && !chain.contains(r#"r="E5""#),
+        "the old group's entries must have gone: {chain}"
+    );
+
+    let Some(shown) = shown_on_clean_opens(
+        &[("off", package)],
+        &["E2", "E5"],
+        "a shared group replaced whole",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        shown,
+        [["6", "15"]],
+        "Excel must show the new formula's values"
+    );
+}
+
+/// #140: a formula written over a range in the macro-enabled fixture, whose
+/// sheet holds only `A1` and no formula: `Sheet1!B1:B3`, `$A$1*2`, under
+/// group 0. The VBA project goes across untouched, as every part but the
+/// sheet does, and Excel must open the package clean.
+///
+/// Only the verdict is asked. On the run of 2026-12-19, Excel opened the
+/// package clean, past its question about macros, and then would not say
+/// what `B1` shows: "Can’t make «class XRgt» of «class X117» "B1" of «class
+/// XwSH» 1 of «class 1172» of application "Microsoft Excel" into type
+/// Unicode text. (-1700)". What the formula shows is asked of the other
+/// cases.
+#[test]
+#[ignore = "drives Excel"]
+fn a_formula_over_a_range_in_a_macro_enabled_package_opens_clean() {
+    let package = copy_of("oracle-140-macros", "macros.xlsm");
+    formula_written(
+        &package,
+        serde_json::json!([
+            {"op": "set", "range": "Sheet1!B1:B3", "type": "formula", "value": "$A$1*2"}
+        ]),
+    );
+    assert_written(
+        &package,
+        &[
+            r#"<c r="B1"><f t="shared" ref="B1:B3" si="0">$A$1*2</f></c>"#,
+            r#"<row r="3"><c r="B3"><f t="shared" si="0"/></c></row>"#,
+        ],
+    );
+
+    assert_verdict(
+        &package,
+        Verdict::Clean,
+        "a formula over a range in a macro-enabled package",
+    );
+}
+
+/// #140: what #135 tells a caller to do, in one batch: a formula written over
+/// a range, a single formula, and `calc` setting full calc on load. `D1`'s
+/// sum keeps its cached value, 15, which full calc on load works out again.
+#[test]
+#[ignore = "drives Excel"]
+fn formulas_in_a_batch_with_full_calc_on_load_open_clean() {
+    let package = copy_of("oracle-140-batch-calc", "feature.xlsx");
+    formula_written(
+        &package,
+        serde_json::json!([
+            {"op": "set", "range": "Inputs!I1:I20", "type": "formula", "value": "A1*10"},
+            {"op": "set", "target": "Inputs!J1", "type": "formula", "value": "SUM(I1:I20)"},
+            {"op": "calc", "full_calc_on_load": true}
+        ]),
+    );
+    assert_written(
+        &package,
+        &[
+            r#"<c r="I1"><f t="shared" ref="I1:I20" si="1">A1*10</f></c><c r="J1"><f>SUM(I1:I20)</f></c></row>"#,
+        ],
+    );
+    assert!(
+        part_text(&package, WORKBOOK).contains(r#"fullCalcOnLoad="1""#),
+        "the flag must have been set in the same batch"
+    );
+
+    let Some(shown) = shown_on_clean_opens(
+        &[("on", package)],
+        &["I1", "I5", "J1", "D1"],
+        "formulas in a batch with full calc on load",
+    ) else {
+        return;
+    };
+    assert_eq!(shown, [["10", "50", "150", "15"]]);
+}
+
+/// #140, beyond its ticket: the two group numbers #139 can write that #137
+/// did not show Excel. The feature fixture's one group renumbered from 0 to
+/// `from`, by hand, and the same with a formula written over `Inputs!H1:H3`,
+/// which takes the group one above it, `written`. Both are put in front of
+/// Excel, so that a repair says which of the two it objected to: the first
+/// is the renumbered package and the second the written one. `E3`, `A3*2`,
+/// shows 6 in each, and `H3`, `A3+1`, shows 4 in the second.
+fn above_a_renumbered_group(label: &str, from: &str, written: &str) -> Vec<(&'static str, Copied)> {
+    let renumbered = built(&format!("oracle-140-{label}"), |workspace| {
+        let mut edits = vec![(
+            SHEET1.to_owned(),
+            r#"<f t="shared" ref="E2:E5" si="0">"#.to_owned(),
+            format!(r#"<f t="shared" ref="E2:E5" si="{from}">"#),
+        )];
+        for child in ["E3", "E4", "E5"] {
+            edits.push((
+                SHEET1.to_owned(),
+                format!(r#"<c r="{child}"><f t="shared" si="0"/>"#),
+                format!(r#"<c r="{child}"><f t="shared" si="{from}"/>"#),
+            ));
+        }
+        let edits: Vec<(&str, &str, &str)> = edits
+            .iter()
+            .map(|(part, was, now)| (part.as_str(), was.as_str(), now.as_str()))
+            .collect();
+        workspace.feature_edited(&format!("{label}.xlsx"), &edits)
+    });
+    let package = copy_from(&format!("oracle-140-{label}-written"), &renumbered);
+    formula_written(
+        &package,
+        serde_json::json!([
+            {"op": "set", "range": "Inputs!H1:H3", "type": "formula", "value": "A1+1"}
+        ]),
+    );
+    assert_written(
+        &package,
+        &[&format!(
+            r#"<c r="H1"><f t="shared" ref="H1:H3" si="{written}">A1+1</f></c>"#
+        )],
+    );
+    vec![("off", renumbered), ("off", package)]
+}
+
+/// #140: a group one above a group 5, with 0 to 4 unused below it.
+#[test]
+#[ignore = "drives Excel"]
+fn a_group_above_unused_group_numbers_opens_clean() {
+    let packages = above_a_renumbered_group("gap", "5", "6");
+
+    let Some(shown) = shown_on_clean_opens(
+        &packages,
+        &["E3", "H3"],
+        "group 5, and group 6 written above it",
+    ) else {
+        return;
+    };
+    assert_eq!(shown[1], ["6", "4"], "the written group shows its values");
+}
+
+/// #140: a group near the top of what `si` can hold.
+#[test]
+#[ignore = "drives Excel"]
+fn a_very_large_group_number_opens_clean() {
+    let packages = above_a_renumbered_group("large", "4294967290", "4294967291");
+
+    let Some(shown) = shown_on_clean_opens(
+        &packages,
+        &["E3", "H3"],
+        "group 4294967290, and group 4294967291 written above it",
+    ) else {
+        return;
+    };
+    assert_eq!(shown[1], ["6", "4"], "the written group shows its values");
 }
 
 /// Every output of the byte-preservation cases, put in front of Excel: the

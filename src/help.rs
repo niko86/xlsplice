@@ -135,11 +135,12 @@ A `set` of type \"formula\" stores its text as the cell's formula, and the
 cell then holds no value; it lands where any single set lands. The value is the formula
 as the cell stores it, without a leading `=`: one beginning with `=` is
 refused, as is an empty one and one with a string, a quoted sheet name or a
-bracket left open. A newer function is given with the `_xlfn.` prefix Excel
-stores it with, such as _xlfn.XLOOKUP; xlsplice never adds it and checks
-nothing else about the formula. A block and a \"props.set\" refuse the type.
-It sets nothing on the workbook: a \"calc\" in the same batch sets full
-calculation on load.
+square bracket left open. A newer function is given with the `_xlfn.` prefix
+Excel stores it with, such as _xlfn.XLOOKUP; xlsplice never adds it and checks
+nothing else about the formula, so a parenthesis left open, a trailing operator
+or an unknown function is written as given. A block and a \"props.set\" refuse
+the type. It sets nothing on the workbook: a \"calc\" in the same batch sets
+full calculation on load.
 
 A `set` of type \"formula\" names a \"range\" in place of a \"target\" to write
 one formula over a range, the text being the formula at its top-left cell. A

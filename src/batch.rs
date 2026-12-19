@@ -628,8 +628,10 @@ impl WriteType {
 /// and neither is an `=` alone, which is refused as empty rather than told
 /// to drop the `=` and give nothing.
 /// Beyond that, the one check is that [`r1c1::form`] reads the text to its
-/// end, which an unclosed string, quoted sheet name or bracket stops: there
-/// is no formula engine here to say whether a function exists, how many
+/// end, which an unclosed string, quoted sheet name or square bracket stops.
+/// The reader pairs no parenthesis, so `SUM(A1` reads to its end and is
+/// stored as given, and so is `A1+`: there is no formula engine here to say
+/// whether the parentheses balance, whether a function exists, how many
 /// arguments it takes, or whether a newer one carries its `_xlfn.` prefix,
 /// which is the caller's to give and never added here. Excel stores the
 /// prefix in the formula's text: over the corpus on 2026-12-18, 5,310 of
@@ -651,8 +653,8 @@ pub(super) fn read_formula(text: &str, address: &Address) -> Result<Written> {
     if r1c1::form(text, address.cell).is_none() {
         return Err(Error::usage(format!(
             "the formula for {address}, '{text}', cannot be read to its end, so it is not \
-             stored. A string, a quoted sheet name or a bracket left open is the usual cause; \
-             nothing else about a formula is checked."
+             stored. A string, a quoted sheet name or a square bracket left open is the usual \
+             cause; nothing else about a formula is checked, not even a parenthesis left open."
         )));
     }
     Ok(Written::Formula(text.to_owned()))

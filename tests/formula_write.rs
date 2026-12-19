@@ -176,13 +176,44 @@ fn a_leading_equals_sign_empty_text_and_unreadable_text_are_refused() {
         ),
         (
             r#"CONCAT("open,A1)"#,
-            r#"operation at index 0 (set Sheet1!A1): the formula for Sheet1!A1, 'CONCAT("open,A1)', cannot be read to its end, so it is not stored. A string, a quoted sheet name or a bracket left open is the usual cause; nothing else about a formula is checked."#,
+            r#"operation at index 0 (set Sheet1!A1): the formula for Sheet1!A1, 'CONCAT("open,A1)', cannot be read to its end, so it is not stored. A string, a quoted sheet name or a square bracket left open is the usual cause; nothing else about a formula is checked, not even a parenthesis left open."#,
+        ),
+        (
+            "Table1[Col",
+            "operation at index 0 (set Sheet1!A1): the formula for Sheet1!A1, 'Table1[Col', \
+             cannot be read to its end, so it is not stored. A string, a quoted sheet name or a \
+             square bracket left open is the usual cause; nothing else about a formula is \
+             checked, not even a parenthesis left open.",
         ),
     ] {
         let (exit, message) = refused_set("plain.xlsx", "Sheet1!A1", text, false);
 
         assert_eq!(exit, 2, "{text:?}: {message}");
         assert_eq!(message, expected, "{text:?}");
+    }
+}
+
+/// Reading to the end is the one check, and the reader pairs no parenthesis:
+/// a parenthesis left open, a trailing operator and an unknown function read
+/// to their end, so each is written as given, as the refusal's message and
+/// the docs say. The three are the issue's table (#150).
+#[test]
+fn a_parenthesis_left_open_a_trailing_operator_and_an_unknown_function_are_written() {
+    for (text, written) in [
+        ("SUM(B1", r#"<c r="A1"><f>SUM(B1</f></c>"#),
+        ("B1+", r#"<c r="A1"><f>B1+</f></c>"#),
+        ("NOTAFUNC(1)", r#"<c r="A1"><f>NOTAFUNC(1)</f></c>"#),
+    ] {
+        let package = copy_of("unchecked", "plain.xlsx");
+
+        formula_set(&package, "Sheet1!A1", text, false);
+
+        assert_spliced(
+            &part_text(&fixture("plain.xlsx"), SHEET1),
+            &part_text(&package, SHEET1),
+            r#"<c r="A1"><v>1</v></c>"#,
+            written,
+        );
     }
 }
 

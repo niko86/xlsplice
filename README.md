@@ -219,10 +219,23 @@ A case is one sheet.
 tell a new case from a changed format. Nothing more is promised: there is no
 schema file and no separate crate.
 
-Every R1C1 form a `why` gives was worked out by hand from Excel's R1C1
-notation, as the fixture set in `src/r1c1.rs` was. None was read off a running
-Excel, and what a `why` says Excel stores or drops is likewise from knowledge
-of Excel and not from a recorded run, so treat each as a worked example.
+Each case's grouping, and every R1C1 form a `why` gives, was read off Excel
+for Mac 16.118 on 2026-12-19 by the oracle case
+`excel_groups_every_formula_case_as_the_file_says` (#142). That case asks Excel
+for each cell's `FormulaR1C1`. Each case is built in a package that holds the
+sheets, defined names, table and other workbooks its formulas name.
+
+Three cases are xlsplice's choice and not Excel's display, as their `why` says.
+Excel's forms for them are recorded, not held to the file. Excel read `a1` as
+`A1` and kept the space in `A2 +1`, as the file does. It gave `sum` in upper
+case, so `SUM(A1)` and `sum(A2)` are one formula to Excel and two here. What a
+`why` says Excel does when a formula is typed comes from knowledge of Excel,
+not from a recorded run.
+
+The file has no case for a relative reference into another workbook copied
+down. Excel gives `[1]Sheet1!A1` in B1 and `[1]Sheet1!A2` in B2 one form, and
+`formulas` gives two. #151 changes `formulas` and adds the
+case.
 
 The file holds no formula xlsplice cannot give an R1C1 form, such as one
 whose string never closes, and no data table. How `formulas` answers for

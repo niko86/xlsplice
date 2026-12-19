@@ -92,7 +92,7 @@
     },
     {
       "name": "a quoted sheet prefix",
-      "why": "Excel's R1C1 form keeps the quoted prefix, a doubled quote included: 'My Sheet'!RC[-1] in B1 and B2, 'Year''s'!RC[-1] in B3, and 'A1'!RC[-1] in B4 and B5, where A1 is a sheet's name.",
+      "why": "Excel's R1C1 form keeps the quoted prefix, a doubled quote included: 'My Sheet'!RC[-1] in B1 and B2, 'Year''s'!RC[-1] in B3, and A1!RC[-1] in B4 and B5, where A1 is a sheet's name, which Excel leaves unquoted, since in R1C1 notation A1 is no cell.",
       "cells": [
         {"at": "B1", "formula": "'My Sheet'!A1"},
         {"at": "B2", "formula": "'My Sheet'!A2"},
@@ -114,7 +114,7 @@
     },
     {
       "name": "a table column that looks like a cell",
-      "why": "Q1 and Q3 are columns of the table Sales, which Excel's R1C1 form copies as written: Sales[Q1]*RC[-1] in B1 and B2, and Sales[Q3]*RC[-1] in B3.",
+      "why": "Q1 and Q3 are columns of the table Sales, which Excel's R1C1 form copies with the column marked as read in the formula's own row: Sales[@Q1]*RC[-1] in B1 and B2, and Sales[@Q3]*RC[-1] in B3.",
       "cells": [
         {"at": "B1", "formula": "Sales[Q1]*A1"},
         {"at": "B2", "formula": "Sales[Q1]*A2"},
@@ -144,7 +144,7 @@
     },
     {
       "name": "an external reference",
-      "why": "Excel's R1C1 form is [1]Sheet1!R1C1*RC[-1] in B1 and B2, and B3 names [2] where they name [1]. The external reference is absolute here, so the form does not turn on how a tool spells a relative one.",
+      "why": "Excel's R1C1 form names the other workbook by its path and file in place of [1]: '<path>/[first.xlsx]Sheet1'!R1C1*RC[-1] in B1 and B2, and B3 names the second workbook where they name the first. The external reference is absolute here, so the form does not turn on how a tool spells a relative one.",
       "cells": [
         {"at": "B1", "formula": "[1]Sheet1!$A$1*A1"},
         {"at": "B2", "formula": "[1]Sheet1!$A$1*A2"},

@@ -95,6 +95,12 @@
 //! #139 can write that #137 did not show Excel: one above unused numbers, and
 //! one near the top of what `si` holds.
 //!
+//! Then the published formula cases (#142): each case built as the formula
+//! cases suite builds it, in a package holding what its formulas name, and
+//! Excel asked for every cell's R1C1 form, which must group the cells as the
+//! file says. The three cases the file calls xlsplice's choice are printed
+//! and not judged.
+//!
 //! And one package that is not about writing at all (#61): cells spelling
 //! their protection each of the ways that issue lists, built in code, where
 //! Excel is asked not whether it opens the package but whether each cell is
@@ -104,11 +110,14 @@ mod support;
 
 use std::path::Path;
 
-use excel_oracle::{Protection, Verdict, asked, asked_protection, asked_shown};
+use std::collections::HashMap;
+
+use excel_oracle::{Protection, Verdict, asked, asked_protection, asked_r1c1, asked_shown};
 use support::container::{
     CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK, WORKBOOK_RELS, part_text, parts,
 };
 use support::corpus;
+use support::formula_cases::{self, PUBLISHED, grouped, package_of};
 use support::library::op;
 use support::library::{envelope, under_json};
 use support::workspace::{
@@ -130,17 +139,19 @@ const FIXTURES: [&str; 4] = [
 
 /// The calls that put a package in front of Excel: a case makes the first
 /// itself, or the second, which makes the first for every output of a set,
-/// or the third, which asks Excel about the cells of the package it opened.
+/// or the third and fourth, which ask Excel about the cells of the packages
+/// they put in front of it, and the fifth, which asks for R1C1 forms.
 /// Nothing else here reaches Excel.
 ///
 /// Named up here, above the first case, so that the test that reads this file
 /// for them does not find its own body among the things it is looking for.
 /// They used to be spelled in halves and joined at run time for that reason.
-const REACHES_EXCEL: [&str; 4] = [
+const REACHES_EXCEL: [&str; 5] = [
     "assert_verdict(",
     "opens_clean_after_the_fixed_set(",
     "assert_protection_as_excel_reads_it(",
     "shown_on_clean_opens(",
+    "r1c1_forms_as_excel_gives_them(",
 ];
 
 /// The gate that keeps Excel out of an ordinary build, as a case carries it.
@@ -1790,6 +1801,92 @@ fn a_very_large_group_number_opens_clean() {
         return;
     };
     assert_eq!(shown[1], ["6", "4"], "the written group shows its values");
+}
+
+/// Ask Excel for the R1C1 form of every cell of each formula case, each case
+/// built as the formula cases suite builds it; unless there is no oracle to
+/// ask, which is `None`. Answers, for each case in the file's order, its
+/// forms by cell, or the verdict of a package Excel did not open clean.
+/// Every form is printed, for the record on #142.
+fn r1c1_forms_as_excel_gives_them(
+    cases: &[formula_cases::Case],
+) -> Option<Vec<Result<HashMap<String, String>, Verdict>>> {
+    let mut answers = Vec::new();
+    for case in cases {
+        let package = package_of(case)
+            .unwrap_or_else(|why| panic!("the case \"{}\" cannot be built: {why}", case.name));
+        let cells: Vec<&str> = case.cells.iter().map(|cell| cell.at.as_str()).collect();
+        let answer = asked_r1c1(&package, &cells)?;
+        match &answer {
+            Ok(forms) => {
+                for (cell, form) in cells.iter().zip(forms) {
+                    eprintln!("\"{}\": Excel gives {cell} the form {form:?}", case.name);
+                }
+            }
+            Err(verdict) => eprintln!("\"{}\": {verdict:?}", case.name),
+        }
+        answers.push(answer.map(|forms| {
+            cells
+                .iter()
+                .map(|cell| cell.to_string())
+                .zip(forms)
+                .collect()
+        }));
+    }
+    Some(answers)
+}
+
+/// The formula cases whose grouping is xlsplice's choice and not Excel's
+/// display, as each one's `why` says: a writer other than Excel put the text
+/// there. Excel's forms for them are printed for the record and not held to
+/// the file; what Excel gave them is in the README's section "The formula
+/// cases". The file has no field to say this, so the names are kept here and
+/// each is checked to be in the file.
+const XLSPLICE_CHOICES: [&str; 3] = [
+    "a reference in lower case",
+    "a function name in lower case",
+    "a space",
+];
+
+/// #142: every published formula case, opened by Excel, groups its cells as
+/// the file says, but for [`XLSPLICE_CHOICES`]. Excel's `FormulaR1C1` gives
+/// each cell its R1C1 form, and the file's distinct formulas are held to them
+/// by the same rule the formula cases suite holds `cells --r1c1` to. Every
+/// case is asked before any is judged, so a run names each case that
+/// disagreed.
+#[test]
+#[ignore = "drives Excel"]
+fn excel_groups_every_formula_case_as_the_file_says() {
+    let cases = formula_cases::read(PUBLISHED).expect("the published file is read");
+    for choice in XLSPLICE_CHOICES {
+        assert!(
+            cases.iter().any(|case| case.name == choice),
+            "the file holds no case \"{choice}\", so it is judged under its new name"
+        );
+    }
+
+    let Some(answers) = r1c1_forms_as_excel_gives_them(&cases) else {
+        return;
+    };
+    let disagreed: Vec<String> = cases
+        .iter()
+        .zip(&answers)
+        .filter(|(case, _)| !XLSPLICE_CHOICES.contains(&case.name.as_str()))
+        .filter_map(|(case, answer)| {
+            let why = match answer {
+                Ok(forms) => grouped(case, forms, "Excel").err()?,
+                Err(verdict) => format!("Excel did not open it clean, and said {verdict:?}"),
+            };
+            Some(format!("\"{}\": {why}", case.name))
+        })
+        .collect();
+    assert!(
+        disagreed.is_empty(),
+        "{} of {} formula cases disagree with Excel:\n{}",
+        disagreed.len(),
+        cases.len(),
+        disagreed.join("\n")
+    );
 }
 
 /// Every output of the byte-preservation cases, put in front of Excel: the

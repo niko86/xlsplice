@@ -198,9 +198,9 @@ string, a quoted sheet name or a square bracket left open. A newer function is
 given with the `_xlfn.` prefix Excel stores it with, `_xlfn.XLOOKUP(...)` and
 not `XLOOKUP(...)`; xlsplice never adds it, and checks nothing else about the
 formula, because there is no formula engine: a parenthesis left open, a
-trailing operator or an unknown function is written as given. The cell holds the formula and no
-value, so `get` reads `raw` and `value` as null until Excel calculates it, and
-it keeps its style. It lands where a value lands, under the same rules about a
+trailing operator or an unknown function is written as given. The cell holds
+the formula and no value, so `get` reads `raw` and `value` as null until Excel
+calculates it, and it keeps its style. It lands where a value lands, under the same rules about a
 formula already there. A replaced formula's calc chain entry goes with it, and
 the written formula is given none. Nothing is set on the workbook: put a `calc`
 with `full_calc_on_load` in the same batch so that Excel works the workbook out

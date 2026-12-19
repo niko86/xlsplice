@@ -194,12 +194,16 @@ fn a_leading_equals_sign_empty_text_and_unreadable_text_are_refused() {
 }
 
 /// Reading to the end is the one check, and the reader pairs no parenthesis:
-/// a parenthesis left open, a trailing operator and a function Excel has
-/// none of read to their end, so each is written as given, as the refusal's
-/// message and the docs say.
+/// a parenthesis left open, a trailing operator and an unknown function read
+/// to their end, so each is written as given, as the refusal's message and
+/// the docs say. The three are the issue's table (#150).
 #[test]
 fn a_parenthesis_left_open_a_trailing_operator_and_an_unknown_function_are_written() {
-    for text in ["SUM(B1", "B1+", "NOTAFUNC(1)"] {
+    for (text, written) in [
+        ("SUM(B1", r#"<c r="A1"><f>SUM(B1</f></c>"#),
+        ("B1+", r#"<c r="A1"><f>B1+</f></c>"#),
+        ("NOTAFUNC(1)", r#"<c r="A1"><f>NOTAFUNC(1)</f></c>"#),
+    ] {
         let package = copy_of("unchecked", "plain.xlsx");
 
         formula_set(&package, "Sheet1!A1", text, false);
@@ -208,7 +212,7 @@ fn a_parenthesis_left_open_a_trailing_operator_and_an_unknown_function_are_writt
             &part_text(&fixture("plain.xlsx"), SHEET1),
             &part_text(&package, SHEET1),
             r#"<c r="A1"><v>1</v></c>"#,
-            &format!("<c r=\"A1\"><f>{text}</f></c>"),
+            written,
         );
     }
 }

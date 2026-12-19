@@ -629,11 +629,11 @@ impl WriteType {
 /// to drop the `=` and give nothing.
 /// Beyond that, the one check is that [`r1c1::form`] reads the text to its
 /// end, which an unclosed string, quoted sheet name or square bracket stops.
-/// The reader pairs no parenthesis, so `SUM(A1` and `A1+` read to their end
-/// and are stored as given: there is no formula engine here to say whether
-/// the parentheses balance, whether a function exists, how many arguments it
-/// takes, or whether a newer one carries its `_xlfn.` prefix, which is the
-/// caller's to give and never added here. Excel stores the
+/// The reader pairs no parenthesis, so `SUM(A1` reads to its end and is
+/// stored as given, and so is `A1+`: there is no formula engine here to say
+/// whether the parentheses balance, whether a function exists, how many
+/// arguments it takes, or whether a newer one carries its `_xlfn.` prefix,
+/// which is the caller's to give and never added here. Excel stores the
 /// prefix in the formula's text: over the corpus on 2026-12-18, 5,310 of
 /// 628,533 formulas, in 413 of 1,583 packages, carry it, `XLOOKUP` among
 /// them 620 times as `_xlfn.XLOOKUP(`.

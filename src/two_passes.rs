@@ -14,7 +14,10 @@
 //! [`Census`], a block's file being read a row at a time beside them. A
 //! formula written over a range is swept as a block is, its rows giving
 //! every cell of the range a value, and its census also notes the highest
-//! shared group the sheet holds, which it takes its own group above. With
+//! shared group the sheet holds, which it takes its own group above. No two
+//! sweeps of a part hold one cell, since each pass hands a cell to the first
+//! range holding it; the batch refuses operations whose ranges meet, and
+//! [`Keep::range`] fails a plan that breaks the rule all the same. With
 //! the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
@@ -108,8 +111,23 @@ impl Keep {
 
     /// A sweep of `area` by `rule`, a range clear or a block: no row is
     /// kept for it, and its census is taken as the walk passes.
-    pub fn range(&mut self, area: Area, rule: Rule) {
+    /// Fails as `internal` where `area` meets a range already planned,
+    /// since no two sweeps of a part hold one cell (see the module comment).
+    pub fn range(&mut self, area: Area, rule: Rule) -> Result<()> {
+        if let Some((planned, _)) = self
+            .ranges
+            .iter()
+            .find(|(planned, _)| planned.overlap(area).is_some())
+        {
+            return Err(Error::internal(format!(
+                "range {} is planned to be swept over range {}, which another sweep of the \
+                 part holds cells of",
+                area.a1(),
+                planned.a1()
+            )));
+        }
         self.ranges.push((area, rule));
+        Ok(())
     }
 }
 
@@ -1374,6 +1392,29 @@ mod tests {
 
     /// A range clear keeps none of the rows it spans, and none of a shared
     /// formula's members: what it needs of them is counted as they pass.
+    /// Each pass hands a cell to the first range holding it, so a second
+    /// range over the same cells would be swept without them: planning one
+    /// is a bug the batch's refusals should have stopped, and fails.
+    #[test]
+    fn a_range_meeting_one_already_planned_fails_as_internal() {
+        let mut keep = Keep::default();
+        keep.range(Area::parse("A4:B6").expect("an area"), Rule::Clear)
+            .expect("the first range meets nothing");
+
+        let err = keep
+            .range(Area::parse("B6:C9").expect("an area"), Rule::Clear)
+            .expect_err("B6 is held by both");
+
+        assert_eq!(err.code(), ErrorCode::Internal);
+        assert_eq!(
+            err.message(),
+            "range B6:C9 is planned to be swept over range A4:B6, which another sweep of the \
+             part holds cells of"
+        );
+        keep.range(Area::parse("C1:C3").expect("an area"), Rule::Clear)
+            .expect("a range beside them meets neither");
+    }
+
     #[test]
     fn a_range_clear_keeps_none_of_its_rows() {
         let part = PART.replace(
@@ -1381,7 +1422,8 @@ mod tests {
             r#"<c r="A6"><f t="shared" ref="A6:A9" si="0">1</f><v>6</v></c>"#,
         );
         let mut keep = Keep::default();
-        keep.range(Area::parse("A4:A6").expect("an area"), Rule::Clear);
+        keep.range(Area::parse("A4:A6").expect("an area"), Rule::Clear)
+            .expect("the test plans ranges that do not meet");
 
         let skeleton = skeleton(part.as_bytes(), &keep).expect("the walker reads the part");
 
@@ -1460,7 +1502,8 @@ mod tests {
     fn a_range_is_swept_as_it_was_counted_or_not_at_all() {
         let area = Area::parse("A4:A6").expect("an area");
         let mut keep = Keep::default();
-        keep.range(area, Rule::Clear);
+        keep.range(area, Rule::Clear)
+            .expect("the test plans ranges that do not meet");
         let counted = kept(&keep)
             .census(area)
             .expect("the range was counted")
@@ -1520,7 +1563,8 @@ mod tests {
             dates: Default::default(),
         });
         let mut keep = Keep::default();
-        keep.range(area, rule.clone());
+        keep.range(area, rule.clone())
+            .expect("the test plans ranges that do not meet");
         let counted = kept(&keep)
             .census(area)
             .expect("the range was counted")

@@ -5,8 +5,11 @@
 //! order they were calculated, so that Excel can start from where it left off
 //! rather than working the dependency graph out again. Nothing depends on it
 //! being right, but an entry naming a cell that no longer holds a formula is
-//! an inconsistency Excel may complain about, so a formula replaced takes its
-//! entry with it.
+//! one Excel asks to repair: on #155's oracle run (Excel for Mac 16.118,
+//! 2026-12-20) the feature fixture with one shared child made a value and its
+//! entry left in came to Repair before any write, and opened clean without
+//! the entry (issuecomment-7887925031 on #155). So a formula replaced takes
+//! its entry with it.
 //!
 //! An entry names its sheet by the number the workbook gives that sheet, and
 //! an entry that names none takes the one before it — which is why removing an

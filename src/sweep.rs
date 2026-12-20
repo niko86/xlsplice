@@ -168,6 +168,24 @@ impl Rule {
         }
     }
 
+    /// Whether every cell of the range is left referring to no shared
+    /// string, so that what the batch asks of the strings can read the
+    /// range as emptied ([`crate::two_passes::Emptying`]). A clear empties
+    /// its cells, and a block and a formula over a range write a number,
+    /// an inline string or a formula into each; a group write leaves every
+    /// cell that is no member as it is. Answered for every rule here, so a
+    /// rule added later is asked the question.
+    pub fn leaves_no_shared_string(&self) -> bool {
+        match self {
+            Rule::Clear | Rule::Block(_) | Rule::Formula(_) => true,
+            // Its range is read as the part stores it. A member loses only
+            // its cached value, which a formula never stores as a shared
+            // string (ECMA-376 Part 1, 18.18.11: a formula's cached text is
+            // stored as `str`), so reading it as stored counts nothing extra.
+            Rule::Group(_) => false,
+        }
+    }
+
     /// What the rule puts into `cell`, a cell the sheet holds, where `rows`
     /// is what [`Rule::rows`] opened, read on to the cell's row: nothing for
     /// a range clear, the field or the part of a formula a row gives the

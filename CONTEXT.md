@@ -68,8 +68,8 @@ The order Excel last calculated a workbook's formulas in, cached in
 `xl/calcChain.xml`, one entry per formula cell. An entry names its sheet by
 the number the workbook gives it, and one that names none is on the sheet the
 entry before it named. Nothing depends on the chain being right, but an entry
-for a cell that no longer holds a formula is an inconsistency, so a formula
-replaced takes its entry with it. A formula xlsplice wrote has no entry until
+for a cell that no longer holds a formula is one Excel repairs the package
+for (see `src/calc_chain.rs`), so a formula replaced takes its entry with it. A formula xlsplice wrote has no entry until
 Excel next saves the workbook, and a package with no calc chain is given none.
 _Avoid_: dependency graph, formula cache
 

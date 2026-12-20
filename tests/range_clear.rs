@@ -427,6 +427,7 @@ fn a_group_is_judged_by_the_cells_carrying_its_si_and_never_by_the_ref() {
                     r#"<c r="E4"><f t="shared" si="0"/><v>8</v></c>"#,
                     r#"<c r="E4"><v>8</v></c>"#,
                 ),
+                (CALC_CHAIN, r#"<c r="E4" i="1"/>"#, ""),
             ],
         )
     });

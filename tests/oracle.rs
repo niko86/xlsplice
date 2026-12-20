@@ -140,18 +140,20 @@ const FIXTURES: [&str; 4] = [
 /// The calls that put a package in front of Excel: a case makes the first
 /// itself, or the second, which makes the first for every output of a set,
 /// or the third and fourth, which ask Excel about the cells of the packages
-/// they put in front of it, and the fifth, which asks for R1C1 forms.
+/// they put in front of it, and the fifth and sixth, which ask for R1C1
+/// forms, of the formula cases and of one package.
 /// Nothing else here reaches Excel.
 ///
 /// Named up here, above the first case, so that the test that reads this file
 /// for them does not find its own body among the things it is looking for.
 /// They used to be spelled in halves and joined at run time for that reason.
-const REACHES_EXCEL: [&str; 5] = [
+const REACHES_EXCEL: [&str; 6] = [
     "assert_verdict(",
     "opens_clean_after_the_fixed_set(",
     "assert_protection_as_excel_reads_it(",
     "shown_on_clean_opens(",
     "r1c1_forms_as_excel_gives_them(",
+    "r1c1_on_a_clean_open(",
 ];
 
 /// The gate that keeps Excel out of an ordinary build, as a case carries it.
@@ -1835,6 +1837,69 @@ fn r1c1_forms_as_excel_gives_them(
         }));
     }
     Some(answers)
+}
+
+/// The R1C1 form Excel's `FormulaR1C1` gives each of `cells` of `package`,
+/// which Excel must open clean, or `None` where there is no oracle to ask.
+fn r1c1_on_a_clean_open(package: &Path, cells: &[&str], what: &str) -> Option<Vec<String>> {
+    let forms = asked_r1c1(package, cells)?
+        .unwrap_or_else(|verdict| panic!("{what}: Excel must open it clean, and said {verdict:?}"));
+    for (cell, form) in cells.iter().zip(&forms) {
+        eprintln!("{what}: Clean, and Excel gives {cell} the form {form:?}");
+    }
+    Some(forms)
+}
+
+/// #155: a group write to the feature fixture's group over `E2:E5`, with E4
+/// made a hole in it, a value of 8 carrying no group, and the master's `ref`
+/// left saying `E2:E5`, as Excel writes 1,070 of the corpus's groups. The
+/// master's text becomes `A2*3`, and no member keeps a cached value. Excel
+/// must open it clean, give every member the R1C1 form of the new text at its
+/// own place, `=RC[-4]*3`, and the hole its constant, 8 (the oracle's
+/// `FormulaR1C1` gives a constant for a cell holding no formula); and, with
+/// full calc on load off as the fixture saved it, show each member's value
+/// worked out from column A's 2, 3, 4 and 5: 6, 9 and 15, and 8 in the hole.
+#[test]
+#[ignore = "drives Excel"]
+fn a_group_given_new_text_over_a_hole_opens_clean_as_one_formula() {
+    let package = built("oracle-155-group-write", |workspace| {
+        workspace.feature_edited(
+            "holed.xlsx",
+            &[(
+                SHEET1,
+                r#"<c r="E4"><f t="shared" si="0"/><v>8</v></c>"#,
+                r#"<c r="E4"><v>8</v></c>"#,
+            )],
+        )
+    });
+    let body = formula_written(
+        &package,
+        serde_json::json!([{
+            "op": "set", "target": "Inputs!E2", "group": "E2:E5", "type": "formula",
+            "value": "A2*3", "replace_formula": true
+        }]),
+    );
+    assert_eq!(body["operations"][0]["cells"], serde_json::json!(3));
+    assert_written(
+        &package,
+        &[
+            r#"<c r="E2"><f t="shared" ref="E2:E5" si="0">A2*3</f></c>"#,
+            r#"<c r="E3"><f t="shared" si="0"/></c>"#,
+            r#"<c r="E4"><v>8</v></c>"#,
+            r#"<c r="E5"><f t="shared" si="0"/></c>"#,
+        ],
+    );
+    let cells = ["E2", "E3", "E4", "E5"];
+
+    let Some(forms) = r1c1_on_a_clean_open(&package, &cells, "a group given new text") else {
+        return;
+    };
+    assert_eq!(forms, ["=RC[-4]*3", "=RC[-4]*3", "8", "=RC[-4]*3"]);
+    let Some(shown) = shown_on_clean_opens(&[("off", package)], &cells, "a group given new text")
+    else {
+        return;
+    };
+    assert_eq!(shown, [["6", "9", "8", "15"]]);
 }
 
 /// The formula cases whose grouping is xlsplice's choice and not Excel's

@@ -141,8 +141,9 @@ pub enum Operation {
         /// Whether the caller says a formula in the cell may be replaced.
         /// Without it a cell holding one is refused, so that a mis-addressed
         /// write cannot silently destroy it; a shared formula's master is
-        /// refused even with it, because overwriting one orphans its
-        /// children, unless `group` makes the write a group write.
+        /// refused even with it while another cell carries its group,
+        /// because overwriting one orphans its children, unless `group`
+        /// makes the write a group write.
         #[serde(default)]
         replace_formula: bool,
     },

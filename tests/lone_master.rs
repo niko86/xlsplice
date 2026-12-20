@@ -226,3 +226,31 @@ fn a_master_with_one_child_is_refused_as_before() {
          range, so no flag licenses it. Write to a cell outside it."
     );
 }
+
+/// A master whose group another master carries too is no lone master: the
+/// group is what makes a member, so the other master is one, and the write
+/// is refused as a write to a master with a child is. Both are made of the
+/// fixture's plain formulas at E1 and D1, under one group.
+#[test]
+fn a_master_whose_group_another_master_carries_is_refused_as_before() {
+    let [one_cell, wider] = LONE;
+    let package = built("two-masters", |workspace| {
+        workspace.feature_edited(
+            "two-masters.xlsx",
+            &[
+                (SHEET1, one_cell.plain, one_cell.master),
+                (SHEET1, wider.plain, wider.master),
+            ],
+        )
+    });
+
+    let (exit, message) = refused(&package, &[seven(one_cell.target, true)]);
+
+    assert_eq!(exit, 4, "{message}");
+    assert_eq!(
+        message,
+        "operation at index 0 (set Inputs!E1): xl/worksheets/sheet1.xml: cell Inputs!E1 \
+         carries the formula shared across E1; overwriting it would orphan the rest of the \
+         range, so no flag licenses it. Write to a cell outside it."
+    );
+}

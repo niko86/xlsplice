@@ -410,8 +410,8 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         Ok(())
     }
 
-    /// How many cells of the sheet carry each shared group, counted off the
-    /// whole tree by [`Worksheet::shared_members`].
+    /// Which shared groups more than one cell of the sheet carries, counted
+    /// off the whole tree by [`Worksheet::shared_members`].
     pub fn members(&self) -> Result<Members> {
         let mut members = Members::default();
         self.shared_members(|group, _| members.carried(group))?;

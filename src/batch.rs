@@ -1120,11 +1120,11 @@ impl<R: Read + Seek> Opened<R> {
         self.read_sheet(path, |text, _| of(text))
     }
 
-    /// Read the part at `path` as [`Opened::read_part`] does, handing `of`
-    /// beside its text, where that is a skeleton, which shared groups more
-    /// than one cell of the whole part carries, as the first pass counted
-    /// them: a skeleton leaves rows out, so its text cannot say. `None` where
-    /// the text is the whole part, which can.
+    /// Read the part at `path` as [`Opened::read_part`] does, and hand `of`
+    /// its text and which shared groups more than one cell of the whole part
+    /// carries. Where the text is a skeleton, that is what the first pass
+    /// counted, since a skeleton leaves rows out and its text cannot say.
+    /// Where the text is the whole part, it is `None`, and the text can.
     pub(crate) fn read_sheet<T>(
         &mut self,
         path: &str,
@@ -2228,11 +2228,9 @@ fn formula_to_replace(
     let Some(formula) = formula_of(node, at.address.cell)? else {
         return Ok(false);
     };
-    let lone = match (&formula.role, formula.group) {
-        (FormulaRole::SharedMaster, Some(group)) => alone(group)?,
-        _ => false,
-    };
-    if formula.role == FormulaRole::SharedMaster && !lone {
+    if formula.role == FormulaRole::SharedMaster
+        && !formula.group.map(alone).transpose()?.unwrap_or(false)
+    {
         return Err(Error::refused(format!(
             "cell {} carries the formula shared across {}; overwriting it would \
              orphan the rest of the range, so no flag licenses it. Write to a \

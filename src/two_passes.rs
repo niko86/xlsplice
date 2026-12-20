@@ -17,7 +17,10 @@
 //! shared group the sheet holds, which it takes its own group above. No two
 //! sweeps of a part hold one cell, since each pass hands a cell to the first
 //! range holding it; the batch refuses operations whose ranges meet, and
-//! [`Keep::range`] fails a plan that breaks the rule all the same. With
+//! [`Keep::range`] fails a plan that breaks the rule all the same. The
+//! walk also counts, of every shared group, whether more than one cell of
+//! the part carries it ([`worksheet::Members`]), which a write to a master
+//! asks and no row kept can answer (#157). With
 //! the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
@@ -216,8 +219,7 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
                 .ok()?;
         }
     }
-    let mut skeleton = Skeleton::of(&envelope, keeping.pieces)?;
-    skeleton.members = keeping.members;
+    let mut skeleton = Skeleton::of(&envelope, keeping.pieces, keeping.members)?;
     skeleton.censuses = keep
         .ranges
         .iter()
@@ -234,7 +236,9 @@ impl Skeleton {
     /// The envelope the walker kept, with the sheet data's pieces put in
     /// where its root element closes. Where the root kept none, it never
     /// opened a `<sheetData>`, and the envelope is the whole of it.
-    fn of(envelope: &str, kept: Vec<(u64, Vec<u8>)>) -> Option<Self> {
+    /// `members` is what the walk counted of the whole part's shared groups,
+    /// which the rows kept cannot say.
+    fn of(envelope: &str, kept: Vec<(u64, Vec<u8>)>, members: Members) -> Option<Self> {
         let close = match kept.is_empty() {
             true => envelope.len(),
             false => envelope.rfind("</")?,
@@ -260,7 +264,7 @@ impl Skeleton {
             text,
             pieces,
             censuses: Vec::new(),
-            members: Members::default(),
+            members,
         })
     }
 

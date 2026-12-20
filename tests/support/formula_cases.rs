@@ -172,15 +172,44 @@ pub fn read(file: &str) -> Result<Vec<Case>, String> {
 /// formula names ([`named_parts`]). What is wrong with the case as written comes
 /// back as [`sheet_of`] says it.
 pub fn package_of(case: &Case) -> Result<Copied, String> {
-    let sheet = sheet_of(case)?;
-    Ok(built("formula-case", move |w| {
+    Ok(package_with_sheet(sheet_of(case)?))
+}
+
+/// The package of [`package_of`] with `sheet` on [`SHEET`].
+fn package_with_sheet(sheet: String) -> Copied {
+    built("formula-case", move |w| {
         let base = w.feature_package("base.xlsx");
         let mut like = w.like("case.xlsx", &base).with_part(SHEET1, &sheet);
         for (part, text) in named_parts() {
             like = like.with_part(&part, &text);
         }
         like.written()
-    }))
+    })
+}
+
+/// PROTOTYPE for #156: the package of [`package_of`] with [`SHEET`] holding
+/// `cells`, each a cell and what its element holds, given in part order.
+pub fn package_of_cells(cells: &[(String, String)]) -> Copied {
+    let mut rows = String::new();
+    let mut last = None;
+    for (at, inner) in cells {
+        let row = Cell::parse(at).expect("a cell").row();
+        if last != Some(row) {
+            if last.is_some() {
+                rows.push_str("</row>");
+            }
+            rows.push_str(&format!(r#"<row r="{row}">"#));
+        }
+        rows.push_str(&format!(r#"<c r="{at}">{inner}</c>"#));
+        last = Some(row);
+    }
+    if last.is_some() {
+        rows.push_str("</row>");
+    }
+    package_with_sheet(format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+    ))
 }
 
 /// The sheets the cases' formulas name, which the package each case is built

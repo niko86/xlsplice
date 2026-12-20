@@ -117,9 +117,10 @@ use support::container::{
     CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK, WORKBOOK_RELS, part_text, parts,
 };
 use support::corpus;
-use support::formula_cases::{self, PUBLISHED, grouped, package_of};
+use support::formula_cases::{self, PUBLISHED, Role, grouped, package_of, package_of_cells};
 use support::library::op;
 use support::library::{envelope, under_json};
+use support::promotion::{Hand, by_hand};
 use support::workspace::{
     ARRAY_OVER_E1_G1, Copied, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
     Workspace, built, copy_from, copy_of, fixture,
@@ -127,6 +128,8 @@ use support::workspace::{
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
 use xlsplice::batch::WriteType;
+use xlsplice::cells::Filter;
+use xlsplice::reference::Cell;
 use xlsplice::verb::{self, Trace};
 
 /// The four fixtures, which Excel saved and so must open clean.
@@ -146,12 +149,13 @@ const FIXTURES: [&str; 4] = [
 /// Named up here, above the first case, so that the test that reads this file
 /// for them does not find its own body among the things it is looking for.
 /// They used to be spelled in halves and joined at run time for that reason.
-const REACHES_EXCEL: [&str; 5] = [
+const REACHES_EXCEL: [&str; 6] = [
     "assert_verdict(",
     "opens_clean_after_the_fixed_set(",
     "assert_protection_as_excel_reads_it(",
     "shown_on_clean_opens(",
     "r1c1_forms_as_excel_gives_them(",
+    "promotions_as_excel_reads_them(",
 ];
 
 /// The gate that keeps Excel out of an ordinary build, as a case carries it.
@@ -1887,6 +1891,266 @@ fn excel_groups_every_formula_case_as_the_file_says() {
         cases.len(),
         disagreed.join("\n")
     );
+}
+
+/// PROTOTYPE for #156: throwaway, not for master.
+///
+/// A promotion done by hand: one shared group as Excel would hold it
+/// (`before`), and the same group after a write to its master, the first
+/// child in part order become the master with the old master's text moved to
+/// its own cell by hand and its range the box of the children left
+/// (`after`). The old master holds a value after. Every cell but the old
+/// master must have the same R1C1 form in both.
+struct Promotion {
+    what: String,
+    old_master: String,
+    before: Vec<(String, String)>,
+    after: Vec<(String, String)>,
+}
+
+/// A shared master of group 0 over `range`, with a cached value of 0.
+fn shared_master(text: &str, range: &str) -> String {
+    let text = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(r#"<f t="shared" ref="{range}" si="0">{text}</f><v>0</v>"#)
+}
+
+/// A child of group 0, with a cached value of 0.
+const SHARED_CHILD: &str = r#"<f t="shared" si="0"/><v>0</v>"#;
+
+/// What the write to the old master left in it.
+const WRITTEN_VALUE: &str = "<v>7</v>";
+
+/// The promotions #156 asks the oracle about: (a) to (d) by shape, and (e)
+/// one for each formula case a group can hold, which is each case whose text
+/// moved by hand two rows down and one column right is not refused. In (e)
+/// the master is the case's first formula cell X, its children X moved two
+/// rows down and one right and three down and one right, so the promotion is
+/// that hand-worked move.
+fn promotions() -> Vec<Promotion> {
+    let cells = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(at, inner)| ((*at).to_owned(), (*inner).to_owned()))
+            .collect()
+    };
+    let (child, value) = (SHARED_CHILD, WRITTEN_VALUE);
+    let mut all = vec![
+        Promotion {
+            what: "(a) a column fill, its master at the top-left".to_owned(),
+            old_master: "B1".to_owned(),
+            before: cells(&[
+                ("B1", &shared_master("A1*2", "B1:B4")),
+                ("B2", child),
+                ("B3", child),
+                ("B4", child),
+            ]),
+            after: cells(&[
+                ("B1", value),
+                ("B2", &shared_master("A2*2", "B2:B4")),
+                ("B3", child),
+                ("B4", child),
+            ]),
+        },
+        // B1's C1 is one column right; from A2 that is B2.
+        Promotion {
+            what: "(b) a master that is not the top-left of its range".to_owned(),
+            old_master: "B1".to_owned(),
+            before: cells(&[
+                ("B1", &shared_master("C1*2", "A1:B3")),
+                ("A2", child),
+                ("B2", child),
+                ("A3", child),
+                ("B3", child),
+            ]),
+            after: cells(&[
+                ("B1", value),
+                ("A2", &shared_master("B2*2", "A2:B3")),
+                ("B2", child),
+                ("A3", child),
+                ("B3", child),
+            ]),
+        },
+        // A1's C1 and D$1 move one column right from A1 to B1.
+        Promotion {
+            what: "(c) a two-dimensional group, children left of the new master".to_owned(),
+            old_master: "A1".to_owned(),
+            before: cells(&[
+                ("A1", &shared_master("C1+D$1", "A1:B3")),
+                ("B1", child),
+                ("A2", child),
+                ("B2", child),
+                ("A3", child),
+                ("B3", child),
+            ]),
+            after: cells(&[
+                ("A1", value),
+                ("B1", &shared_master("D1+E$1", "A1:B3")),
+                ("A2", child),
+                ("B2", child),
+                ("A3", child),
+                ("B3", child),
+            ]),
+        },
+        Promotion {
+            what: "(d) a group of two, leaving a master over one cell".to_owned(),
+            old_master: "B1".to_owned(),
+            before: cells(&[("B1", &shared_master("A1*2", "B1:B2")), ("B2", child)]),
+            after: cells(&[("B1", value), ("B2", &shared_master("A2*2", "B2"))]),
+        },
+    ];
+    for case in formula_cases::read(PUBLISHED).expect("the published file is read") {
+        let (Hand::Moved(moved), _) = by_hand(&case.name) else {
+            continue;
+        };
+        let first = case
+            .cells
+            .iter()
+            .find(|cell| cell.role != Role::SharedChild && cell.formula.is_some())
+            .expect("a case has a formula");
+        let text = first.formula.as_deref().unwrap_or_default();
+        let master = Cell::parse(&first.at).expect("a cell");
+        let next = Cell::new(master.column() + 1, master.row() + 2).expect("on the grid");
+        let last = Cell::new(master.column() + 1, master.row() + 3).expect("on the grid");
+        let (master, next, last) = (master.a1(), next.a1(), last.a1());
+        all.push(Promotion {
+            what: format!("(e) \"{}\"", case.name),
+            old_master: master.clone(),
+            before: cells(&[
+                (&master, &shared_master(text, &format!("{master}:{last}"))),
+                (&next, child),
+                (&last, child),
+            ]),
+            after: cells(&[
+                (&master, value),
+                (&next, &shared_master(moved, &format!("{next}:{last}"))),
+                (&last, child),
+            ]),
+        });
+    }
+    all
+}
+
+/// Ask Excel for the R1C1 form of every cell of each promotion, before and
+/// after, unless there is no oracle to ask, which is `None`. Answers each
+/// disagreement: a package Excel did not open clean, or a cell other than the
+/// old master whose form changed. Every form is printed.
+fn promotions_as_excel_reads_them(promotions: &[Promotion]) -> Option<Vec<String>> {
+    let mut disagreed = Vec::new();
+    for promotion in promotions {
+        let cells: Vec<&str> = promotion.before.iter().map(|(at, _)| at.as_str()).collect();
+        let mut forms = Vec::new();
+        for (state, held) in [("before", &promotion.before), ("after", &promotion.after)] {
+            let package = package_of_cells(held);
+            let answer = asked_r1c1(&package, &cells)?;
+            match &answer {
+                Ok(given) => {
+                    for (cell, form) in cells.iter().zip(given) {
+                        eprintln!(
+                            "{}, {state}: Clean, and Excel gives {cell} the form {form:?}",
+                            promotion.what
+                        );
+                    }
+                }
+                Err(verdict) => {
+                    eprintln!("{}, {state}: {verdict:?}", promotion.what);
+                    disagreed.push(format!(
+                        "{}, {state}: Excel did not open it clean, and said {verdict:?}",
+                        promotion.what
+                    ));
+                }
+            }
+            forms.push(answer.ok());
+        }
+        if let [Some(before), Some(after)] = &forms[..] {
+            for ((cell, was), now) in cells.iter().zip(before).zip(after) {
+                if *cell != promotion.old_master && was != now {
+                    disagreed.push(format!(
+                        "{}: Excel gave {cell} the form {was:?} before and {now:?} after",
+                        promotion.what
+                    ));
+                }
+            }
+        }
+    }
+    Some(disagreed)
+}
+
+/// PROTOTYPE for #156: after each promotion done by hand, Excel opens the
+/// package clean and reads every cell but the old master as it read it
+/// before, as Excel itself would leave them.
+#[test]
+#[ignore = "drives Excel"]
+fn excel_reads_every_cell_of_a_promoted_group_as_before() {
+    let Some(disagreed) = promotions_as_excel_reads_them(&promotions()) else {
+        return;
+    };
+    assert!(
+        disagreed.is_empty(),
+        "{} disagreement(s):\n{}",
+        disagreed.len(),
+        disagreed.join("\n")
+    );
+}
+
+/// PROTOTYPE for #156: what the oracle case above stands on, held without
+/// Excel. `cells --r1c1` reads every cell but the old master the same before
+/// and after each promotion, which says the hand-worked texts are right by
+/// xlsplice's own reading; and no package built for it carries a `docProps`
+/// part or a home directory, so none carries a name.
+#[test]
+fn every_promotion_done_by_hand_keeps_its_cells_forms_and_carries_no_identity() {
+    let filter = Filter {
+        formulas: true,
+        ..Filter::default()
+    };
+    let forms = |held: &[(String, String)]| -> HashMap<String, Option<String>> {
+        let package = package_of_cells(held);
+        for part in parts(&package) {
+            assert!(!part.path.starts_with("docProps/"), "{}", part.path);
+            let text = String::from_utf8_lossy(&part.bytes);
+            assert!(
+                !text.contains("/Users/") && !text.contains("\\Users\\"),
+                "{} names a home directory",
+                part.path
+            );
+        }
+        let sheets = [formula_cases::SHEET.to_owned()];
+        let out = under_json(verb::cells_in(
+            &package,
+            &sheets,
+            &filter,
+            true,
+            &Trace::Off,
+        ));
+        envelope(&out)["sheets"][0]["cells"]
+            .as_array()
+            .expect("the sheet's cells")
+            .iter()
+            .map(|cell| {
+                let at = cell["cell"].as_str().expect("a cell").to_owned();
+                (at, cell["formula"]["r1c1"].as_str().map(str::to_owned))
+            })
+            .collect()
+    };
+    let mut changed = Vec::new();
+    for promotion in promotions() {
+        let (before, after) = (forms(&promotion.before), forms(&promotion.after));
+        for (at, _) in &promotion.before {
+            if *at == promotion.old_master {
+                continue;
+            }
+            let (was, now) = (
+                before.get(at).cloned().flatten(),
+                after.get(at).cloned().flatten(),
+            );
+            if was != now || was.is_none() {
+                changed.push(format!("{}: {at} {was:?} then {now:?}", promotion.what));
+            }
+        }
+    }
+    assert!(changed.is_empty(), "{changed:#?}");
 }
 
 /// Every output of the byte-preservation cases, put in front of Excel: the

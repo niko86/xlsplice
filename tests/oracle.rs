@@ -1903,7 +1903,9 @@ fn excel_groups_every_formula_case_as_the_file_says() {
 /// master must have the same R1C1 form in both.
 struct Promotion {
     what: String,
-    old_master: String,
+    /// The cells the batch writes: the old master, and in (f) another
+    /// member a second operation names. Every other cell keeps its form.
+    written: Vec<String>,
     before: Vec<(String, String)>,
     after: Vec<(String, String)>,
 }
@@ -1923,7 +1925,7 @@ const SHARED_CHILD: &str = r#"<f t="shared" si="0"/><v>0</v>"#;
 /// What the write to the old master left in it.
 const WRITTEN_VALUE: &str = "<v>7</v>";
 
-/// The promotions #156 asks the oracle about: (a) to (d) by shape, and (e)
+/// The promotions #156 asks the oracle about: (a) to (d) and (f) by shape, and (e)
 /// one for each formula case a group can hold, which is each case whose text
 /// moved by hand two rows down and one column right is not refused. In (e)
 /// the master is the case's first formula cell X, its children X moved two
@@ -1939,7 +1941,7 @@ fn promotions() -> Vec<Promotion> {
     let mut all = vec![
         Promotion {
             what: "(a) a column fill, its master at the top-left".to_owned(),
-            old_master: "B1".to_owned(),
+            written: vec!["B1".to_owned()],
             before: cells(&[
                 ("B1", &shared_master("A1*2", "B1:B4")),
                 ("B2", child),
@@ -1956,7 +1958,7 @@ fn promotions() -> Vec<Promotion> {
         // B1's C1 is one column right; from A2 that is B2.
         Promotion {
             what: "(b) a master that is not the top-left of its range".to_owned(),
-            old_master: "B1".to_owned(),
+            written: vec!["B1".to_owned()],
             before: cells(&[
                 ("B1", &shared_master("C1*2", "A1:B3")),
                 ("A2", child),
@@ -1978,7 +1980,7 @@ fn promotions() -> Vec<Promotion> {
         // in the group.
         Promotion {
             what: "(c) a two-dimensional group, children left of the new master".to_owned(),
-            old_master: "A1".to_owned(),
+            written: vec!["A1".to_owned()],
             before: cells(&[
                 ("A1", &shared_master("C1+D$1", "A1:B3")),
                 ("B1", child),
@@ -1998,9 +2000,31 @@ fn promotions() -> Vec<Promotion> {
         },
         Promotion {
             what: "(d) a group of two, leaving a plain formula".to_owned(),
-            old_master: "B1".to_owned(),
+            written: vec!["B1".to_owned()],
             before: cells(&[("B1", &shared_master("A1*2", "B1:B2")), ("B2", child)]),
             after: cells(&[("B1", value), ("B2", "<f>A2*2</f><v>0</v>")]),
+        },
+        // #156's Q12: the member promoted is the first no operation of the
+        // batch names. A batch writing B1 and B2 promotes B3, two rows below
+        // the old master, so B1's A1 is A3 from B3.
+        Promotion {
+            what: "(f) the next member named by another operation, so the one after is promoted"
+                .to_owned(),
+            written: vec!["B1".to_owned(), "B2".to_owned()],
+            before: cells(&[
+                ("B1", &shared_master("A1*2", "B1:B5")),
+                ("B2", child),
+                ("B3", child),
+                ("B4", child),
+                ("B5", child),
+            ]),
+            after: cells(&[
+                ("B1", value),
+                ("B2", value),
+                ("B3", &shared_master("A3*2", "B3:B5")),
+                ("B4", child),
+                ("B5", child),
+            ]),
         },
     ];
     for case in formula_cases::read(PUBLISHED).expect("the published file is read") {
@@ -2019,7 +2043,7 @@ fn promotions() -> Vec<Promotion> {
         let (master, next, last) = (master.a1(), next.a1(), last.a1());
         all.push(Promotion {
             what: format!("(e) \"{}\"", case.name),
-            old_master: master.clone(),
+            written: vec![master.clone()],
             before: cells(&[
                 (&master, &shared_master(text, &format!("{master}:{last}"))),
                 (&next, child),
@@ -2068,7 +2092,7 @@ fn promotions_as_excel_reads_them(promotions: &[Promotion]) -> Option<Vec<String
         }
         if let [Some(before), Some(after)] = &forms[..] {
             for ((cell, was), now) in cells.iter().zip(before).zip(after) {
-                if *cell != promotion.old_master && was != now {
+                if !promotion.written.iter().any(|at| at == cell) && was != now {
                     disagreed.push(format!(
                         "{}: Excel gave {cell} the form {was:?} before and {now:?} after",
                         promotion.what
@@ -2141,7 +2165,7 @@ fn every_promotion_done_by_hand_keeps_its_cells_forms_and_carries_no_identity() 
     for promotion in promotions() {
         let (before, after) = (forms(&promotion.before), forms(&promotion.after));
         for (at, _) in &promotion.before {
-            if *at == promotion.old_master {
+            if promotion.written.contains(at) {
                 continue;
             }
             let (was, now) = (

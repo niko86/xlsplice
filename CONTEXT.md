@@ -148,13 +148,26 @@ _Avoid_: orphan string, dead string, stale string
 One formula filled across a range. Its _master_ carries the formula text and
 the range; each _child_ carries only the _group_ the two have in common, and
 takes its formula from the master. A master is never overwritten while a
-child is left, because that orphans the child: it goes only with its whole
-group, in a clear of a _range_ that is no _cut_. The _group_ is what puts a cell in a shared formula; the
+child is left without a _promotion_, because that orphans the child: else it
+goes only with its whole group, in a clear of a _range_ that is no _cut_. The _group_ is what puts a cell in a shared formula; the
 range is advisory, and covers cells that are in no group at all in templates
 Excel wrote (see `docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
 A formula written over a _range_ of more than one cell is stored as one, under
 a group one above the highest its sheet holds (ADR-0013).
 _Avoid_: filled formula, formula group
+
+**Member**:
+A cell of a _shared formula_: its master, or a child carrying its _group_.
+The group is what makes a member and nothing else, so a cell inside the
+master's range that carries no group, or another, is no member.
+_Avoid_: group cell, sibling
+
+**Promotion**:
+The first _member_ left, in part order, becoming its _shared formula_'s
+master when the master leaves the group, so that the members left keep the
+formula they had. It carries the old master's formula moved from the old
+master's cell to its own (ADR-0014).
+_Avoid_: split, unshare, detach, re-mastering
 
 **Cut**:
 A _range_ that takes a formula's master but not every cell the formula holds:

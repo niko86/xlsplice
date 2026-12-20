@@ -9,12 +9,15 @@
 //! shifts a reference (ADR-0013). Every member, master included, loses its
 //! cached value and any cell type that only described that value
 //! (ADR-0007), and its calc chain entry, as any formula xlsplice writes does.
-//! A cell of the range that carries no `si`, or another, is no member, and
-//! is left byte for byte: membership is the `si` and nothing else
+//! Between its tags a member keeps its formula element alone, as every
+//! formula write leaves a cell, and it loses `cm`, as every formula write
+//! does (#113). A cell of the range that carries no `si`, or another, is no
+//! member, and is left byte for byte: membership is the `si` and nothing else
 //! ([`crate::sweep::GroupText`]).
 //!
 //! The write reaches cells its target does not name, so the caller names
-//! them, and `group` must be the master's range exactly (ADR-0001). It is a
+//! them, and `group` must be the master's range exactly as the master spells
+//! it (ADR-0001). It is a
 //! sweep of that range: where the part is written in two passes, what it
 //! needs of the sheet is counted by the first, each group's members apart,
 //! since the group is known only once the master is read (ADR-0012); where
@@ -110,7 +113,7 @@ pub(super) fn written<R: Read + Seek>(
             "a formula's text was read as something else".to_owned(),
         ));
     };
-    let master = opened.read_part(&at.part, |xml| master_of(xml, &at, group, area, licensed))?;
+    let master = opened.read_part(&at.part, |xml| master_of(xml, &at, group, licensed))?;
     let (Some(area), Some(si)) = (area, master.group) else {
         return Err(Error::internal(
             "a master judged to carry the group named has no group or no range".to_owned(),
@@ -133,7 +136,8 @@ pub(super) fn written<R: Read + Seek>(
         return Err(Error::refused(format!(
             "shared group {si}, mastered at {} over {}, has a member outside that range, {}, \
              which a group write would leave holding its cached value, so xlsplice gives this \
-             group no new text.",
+             group no new text. Write that member with a set of its own, licensed to replace \
+             its formula, in a run before this one, and the group has none outside its range.",
             at.address,
             area.a1(),
             named(&at, *outside)
@@ -174,16 +178,11 @@ pub(super) fn written<R: Read + Seek>(
 }
 
 /// The formula of the master `at` names, in the part whose text is `xml`,
-/// judged: refused where the cell is no shared master, where `group`, read
-/// as `area`, is not the range it carries, where that range does not hold
-/// it, and where the operation is not licensed to replace a formula.
-fn master_of(
-    xml: &str,
-    at: &Resolution,
-    group: &str,
-    area: Option<Area>,
-    licensed: bool,
-) -> Result<Formula> {
+/// judged: refused where the cell is no shared master, where `group` is not
+/// the range it carries as it spells it, where it carries no group or that
+/// range does not hold it, and where the operation is not licensed to
+/// replace a formula.
+fn master_of(xml: &str, at: &Resolution, group: &str, licensed: bool) -> Result<Formula> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
     let formula = match sheet.locate(at.address.cell)? {
@@ -213,23 +212,25 @@ fn master_of(
         }
     };
     let carried = formula.range.as_deref().unwrap_or_default();
-    let range = Area::parse(carried).map(Area::top_left_first);
-    if range.is_none() || range != area {
+    if group != carried {
         return Err(Error::refused(format!(
             "cell {master} carries the formula shared across {carried}, and the group named \
-             is {group}. Name the group as the master carries it, \"group\": \"{carried}\", \
-             having read it with cells or formulas."
+             is {group}. Name the group exactly as the master carries it, \"group\": \
+             \"{carried}\", having read it with cells or formulas."
         )));
     }
-    if formula.group.is_none() || !range.is_some_and(|range| range.contains(master.cell)) {
+    let unsure = match (formula.group, Area::parse(carried)) {
+        (None, _) => Some("no group"),
+        (_, None) => Some("a range that is no range of cells"),
+        (_, Some(range)) if !range.contains(master.cell) => Some("a range that does not hold it"),
+        _ => None,
+    };
+    if let Some(unsure) = unsure {
         return Err(Error::refused(format!(
-            "cell {master} carries the formula shared across {carried} with {}, so xlsplice \
-             cannot tell which cells take their formula from it and gives the group no new \
-             text.",
-            match formula.group {
-                None => "no group".to_owned(),
-                Some(_) => "a range that does not hold it".to_owned(),
-            }
+            "cell {master} carries the formula shared across {carried} with {unsure}, so \
+             xlsplice cannot tell which cells take their formula from it and gives the group \
+             no new text. Write the master's cells one at a time instead, each with its \
+             references as they are in that cell."
         )));
     }
     if !licensed {
@@ -318,13 +319,7 @@ pub(super) fn refuse_a_range_reaching_in(
     let swept = |index: usize| -> Option<(&Resolution, Area, Option<Swept>)> {
         let at = land_at.get(index)?.as_ref()?;
         let area = (*areas.get(index)?)?;
-        let swept = match operations.get(index)? {
-            Operation::Set { group: Some(_), .. } => None,
-            Operation::Set { range: Some(_), .. } => Some(Swept::Formula),
-            Operation::Set { .. } => Some(Swept::Block),
-            _ => Some(Swept::Range),
-        };
-        Some((at, area, swept))
+        Some((at, area, Swept::by(operations.get(index)?)))
     };
     for later in 0..operations.len() {
         let Some((one, one_area, one_swept)) = swept(later) else {

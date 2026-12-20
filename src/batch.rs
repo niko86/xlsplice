@@ -262,6 +262,12 @@ impl Operation {
         }
     }
 
+    /// Whether the operation is a _group write_: a `set` naming the range a
+    /// shared master carries as its `group` ([`group_write`]).
+    fn is_a_group_write(&self) -> bool {
+        matches!(self, Operation::Set { group: Some(_), .. })
+    }
+
     /// Whether the operation says a formula in the cell it names may be
     /// replaced.
     fn replaces_a_formula(&self) -> bool {
@@ -397,7 +403,7 @@ impl Operation {
     ///
     /// `others` is what the batch's other operations name, which a group
     /// write asks of before it gives a member new text.
-    pub fn edits<R: Read + Seek>(
+    pub(crate) fn edits<R: Read + Seek>(
         &self,
         at: Option<Resolution>,
         area: Option<Area>,
@@ -1200,7 +1206,7 @@ impl<R: Read + Seek> Opened<R> {
         // A group write empties no cell: one of its range that is no member
         // keeps what it refers to, and a member loses only its cached value,
         // which a formula never stores as a shared string (ECMA-376 Part 1,
-        // 18.18.11: a formula's string result is `str`). So its range is
+        // 18.18.11: a formula's cached text is stored as `str`). So its range is
         // read as the part stores it.
         let emptied = ranges
             .iter()
@@ -1597,7 +1603,7 @@ fn decided<R: Read + Seek>(
 /// reaches are known only once its range is read. What ADR-0004's refusals
 /// hold operations up against each other by, and what a group write asks of
 /// the rest of the batch (ADR-0014).
-pub struct Named {
+pub(crate) struct Named {
     /// For each operation, in batch order, the part it names cells of and the
     /// range they make, or `None` for one naming no cell.
     spans: Vec<Option<(String, Area)>>,
@@ -1617,10 +1623,7 @@ impl Named {
             .zip(areas)
             .map(|((operation, at), area)| {
                 let at = at.as_ref()?;
-                let area = match operation {
-                    Operation::Set { group: Some(_), .. } => None,
-                    _ => *area,
-                };
+                let area = area.filter(|_| !operation.is_a_group_write());
                 Some((
                     at.part.clone(),
                     area.unwrap_or_else(|| Area::from(at.address.cell)),
@@ -1643,7 +1646,7 @@ impl Named {
 /// What the operations of a batch other than one name: the one is at
 /// `index`, and every other is asked about.
 #[derive(Clone, Copy)]
-pub struct Others<'a> {
+pub(crate) struct Others<'a> {
     named: &'a Named,
     index: usize,
 }

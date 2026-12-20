@@ -153,7 +153,7 @@ written and \"formulas\" replaced, as a range clear's does. Only a formula is
 written over a range.
 
 A `set` of type \"formula\" at a shared formula's master takes \"group\", the
-range the master carries exactly as `cells` reports it, with
+range the master carries exactly as `cells` or `formulas` report it, with
 \"replace_formula\": true, to give its whole group new text and keep the group:
 the master's text becomes the value, every child keeps its formula, and every
 member loses its cached value and its calc chain entry. A cell of the range

@@ -421,19 +421,27 @@ fn a_group_named_at_a_cell_that_is_no_master_is_refused() {
 }
 
 /// `group` must be the range the master carries, exactly, so the caller has
-/// named every cell the write reaches; the refusal gives the master's range.
+/// named every cell the write reaches, spelled as the master spells it, `$`,
+/// case and corner order included; the refusal gives the master's range.
 #[test]
 fn a_group_other_than_the_range_the_master_carries_is_refused_giving_it() {
     let package = copy_of("other-range", "feature.xlsx");
-    for group in ["E2:E4", "E2:E6", "Inputs!E2:E5"] {
+    for group in [
+        "E2:E4",
+        "E2:E6",
+        "Inputs!E2:E5",
+        "$E$2:$E$5",
+        "e2:e5",
+        "E5:E2",
+    ] {
         let (exit, message) = refused(&package, &[group_write("Inputs!E2", group, "A2*3")]);
 
         assert_eq!(exit, 4, "{group}: {message}");
         assert!(
             message.ends_with(&format!(
                 "cell Inputs!E2 carries the formula shared across E2:E5, and the group named \
-                 is {group}. Name the group as the master carries it, \"group\": \"E2:E5\", \
-                 having read it with cells or formulas."
+                 is {group}. Name the group exactly as the master carries it, \"group\": \
+                 \"E2:E5\", having read it with cells or formulas."
             )),
             "{group}: {message}"
         );
@@ -506,8 +514,61 @@ fn a_group_with_a_member_outside_its_range_is_refused_naming_it() {
         message.ends_with(
             "shared group 0, mastered at Inputs!E2 over E2:E5, has a member outside that \
              range, Inputs!G3, which a group write would leave holding its cached value, so \
-             xlsplice gives this group no new text."
+             xlsplice gives this group no new text. Write that member with a set of its own, \
+             licensed to replace its formula, in a run before this one, and the group has none \
+             outside its range."
         ),
         "{message}"
+    );
+}
+
+/// A cell of the range carrying another group is no member, so it keeps its
+/// formula, its cached value and its calc chain entry: here E4 is a child of
+/// group 1, mastered at G4 outside the range, and the write to group 0 leaves
+/// both as they were.
+#[test]
+fn a_member_of_another_group_inside_the_range_is_left_as_it_was() {
+    let package = built("other-group", |workspace| {
+        workspace.feature_edited(
+            "other-group.xlsx",
+            &[
+                (
+                    SHEET1,
+                    r#"<c r="E4"><f t="shared" si="0"/><v>8</v></c>"#,
+                    r#"<c r="E4"><f t="shared" si="1"/><v>8</v></c><c r="G4"><f t="shared" ref="E4:G4" si="1">C4*2</f><v>0</v></c>"#,
+                ),
+                (
+                    CALC_CHAIN,
+                    r#"<c r="D1" i="1"/>"#,
+                    r#"<c r="D1" i="1"/><c r="G4" i="1"/>"#,
+                ),
+            ],
+        )
+    });
+    let before = part_text(&package, SHEET1);
+
+    let (two_passes, tree) = by_both_paths(&package, &[group_write("Inputs!E2", "E2:E5", "A2*3")]);
+
+    assert_same_parts(&two_passes, &tree);
+    let expected = before
+        .replace(
+            r#"<c r="E2"><f t="shared" ref="E2:E5" si="0">A2*2</f><v>4</v></c>"#,
+            r#"<c r="E2"><f t="shared" ref="E2:E5" si="0">A2*3</f></c>"#,
+        )
+        .replace(
+            r#"<c r="E3"><f t="shared" si="0"/><v>6</v></c>"#,
+            r#"<c r="E3"><f t="shared" si="0"/></c>"#,
+        )
+        .replace(
+            r#"<c r="E5"><f t="shared" si="0"/><v>10</v></c>"#,
+            r#"<c r="E5"><f t="shared" si="0"/></c>"#,
+        );
+    assert_eq!(part_text(&two_passes, SHEET1), expected);
+    assert_eq!(
+        part_text(&two_passes, CALC_CHAIN),
+        part_text(&package, CALC_CHAIN).replace(
+            r#"<c r="E2" i="1" l="1"/><c r="E3" i="1"/><c r="E4" i="1"/><c r="E5" i="1"/>"#,
+            r#"<c r="E4" i="1"/>"#
+        )
     );
 }

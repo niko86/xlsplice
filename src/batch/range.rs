@@ -237,6 +237,19 @@ pub(super) enum Swept {
 }
 
 impl Swept {
+    /// What sweeping `operation` is, where it sweeps the range it covers:
+    /// `None` for a group write, whose range is swept by the rules of
+    /// [`super::group_write`], and for an operation naming no range, whose
+    /// range [`Operation::area`] gives as none.
+    pub(super) fn by(operation: &Operation) -> Option<Self> {
+        match operation {
+            _ if operation.is_a_group_write() => None,
+            Operation::Set { range: Some(_), .. } => Some(Swept::Formula),
+            Operation::Set { .. } => Some(Swept::Block),
+            _ => Some(Swept::Range),
+        }
+    }
+
     /// What a refusal calls the cells it covers.
     pub(super) fn noun(self) -> &'static str {
         match self {
@@ -436,18 +449,12 @@ pub(super) fn refuse_a_cell_inside_a_range(
         .zip(land_at)
         .zip(areas)
         .map(|((operation, at), area)| {
-            let swept = match operation {
-                // A group write reaches the members of its group alone, which
-                // are known only once its range is read, and refuses another
-                // operation naming one there (see [`super::group_write`]); a
-                // cell of the range that is no member is free to the rest. So
-                // it is held here to its master alone.
-                Operation::Set { group: Some(_), .. } => None,
-                Operation::Set { range: Some(_), .. } => Some(Swept::Formula),
-                Operation::Set { .. } => Some(Swept::Block),
-                _ => Some(Swept::Range),
-            };
-            at.as_ref().map(|at| (at, area.zip(swept)))
+            // A group write reaches the members of its group alone, which
+            // are known only once its range is read, and refuses another
+            // operation naming one there (see [`super::group_write`]); a cell
+            // of the range that is no member is free to a single cell's write.
+            // So it is held here to its master alone.
+            at.as_ref().map(|at| (at, area.zip(Swept::by(operation))))
         })
         .collect();
     for (later, one) in spans.iter().enumerate() {

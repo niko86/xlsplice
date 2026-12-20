@@ -225,6 +225,22 @@ refused. A cell or row the sheet does not hold is put in. The report gives the
 range where a cell would go and counts `cells` written and `formulas`
 replaced, as a range clear's does. Values over a range are a block's to write.
 
+A batch `set` of type `formula` at a shared formula's master gives its whole
+group new text and keeps the group: name the master as `"target"`, the range
+it carries as `"group"`, exactly as `cells` or `formulas` report it, and pass
+`"replace_formula": true`. The master's formula text becomes the text given,
+its group and range stay, and every child keeps its formula, so Excel moves the
+new text to each child's place, as it does for any shared formula. Every
+member, the cells carrying the group, loses its cached value and its calc
+chain entry. A cell inside the range that carries no group, or another, is
+left as it is, and another operation may write or clear it with a cell of its
+own. Refused: `group` on a cell that is no master, a `group` other than the
+master's range, `group` with `range`, a group with a member outside its range,
+another operation naming a member, and a range clear, block or formula over a
+range reaching into the group's range at all. The report gives the group's
+range and counts `cells` and `formulas` as the members changed, master
+included. Without `group`, a write to a master is refused as before.
+
 `clear` also takes a range by address, `Sheet!B2:D9`: the clear of every cell
 in it. A cell the sheet does not hold is not put in, and no row is put in or
 taken out. Without `--replace-formula` a range holding any formula is refused

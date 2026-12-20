@@ -660,13 +660,19 @@ impl Visit for Keeping<'_> {
                             Ok((
                                 *at,
                                 within(bytes, range.start, cell)?,
-                                written(&self.rows[*which], *at)?,
+                                self.keep.ranges[*which]
+                                    .1
+                                    .written(&self.rows[*which], *at)?,
                             ))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let ruled = sweep::ruled_row(&self.root, &cells)?;
                     for ((range, at, _), (ruled, _)) in self.swept.iter().zip(ruled) {
-                        self.censuses[*range].held(*at, &ruled);
+                        let census = &mut self.censuses[*range];
+                        match self.keep.ranges[*range].1 {
+                            Rule::Group(_) => census.member_held(*at, &ruled),
+                            _ => census.held(*at, &ruled),
+                        }
                     }
                 }
                 if self.keeping {
@@ -706,15 +712,6 @@ impl Keeping<'_> {
 fn spans(area: Area, row: u32) -> bool {
     let area = area.top_left_first();
     (area.anchor().row()..=area.far_corner().row()).contains(&row)
-}
-
-/// What a sweep puts into `cell`: nothing for a range clear, and for a block
-/// the field its file's row, read on to the cell's row, holds there.
-fn written(rows: &Option<Rows>, cell: Cell) -> Result<worksheet::Written> {
-    match rows {
-        None => Ok(worksheet::Written::Nothing),
-        Some(rows) => rows.written(cell),
-    }
 }
 
 /// The start tag of the part's root element, as text.
@@ -968,7 +965,7 @@ impl Sweeper<'_, '_, '_> {
                 Ok((
                     *at,
                     pending.text(cell).map_err(io)?.to_owned(),
-                    written(&self.rows[*which], *at)?,
+                    self.ranges[*which].rule.written(&self.rows[*which], *at)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1009,7 +1006,11 @@ impl Sweeper<'_, '_, '_> {
             .map(|(which, at, cell)| {
                 let start = usize::try_from(cell.start - range.start)
                     .map_err(|err| Error::internal(err.to_string()))?;
-                Ok((*at, start, written(&self.rows[*which], *at)?))
+                Ok((
+                    *at,
+                    start,
+                    self.ranges[*which].rule.written(&self.rows[*which], *at)?,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         let putting: Vec<(Cell, Option<u32>, worksheet::Written)> = missing

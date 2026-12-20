@@ -437,11 +437,17 @@ pub(super) fn refuse_a_cell_inside_a_range(
         .zip(areas)
         .map(|((operation, at), area)| {
             let swept = match operation {
-                Operation::Set { range: Some(_), .. } => Swept::Formula,
-                Operation::Set { .. } => Swept::Block,
-                _ => Swept::Range,
+                // A group write reaches the members of its group alone, which
+                // are known only once its range is read, and refuses another
+                // operation naming one there (see [`super::group_write`]); a
+                // cell of the range that is no member is free to the rest. So
+                // it is held here to its master alone.
+                Operation::Set { group: Some(_), .. } => None,
+                Operation::Set { range: Some(_), .. } => Some(Swept::Formula),
+                Operation::Set { .. } => Some(Swept::Block),
+                _ => Some(Swept::Range),
             };
-            at.as_ref().map(|at| (at, area.map(|area| (area, swept))))
+            at.as_ref().map(|at| (at, area.zip(swept)))
         })
         .collect();
     for (later, one) in spans.iter().enumerate() {

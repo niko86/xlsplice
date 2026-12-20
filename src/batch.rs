@@ -95,6 +95,7 @@ pub use range::Cleared;
 
 mod block;
 mod formula_over;
+mod group_write;
 mod range;
 
 /// One thing to do to a package.
@@ -118,6 +119,14 @@ pub enum Operation {
         /// written over a range, as one shared formula ([`formula_over`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range: Option<String>,
+        /// The range the shared formula mastered at the target carries, as
+        /// its `ref` spells it, `E2:E5`: given, a formula at the master is
+        /// a _group write_, giving every member of its group the new text
+        /// and keeping the group ([`group_write`]). The caller names the
+        /// range because the write reaches cells the target does not
+        /// (ADR-0001).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
         /// What the value is to become in the cell.
         #[serde(rename = "type")]
         write_type: WriteType,
@@ -133,7 +142,7 @@ pub enum Operation {
         /// Without it a cell holding one is refused, so that a mis-addressed
         /// write cannot silently destroy it; a shared formula's master is
         /// refused even with it, because overwriting one orphans its
-        /// children.
+        /// children, unless `group` makes the write a group write.
         #[serde(default)]
         replace_formula: bool,
     },
@@ -316,11 +325,15 @@ impl Operation {
             Operation::Set {
                 target,
                 range,
+                group,
                 write_type,
                 value,
                 csv,
                 ..
             } => {
+                if group.is_some() {
+                    group_write::asked(*write_type, range)?;
+                }
                 block::asked_once(*write_type, value, csv)?;
                 formula_over::resolved(opened, *write_type, target, range).map(Some)
             }
@@ -332,8 +345,10 @@ impl Operation {
         }
     }
 
-    /// The range this operation covers, where it is a range clear or a
-    /// block, worked out before any part is read; `None` for any other.
+    /// The range this operation covers, where it is a range clear, a block
+    /// or a formula written over a range, worked out before any part is
+    /// read; for a group write, the range it names as its group, where that
+    /// is one; `None` for any other.
     ///
     /// `at` is what the operation answered to [`Operation::at`]. A block's
     /// range is as wide as its file's widest row and as tall as its rows, so
@@ -351,6 +366,12 @@ impl Operation {
                 },
                 _,
             ) => range::parsed(range).map(|(_, area)| Some(area)),
+            (
+                Operation::Set {
+                    group: Some(group), ..
+                },
+                _,
+            ) => Ok(group_write::area(group)),
             (
                 Operation::Set {
                     csv: Some(csv),
@@ -373,14 +394,24 @@ impl Operation {
     ///
     /// `area` is the range a range clear or a block covers, as the batch
     /// worked it out before any part was read, and `None` for any other.
+    ///
+    /// `others` is what the batch's other operations name, which a group
+    /// write asks of before it gives a member new text.
     pub fn edits<R: Read + Seek>(
         &self,
         at: Option<Resolution>,
         area: Option<Area>,
+        others: Others,
         opened: &mut Opened<R>,
     ) -> Result<Asked> {
         match self {
             Operation::Calc { full_calc_on_load } => calculated(*full_calc_on_load, opened),
+            Operation::Set {
+                group: Some(group),
+                value: Some(text),
+                replace_formula,
+                ..
+            } => group_write::written(text, group, at, area, *replace_formula, others, opened),
             Operation::Set {
                 range: Some(_),
                 value: Some(text),
@@ -926,6 +957,23 @@ impl<R: Read + Seek> Opened<R> {
                 continue;
             };
             match (operation, area) {
+                // The master's row is kept, so that the write reads what the
+                // master carries, and its group's range swept.
+                (
+                    Operation::Set {
+                        group: Some(_),
+                        value: Some(text),
+                        ..
+                    },
+                    area,
+                ) => {
+                    keep.cell(at.address.cell.row());
+                    if let (Some(area), Some(rule)) =
+                        (area, group_write::counted_as(&at.address, text))
+                    {
+                        keep.range(*area, rule);
+                    }
+                }
                 (Operation::Clear { .. }, Some(area)) => keep.range(*area, Rule::Clear),
                 (
                     Operation::Set {
@@ -1149,7 +1197,17 @@ impl<R: Read + Seek> Opened<R> {
         reading: V,
     ) -> Result<V::Out> {
         let ranges = Sweep::ranges(sweeps)?;
-        let mut reading = Emptying::new(reading, ranges.iter().map(|cells| cells.area).collect());
+        // A group write empties no cell: one of its range that is no member
+        // keeps what it refers to, and a member loses only its cached value,
+        // which a formula never stores as a shared string (ECMA-376 Part 1,
+        // 18.18.11: a formula's string result is `str`). So its range is
+        // read as the part stores it.
+        let emptied = ranges
+            .iter()
+            .filter(|cells| !matches!(cells.rule, Rule::Group(_)))
+            .map(|cells| cells.area)
+            .collect();
+        let mut reading = Emptying::new(reading, emptied);
         let planned = match self.skeleton(part) {
             Some(skeleton) => skeleton.planned(splices)?,
             None => {
@@ -1500,7 +1558,9 @@ fn decided<R: Read + Seek>(
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
+    let named = Named::of(&batch.operations, &land_at, &areas);
     range::refuse_a_cell_inside_a_range(&batch.operations, &land_at, &areas)?;
+    group_write::refuse_a_range_reaching_in(&batch.operations, &land_at, &areas)?;
     refuse_a_repeated_cell(&land_at)?;
     refuse_a_repeated_property(&batch.operations)?;
     if write_path == WritePath::TwoPasses {
@@ -1516,14 +1576,89 @@ fn decided<R: Read + Seek>(
         .zip(land_at.into_iter().zip(areas))
         .enumerate()
         .map(|(index, (operation, (at, area)))| {
+            let others = Others {
+                named: &named,
+                index,
+            };
             operation
-                .edits(at, area, opened)
+                .edits(at, area, others, opened)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
 
     let applied = apply(opened, &batch.operations, &asked)?;
     Ok((reports(&batch.operations, &asked, &applied), applied))
+}
+
+/// The cells each operation of a batch names, by its target or its range,
+/// worked out before any part is read: the cell a single write or clear
+/// names, the range a range clear, a block or a formula written over a range
+/// covers, and for a group write its master alone, since the members it
+/// reaches are known only once its range is read. What ADR-0004's refusals
+/// hold operations up against each other by, and what a group write asks of
+/// the rest of the batch (ADR-0014).
+pub struct Named {
+    /// For each operation, in batch order, the part it names cells of and the
+    /// range they make, or `None` for one naming no cell.
+    spans: Vec<Option<(String, Area)>>,
+}
+
+impl Named {
+    /// What `operations` name, where `land_at` is what each answered to
+    /// [`Operation::at`] and `areas` to [`Operation::area`].
+    fn of(
+        operations: &[Operation],
+        land_at: &[Option<Resolution>],
+        areas: &[Option<Area>],
+    ) -> Self {
+        let spans = operations
+            .iter()
+            .zip(land_at)
+            .zip(areas)
+            .map(|((operation, at), area)| {
+                let at = at.as_ref()?;
+                let area = match operation {
+                    Operation::Set { group: Some(_), .. } => None,
+                    _ => *area,
+                };
+                Some((
+                    at.part.clone(),
+                    area.unwrap_or_else(|| Area::from(at.address.cell)),
+                ))
+            })
+            .collect();
+        Named { spans }
+    }
+
+    /// The operation at `index`'s part and range, or `None` where it names
+    /// no cell.
+    fn span(&self, index: usize) -> Option<(&str, Area)> {
+        self.spans
+            .get(index)?
+            .as_ref()
+            .map(|(part, area)| (part.as_str(), *area))
+    }
+}
+
+/// What the operations of a batch other than one name: the one is at
+/// `index`, and every other is asked about.
+#[derive(Clone, Copy)]
+pub struct Others<'a> {
+    named: &'a Named,
+    index: usize,
+}
+
+impl Others<'_> {
+    /// Each other operation naming cells of `part`, in batch order, with the
+    /// range of them it names.
+    fn naming<'p>(&'p self, part: &'p str) -> impl Iterator<Item = (usize, Area)> + 'p {
+        (0..self.named.spans.len())
+            .filter(|index| *index != self.index)
+            .filter_map(move |index| {
+                let (named, area) = self.named.span(index)?;
+                (named == part).then_some((index, area))
+            })
+    }
 }
 
 /// Refuse a batch that names one cell twice.
@@ -2177,6 +2312,7 @@ mod tests {
         let operation = Operation::Set {
             target: Some("Inputs!A1".to_owned()),
             range: None,
+            group: None,
             write_type: WriteType::Number,
             value: Some("hello".to_owned()),
             csv: None,
@@ -2204,6 +2340,7 @@ mod tests {
         Operation::Set {
             target: Some(target.to_owned()),
             range: None,
+            group: None,
             write_type,
             value: Some(value.to_owned()),
             csv: None,
@@ -2224,6 +2361,7 @@ mod tests {
                 Operation::Set {
                     target: Some("Total".to_owned()),
                     range: None,
+                    group: None,
                     write_type: WriteType::Text,
                     value: Some(" kept ".to_owned()),
                     csv: None,
@@ -2481,6 +2619,15 @@ mod tests {
         Opened::of(crate::package::container_of(&all)).expect("the parts make a package")
     }
 
+    /// A batch whose other operations name no cell.
+    const NONE_NAMED: Named = Named { spans: Vec::new() };
+
+    /// What the other operations of a batch name, for an operation asked on
+    /// its own.
+    fn alone(named: &Named) -> Others<'_> {
+        Others { named, index: 0 }
+    }
+
     /// Naming the part a failure came from belongs to [`Opened::read_part`],
     /// which is how everything on the write path reaches a part's bytes. What
     /// a part module raises is about the part's own contents and cannot say
@@ -2494,7 +2641,7 @@ mod tests {
         let at = operation.at(&opened).expect("the target resolves");
 
         let err = operation
-            .edits(at, None, &mut opened)
+            .edits(at, None, alone(&NONE_NAMED), &mut opened)
             .expect_err("that worksheet part is not valid XML");
 
         assert_eq!(err.code(), ErrorCode::Unreadable);
@@ -2768,6 +2915,7 @@ mod tests {
         let write = |target: &str| Operation::Set {
             target: Some(target.to_owned()),
             range: None,
+            group: None,
             write_type: WriteType::Number,
             value: Some("7".to_owned()),
             csv: None,
@@ -2782,10 +2930,10 @@ mod tests {
 
         let opening = opened.reads();
         let (at_one, at_two) = (at(&one), at(&two));
-        one.edits(at_one, None, &mut opened)
+        one.edits(at_one, None, alone(&NONE_NAMED), &mut opened)
             .expect("A4 must be writable");
         let after_one = opened.reads();
-        two.edits(at_two, None, &mut opened)
+        two.edits(at_two, None, alone(&NONE_NAMED), &mut opened)
             .expect("B4 must be writable");
 
         assert_eq!(
@@ -2866,6 +3014,7 @@ mod tests {
         let batch = Batch::of(Operation::Set {
             target: Some(target.to_owned()),
             range: None,
+            group: None,
             write_type: WriteType::Auto,
             value: None,
             csv: Some(path.clone()),

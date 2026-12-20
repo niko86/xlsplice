@@ -345,6 +345,7 @@ fn replacing_block(dir: &Path, target: &str, text: &str) -> Operation {
     op::replacing(Operation::Set {
         target: Some(target.to_owned()),
         range: None,
+        group: None,
         write_type: WriteType::Number,
         value: None,
         csv: Some(csv),

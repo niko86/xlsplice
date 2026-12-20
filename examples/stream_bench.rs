@@ -396,6 +396,7 @@ fn write(path: &Path, bytes: u64, rows: u32) -> xlsplice::Result<()> {
         &Batch::of(Operation::Set {
             target: Some(target.clone()),
             range: None,
+            group: None,
             write_type: WriteType::Number,
             value: Some("7".to_owned()),
             csv: None,

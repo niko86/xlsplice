@@ -1142,6 +1142,7 @@ fn a_block_replacing_a_whole_shared_group_opens_clean() {
         &Batch::of(xlsplice::batch::Operation::Set {
             target: Some("Inputs!E2".to_owned()),
             range: None,
+            group: None,
             write_type: WriteType::Number,
             value: None,
             csv: Some(values),

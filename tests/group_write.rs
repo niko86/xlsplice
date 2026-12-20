@@ -426,6 +426,7 @@ fn a_string_the_hole_refers_to_is_not_blanked() {
                     r#"count="1" uniqueCount="1"><si><t>any text</t></si>"#,
                     r#"count="2" uniqueCount="2"><si><t>any text</t></si><si><t>hole</t></si>"#,
                 ),
+                (CALC_CHAIN, r#"<c r="E4" i="1"/>"#, ""),
             ],
         )
     });

@@ -244,7 +244,12 @@ impl Workspace {
     ///
     /// For the shapes of formula no fixture holds, built on a package Excel
     /// saved rather than from nothing, so that what a test asserts of them is
-    /// asserted of everything else exactly as Excel wrote it.
+    /// asserted of everything else exactly as Excel wrote it. So the edits
+    /// must leave a shape Excel writes, and one that leaves the calc chain
+    /// naming a cell of Inputs with no formula panics: Excel keeps no entry
+    /// for a value, and asked to repair a package holding one before any
+    /// write (#155's oracle run, Excel for Mac 16.118, 2026-12-20). Take the
+    /// entry out in the same edits.
     pub fn feature_edited(&self, name: &str, edits: &[(&str, &str, &str)]) -> PathBuf {
         let base = fixture("feature.xlsx");
         let mut texts: Vec<(&str, String)> = Vec::new();
@@ -271,6 +276,13 @@ impl Workspace {
             );
             *text = text.replacen(from, to, 1);
         }
+        let edited = |part: &str| {
+            texts.iter().find(|(held, _)| *held == part).map_or_else(
+                || super::container::part_text(&base, part),
+                |(_, text)| text.clone(),
+            )
+        };
+        assert_chain_names_formulas(name, &edited(CALC_CHAIN), &edited(SHEET1));
         let mut like = self.like(name, &base);
         for (part, text) in &texts {
             like = like.with_part(part, text);
@@ -444,6 +456,33 @@ impl Like<'_> {
             .map(|(part, bytes)| (part.as_str(), bytes.as_slice()))
             .collect();
         self.workspace.container(&self.name, &parts)
+    }
+}
+
+/// Panic where the calc chain `chain` names a cell of the first sheet, whose
+/// part's text is `sheet`, that holds no formula: the package `name` would
+/// be one Excel repairs, not one it writes (see [`Workspace::feature_edited`]).
+/// The first sheet is the one the workbook numbers 1, as in the feature
+/// fixture; an entry naming no sheet is on the sheet the entry before it
+/// named.
+fn assert_chain_names_formulas(name: &str, chain: &str, sheet: &str) {
+    let chain = roxmltree::Document::parse(chain).expect("the calc chain must be XML");
+    let sheet = roxmltree::Document::parse(sheet).expect("the worksheet part must be XML");
+    let formulas: Vec<&str> = sheet
+        .descendants()
+        .filter(|node| node.has_tag_name("c"))
+        .filter(|cell| cell.children().any(|child| child.has_tag_name("f")))
+        .filter_map(|cell| cell.attribute("r"))
+        .collect();
+    let mut on = "1";
+    for entry in chain.descendants().filter(|node| node.has_tag_name("c")) {
+        on = entry.attribute("i").unwrap_or(on);
+        let at = entry.attribute("r").unwrap_or_default();
+        assert!(
+            on != "1" || formulas.contains(&at),
+            "{name}: the calc chain names Inputs!{at}, which the edits leave holding no formula; \
+             Excel repairs such a package, so take the entry out in the same edits"
+        );
     }
 }
 

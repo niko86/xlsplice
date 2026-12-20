@@ -951,7 +951,7 @@ impl<R: Read + Seek> Opened<R> {
         operations: &[Operation],
         land_at: &[Option<Resolution>],
         areas: &[Option<Area>],
-    ) {
+    ) -> Result<()> {
         self.two_passes = true;
         let dates = self.dates();
         for ((operation, at), area) in operations.iter().zip(land_at).zip(areas) {
@@ -963,7 +963,7 @@ impl<R: Read + Seek> Opened<R> {
             else {
                 continue;
             };
-            match (operation, area) {
+            let planned = match (operation, area) {
                 // The master's row is kept, so that the write reads what the
                 // master carries, and its group's range swept.
                 (
@@ -975,10 +975,9 @@ impl<R: Read + Seek> Opened<R> {
                     area,
                 ) => {
                     keep.cell(at.address.cell.row());
-                    if let (Some(area), Some(rule)) =
-                        (area, group_write::counted_as(&at.address, text))
-                    {
-                        keep.range(*area, rule);
+                    match (area, group_write::counted_as(&at.address, text)) {
+                        (Some(area), Some(rule)) => keep.range(*area, rule),
+                        _ => Ok(()),
                     }
                 }
                 (Operation::Clear { .. }, Some(area)) => keep.range(*area, Rule::Clear),
@@ -998,9 +997,14 @@ impl<R: Read + Seek> Opened<R> {
                     },
                     Some(area),
                 ) => keep.range(*area, formula_over::counted_as(text, *area)),
-                _ => keep.cell(at.address.cell.row()),
-            }
+                _ => {
+                    keep.cell(at.address.cell.row());
+                    Ok(())
+                }
+            };
+            planned?;
         }
+        Ok(())
     }
 
     /// The skeleton of `part`, where the batch writes into it and the walker
@@ -1217,14 +1221,9 @@ impl<R: Read + Seek> Opened<R> {
         reading: V,
     ) -> Result<V::Out> {
         let ranges = Sweep::ranges(sweeps)?;
-        // A group write empties no cell: one of its range that is no member
-        // keeps what it refers to, and a member loses only its cached value,
-        // which a formula never stores as a shared string (ECMA-376 Part 1,
-        // 18.18.11: a formula's cached text is stored as `str`). So its range is
-        // read as the part stores it.
         let emptied = ranges
             .iter()
-            .filter(|cells| !matches!(cells.rule, Rule::Group(_)))
+            .filter(|cells| cells.rule.leaves_no_shared_string())
             .map(|cells| cells.area)
             .collect();
         let mut reading = Emptying::new(reading, emptied);
@@ -1584,7 +1583,7 @@ fn decided<R: Read + Seek>(
     refuse_a_repeated_cell(&land_at)?;
     refuse_a_repeated_property(&batch.operations)?;
     if write_path == WritePath::TwoPasses {
-        opened.plan(&batch.operations, &land_at, &areas);
+        opened.plan(&batch.operations, &land_at, &areas)?;
     }
 
     // Every operation is then asked what it wants before anything is done to

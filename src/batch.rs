@@ -87,7 +87,7 @@ use crate::walk::{self, Reading, Walked};
 use crate::wanted::{Applied, Settlement, Wanted};
 use crate::workbook::{DateSystem, SheetKind, Workbook};
 use crate::worksheet::{
-    self, FormulaRole, Located, NewCell, Worksheet, Written, formula_of, value_splices,
+    self, FormulaRole, Located, Members, NewCell, Worksheet, Written, formula_of, value_splices,
 };
 
 pub use block::Block;
@@ -141,8 +141,9 @@ pub enum Operation {
         /// Whether the caller says a formula in the cell may be replaced.
         /// Without it a cell holding one is refused, so that a mis-addressed
         /// write cannot silently destroy it; a shared formula's master is
-        /// refused even with it, because overwriting one orphans its
-        /// children, unless `group` makes the write a group write.
+        /// refused even with it while another cell carries its group,
+        /// because overwriting one orphans its children, unless `group`
+        /// makes the write a group write.
         #[serde(default)]
         replace_formula: bool,
     },
@@ -504,8 +505,9 @@ impl Operation {
             Some(at) => {
                 let written = self.written(opened.dates(), &at.address)?;
                 let licensed = self.replaces_a_formula();
-                let wrote =
-                    opened.read_part(&at.part, |xml| splices_of(xml, &at, &written, licensed))?;
+                let wrote = opened.read_sheet(&at.part, |xml, members| {
+                    splices_of(xml, members, &at, &written, licensed)
+                })?;
                 let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
                 if wrote.replaced {
                     let taken = Taken::Cell(at.address.cell);
@@ -1116,11 +1118,24 @@ impl<R: Read + Seek> Opened<R> {
     /// envelope, read as a part of their own. Where the walker hands the
     /// part back, it is the whole part.
     pub fn read_part<T>(&mut self, path: &str, of: impl FnOnce(&str) -> Result<T>) -> Result<T> {
-        let text = match self.skeleton_of(path) {
-            Some(skeleton) => skeleton.text(),
-            None => self.package.read_part_text(path)?,
+        self.read_sheet(path, |text, _| of(text))
+    }
+
+    /// Read the part at `path` as [`Opened::read_part`] does, and hand `of`
+    /// its text and which shared groups more than one cell of the whole part
+    /// carries. Where the text is a skeleton, that is what the first pass
+    /// counted, since a skeleton leaves rows out and its text cannot say.
+    /// Where the text is the whole part, it is `None`, and the text can.
+    pub(crate) fn read_sheet<T>(
+        &mut self,
+        path: &str,
+        of: impl FnOnce(&str, Option<&Members>) -> Result<T>,
+    ) -> Result<T> {
+        let (text, members) = match self.skeleton_of(path) {
+            Some(skeleton) => (skeleton.text(), Some(skeleton.members())),
+            None => (self.package.read_part_text(path)?, None),
         };
-        of(text).map_err(|err| err.within(path))
+        of(text, members).map_err(|err| err.within(path))
     }
 
     /// Whether the package holds a part at `part`.
@@ -1957,11 +1972,20 @@ fn put_the_insertions_in<R: Read + Seek>(
 /// There is nothing to replace in a cell that was not there, so a formula
 /// never is.
 ///
+/// `members` is which shared groups more than one cell of the part carries,
+/// where `xml` is a skeleton and cannot say; see [`Opened::read_sheet`].
+///
 /// `licensed` is whether the operation said a formula may be replaced. A
 /// formula that is replaced goes with the value that replaces it, because
 /// what goes between the cell's tags is written whole, and its calc chain
 /// entry goes with it, which is what the second half of the answer is for.
-fn splices_of(xml: &str, at: &Resolution, written: &Written, licensed: bool) -> Result<Wrote> {
+fn splices_of(
+    xml: &str,
+    members: Option<&Members>,
+    at: &Resolution,
+    written: &Written,
+    licensed: bool,
+) -> Result<Wrote> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
     let cell = at.address.cell;
@@ -1998,7 +2022,10 @@ fn splices_of(xml: &str, at: &Resolution, written: &Written, licensed: bool) -> 
         Located::Nowhere => return Err(nowhere_to_put(&at.address)),
     };
     Ok(Wrote {
-        replaced: formula_to_replace(node, at, licensed)?,
+        replaced: formula_to_replace(node, at, licensed, |group| match members {
+            Some(members) => Ok(members.alone(group)),
+            None => Ok(sheet.members()?.alone(group)),
+        })?,
         splices: value_splices(node, xml, written)?,
         insertions: Vec::new(),
     })
@@ -2187,11 +2214,24 @@ pub(crate) fn uncalculated<R: Read + Seek>(
 /// theirs from, and overwriting it orphans them, so it is refused whatever the
 /// operation says, and its range is in the message so the caller can see what
 /// it would have taken with it.
-fn formula_to_replace(node: Node, at: &Resolution, licensed: bool) -> Result<bool> {
+///
+/// A master whose group no other cell of the part carries has no child to
+/// orphan, so it is replaced as a plain formula is, licensed or refused in
+/// the same words (#157). `alone` answers whether that is so of a group,
+/// asked only of a master's; a master naming no group is refused as before,
+/// since nothing says what it shares.
+fn formula_to_replace(
+    node: Node,
+    at: &Resolution,
+    licensed: bool,
+    alone: impl FnOnce(u32) -> Result<bool>,
+) -> Result<bool> {
     let Some(formula) = formula_of(node, at.address.cell)? else {
         return Ok(false);
     };
-    if formula.role == FormulaRole::SharedMaster {
+    if formula.role == FormulaRole::SharedMaster
+        && !formula.group.map(alone).transpose()?.unwrap_or(false)
+    {
         return Err(Error::refused(format!(
             "cell {} carries the formula shared across {}; overwriting it would \
              orphan the rest of the range, so no flag licenses it. Write to a \

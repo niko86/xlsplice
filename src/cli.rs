@@ -83,9 +83,10 @@ pub struct Formulas {
     /// Replace a formula in the target cell, dropping it and taking its calc
     /// chain entry with it. Without this a cell holding a formula is refused,
     /// so that a mis-addressed write cannot silently destroy one. A shared
-    /// formula's master is refused even with this, because overwriting it
-    /// orphans the rest of its range, and so is every cell of an array
-    /// formula or data table over more than one cell, which goes only whole.
+    /// formula's master is refused even with this while another cell carries
+    /// its group, because overwriting it orphans that cell, and so is every
+    /// cell of an array formula or data table over more than one cell, which
+    /// goes only whole.
     /// A range clear or a block takes either whole, when it holds every
     /// cell carrying the master's group or the whole of the array's ref.
     #[arg(long)]

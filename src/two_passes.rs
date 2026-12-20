@@ -17,7 +17,10 @@
 //! shared group the sheet holds, which it takes its own group above. No two
 //! sweeps of a part hold one cell, since each pass hands a cell to the first
 //! range holding it; the batch refuses operations whose ranges meet, and
-//! [`Keep::range`] fails a plan that breaks the rule all the same. With
+//! [`Keep::range`] fails a plan that breaks the rule all the same. The
+//! walk also counts, of every shared group, whether more than one cell of
+//! the part carries it ([`worksheet::Members`]), which a write to a master
+//! asks and no row kept can answer (#157). With
 //! the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
@@ -85,7 +88,7 @@ use crate::reference::{Area, Cell};
 use crate::splice::{self, Splice};
 use crate::sweep::{self, Cells, Census, Rows, Rule};
 use crate::walk::{self, CellElement, Piece, Reading, RowElement, Visit, Walked};
-use crate::worksheet::{self, NewCell};
+use crate::worksheet::{self, Members, NewCell};
 
 /// Which rows of one worksheet part the first pass keeps, from what the
 /// batch's operations name in it.
@@ -139,6 +142,8 @@ pub struct Skeleton {
     pieces: Vec<Kept>,
     /// Each range swept, and what the walk counted of it.
     censuses: Vec<(Area, Census)>,
+    /// Which shared groups more than one cell of the whole part carries.
+    members: Members,
 }
 
 /// One piece of a skeleton: where it starts in the skeleton and in the part,
@@ -194,6 +199,7 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         root: String::new(),
         censuses: vec![Census::default(); keep.ranges.len()],
         swept: Vec::new(),
+        members: Members::default(),
     };
     let Ok(Walked::Done {
         envelope,
@@ -213,7 +219,7 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
                 .ok()?;
         }
     }
-    let mut skeleton = Skeleton::of(&envelope, keeping.pieces)?;
+    let mut skeleton = Skeleton::of(&envelope, keeping.pieces, keeping.members)?;
     skeleton.censuses = keep
         .ranges
         .iter()
@@ -230,7 +236,9 @@ impl Skeleton {
     /// The envelope the walker kept, with the sheet data's pieces put in
     /// where its root element closes. Where the root kept none, it never
     /// opened a `<sheetData>`, and the envelope is the whole of it.
-    fn of(envelope: &str, kept: Vec<(u64, Vec<u8>)>) -> Option<Self> {
+    /// `members` is what the walk counted of the whole part's shared groups,
+    /// which the rows kept cannot say.
+    fn of(envelope: &str, kept: Vec<(u64, Vec<u8>)>, members: Members) -> Option<Self> {
         let close = match kept.is_empty() {
             true => envelope.len(),
             false => envelope.rfind("</")?,
@@ -256,6 +264,7 @@ impl Skeleton {
             text,
             pieces,
             censuses: Vec::new(),
+            members,
         })
     }
 
@@ -270,6 +279,12 @@ impl Skeleton {
     /// whole part's.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Which shared groups more than one cell of the whole part carries,
+    /// which the skeleton's text cannot say, since it leaves rows out.
+    pub fn members(&self) -> &Members {
+        &self.members
     }
 
     /// `splices`, byte ranges of the skeleton, moved back onto the part, in
@@ -578,6 +593,8 @@ struct Keeping<'k> {
     /// The cells of the row open inside a range: which range, which cell,
     /// and where its element sits in the part.
     swept: Vec<(usize, Cell, Range<u64>)>,
+    /// Which shared groups more than one cell of the part carries.
+    members: Members,
 }
 
 impl Visit for Keeping<'_> {
@@ -633,6 +650,7 @@ impl Visit for Keeping<'_> {
         self.column = at.column();
         self.keeping |= matches!(cell.formula_type(), Some("array" | "dataTable"));
         if let Some(group) = cell.shared_group() {
+            self.members.carried(group);
             for ((area, _), census) in self.keep.ranges.iter().zip(&mut self.censuses) {
                 census.member(*area, group, at);
             }

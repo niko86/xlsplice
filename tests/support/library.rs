@@ -27,6 +27,7 @@ pub mod op {
         Operation::Set {
             target: Some(target.to_owned()),
             range: None,
+            group: None,
             write_type,
             value: Some(value.to_owned()),
             csv: None,
@@ -76,6 +77,7 @@ pub mod op {
             Operation::Set {
                 target,
                 range,
+                group,
                 write_type,
                 value,
                 csv,
@@ -83,6 +85,7 @@ pub mod op {
             } => Operation::Set {
                 target,
                 range,
+                group,
                 write_type,
                 value,
                 csv,

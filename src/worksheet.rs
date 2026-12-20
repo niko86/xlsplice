@@ -1021,6 +1021,20 @@ pub enum Written {
     /// A cell of a shared formula other than its master: the group alone,
     /// which says the cell takes its formula from the master carrying it.
     SharedChild { group: u32 },
+    /// A _member_ of a shared formula given new text by a _group write_
+    /// (#155): `text` at its master, where the formula element keeps its
+    /// tags, `t`, `ref` and `si` and takes the text between them, and `None`
+    /// at a child, whose formula element is kept as it is. Either way the
+    /// cell keeps nothing else between its tags and declares no type, so a
+    /// cached value of the formula it had goes, with the type that described
+    /// it (ADR-0007), as for any formula written. `group` is the group the
+    /// write gives new text, or `None` where the first of ADR-0012's passes
+    /// counts every group's members before it knows which. Only a cell the
+    /// sheet holds is a member, so this is never put into a cell put in.
+    Member {
+        group: Option<u32>,
+        text: Option<String>,
+    },
     /// Nothing at all: the cell keeps its element and its style and loses its
     /// value, its type and its formula. What `clear` writes, and what Excel
     /// leaves behind when a cell's contents are deleted.
@@ -1042,6 +1056,7 @@ impl Written {
             | Written::Formula(_)
             | Written::SharedMaster { .. }
             | Written::SharedChild { .. }
+            | Written::Member { .. }
             | Written::Nothing => None,
             Written::Text(_) => Some(StoredType::InlineString.as_str()),
             Written::Bool(_) => Some(StoredType::Bool.as_str()),
@@ -1050,11 +1065,14 @@ impl Written {
 
     /// The splice that puts this between the cell's tags, or closes them over
     /// nothing where there is nothing to put there.
-    fn between(&self, element: &Element) -> Option<Splice> {
-        match self {
+    fn between(&self, element: &Element, node: Node, source: &str) -> Result<Option<Splice>> {
+        Ok(match self {
             Written::Nothing => element.empty_splice(),
+            Written::Member { text, .. } => {
+                Some(element.content_splice(&member_formula(node, source, text.as_deref())?))
+            }
             _ => Some(element.content_splice(&self.content(element.prefix()))),
-        }
+        })
     }
 
     /// What goes between the cell's tags, written with the same namespace
@@ -1075,7 +1093,9 @@ impl Written {
                 escape(text)
             ),
             Written::SharedChild { group } => format!(r#"<{prefix}f t="shared" si="{group}"/>"#),
-            Written::Nothing => String::new(),
+            // A member is a cell the sheet holds, whose formula element is
+            // read out of it ([`member_formula`]); nothing is put in for one.
+            Written::Member { .. } | Written::Nothing => String::new(),
         }
     }
 }
@@ -1141,8 +1161,30 @@ pub fn value_splices(node: Node<'_, '_>, source: &str, written: &Written) -> Res
     if children(node, "f").next().is_some() {
         splices.extend(element.attribute_splice("cm", None, &[]));
     }
-    splices.extend(written.between(&element));
+    splices.extend(written.between(&element, node, source)?);
     Ok(splices)
+}
+
+/// The formula element of the cell element `node`, whose document was parsed
+/// from `source`, as a _group write_ leaves it: as the part spells it, and at
+/// the master with `text` between its tags in place of the text it had, so
+/// that every attribute it carries, `t`, `ref` and `si` among them, stays
+/// byte for byte.
+fn member_formula(node: Node, source: &str, text: Option<&str>) -> Result<String> {
+    let formula = children(node, "f")
+        .next()
+        .ok_or_else(|| Error::internal("a member of a shared formula holds none".to_owned()))?;
+    let spelled = formula.range();
+    let Some(text) = text else {
+        return Ok(source[spelled].to_owned());
+    };
+    let retexted = Element::of(formula, source)?.content_splice(&escape(text));
+    Ok(format!(
+        "{}{}{}",
+        &source[spelled.start..retexted.range.start],
+        retexted.text,
+        &source[retexted.range.end..spelled.end]
+    ))
 }
 
 /// The part holding the cells of `sheet`, which is named in the package's own

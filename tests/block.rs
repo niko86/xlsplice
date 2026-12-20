@@ -421,6 +421,7 @@ fn refused_on_either_path(package: &Path, target: &str, text: &str, says: &str) 
     let asked = Batch::of(Operation::Set {
         target: Some(target.to_owned()),
         range: None,
+        group: None,
         write_type: WriteType::Auto,
         value: None,
         csv: Some(values.clone()),

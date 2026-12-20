@@ -150,16 +150,60 @@ pub enum Rule {
     Block(Fields),
     /// The cell's part of one formula written over the range.
     Formula(Shared),
+    /// A shared formula's new text, at each _member_ of its group the range
+    /// holds, which is a _group write_; a cell that is no member is left as
+    /// it is.
+    Group(GroupText),
 }
 
 impl Rule {
     /// The rows this rule gives values in, for a sweep of `area`, opened at
-    /// its first row; `None` for a rule that gives none.
+    /// its first row; `None` for a rule that gives none, or that puts
+    /// something only into cells the sheet holds.
     pub fn rows(&self, area: Area) -> Result<Option<Rows>> {
         match self {
-            Rule::Clear => Ok(None),
+            Rule::Clear | Rule::Group(_) => Ok(None),
             Rule::Block(fields) => Rows::open(fields.clone(), area).map(Some),
             Rule::Formula(shared) => Ok(Some(Rows::over(shared.clone(), area))),
+        }
+    }
+
+    /// What the rule puts into `cell`, a cell the sheet holds, where `rows`
+    /// is what [`Rule::rows`] opened, read on to the cell's row: nothing for
+    /// a range clear, the field or the part of a formula a row gives the
+    /// cell, and a group's new text, which is the same in every row.
+    pub fn written(&self, rows: &Option<Rows>, cell: Cell) -> Result<Written> {
+        match (self, rows) {
+            (Rule::Group(text), _) => Ok(text.written(cell)),
+            (_, None) => Ok(Written::Nothing),
+            (_, Some(rows)) => rows.written(cell),
+        }
+    }
+}
+
+/// A shared formula's new text, given by a _group write_: the cell its
+/// master is, the text, and the group, where it is known.
+///
+/// The group is known once the master has been read, and the first of
+/// ADR-0012's two passes counts the range before that: it counts with no
+/// group, which makes every member of every group in the range one, and
+/// counts each group's apart ([`Census::member_held`]), so that the group
+/// the write is given is counted as the second pass, which knows it, meets
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupText {
+    pub master: Cell,
+    pub text: String,
+    pub group: Option<u32>,
+}
+
+impl GroupText {
+    /// What the write puts into `cell` of the range, where it is a member:
+    /// the text at the master, and at a child the formula it carries.
+    pub fn written(&self, cell: Cell) -> Written {
+        Written::Member {
+            group: self.group,
+            text: (cell == self.master).then(|| self.text.clone()),
         }
     }
 }
@@ -462,12 +506,40 @@ pub struct Ruled {
 /// staying. Written as nothing, it is the single-cell clear (ADR-0011).
 pub fn rule(node: Node, source: &str, at: Cell, written: &Written) -> Result<Ruled> {
     let formula = formula_of(node, at)?;
+    // A group write reaches a member alone, so a cell that is none it leaves
+    // as it is, with whatever formula it holds and that formula's calc chain
+    // entry: membership is the group the cell carries and nothing else.
+    if let Written::Member { group, text } = written
+        && !is_a_member(formula.as_ref(), *group, text.is_some())
+    {
+        return Ok(Ruled {
+            formula: None,
+            splices: Vec::new(),
+            changes: false,
+            value: false,
+        });
+    }
     let splices = value_splices(node, source, written)?;
     Ok(Ruled {
         formula,
         changes: splices.iter().any(|splice| splice.changes(source)),
         splices,
         value: written != &Written::Nothing,
+    })
+}
+
+/// Whether a cell holding `formula` is a member of shared group `group`, or
+/// of any group where none is given, as the master where `master` says it
+/// is the cell the master is and as a child otherwise.
+fn is_a_member(formula: Option<&Formula>, group: Option<u32>, master: bool) -> bool {
+    let role = match master {
+        true => FormulaRole::SharedMaster,
+        false => FormulaRole::SharedChild,
+    };
+    formula.is_some_and(|formula| {
+        formula.role == role
+            && formula.group.is_some()
+            && group.is_none_or(|group| formula.group == Some(group))
     })
 }
 
@@ -636,6 +708,10 @@ pub struct Census {
     /// it, or `None` where none carries one: what a formula written over a
     /// range takes its group above.
     pub highest_group: Option<u32>,
+    /// For a _group write_, what each group's members in the range come to,
+    /// by group, counted before the write knows which group is its own
+    /// ([`GroupText`]): empty for any other sweep.
+    pub groups: BTreeMap<u32, Census>,
 }
 
 impl Census {
@@ -681,9 +757,34 @@ impl Census {
         }
     }
 
+    /// A cell element of a range a _group write_ sweeps, as [`rule`] found
+    /// it with no group given: held, and, where it is a member of a group,
+    /// counted against that group alone.
+    pub fn member_held(&mut self, at: Cell, ruled: &Ruled) {
+        self.counted.held += 1;
+        if let Some(group) = ruled.formula.as_ref().and_then(|formula| formula.group) {
+            self.groups.entry(group).or_default().held(at, ruled);
+        }
+    }
+
+    /// What a _group write_ giving group `group` new text comes to over the
+    /// range: the cells the range holds, and of those the members of
+    /// `group`, as the second pass, given the group, counts them. Every
+    /// group's members outside the range stay as they were counted.
+    pub fn of_group(mut self, group: u32) -> Census {
+        let mut census = self.groups.remove(&group).unwrap_or_default();
+        census.counted.held = self.counted.held;
+        census.outside = self.outside;
+        census.highest_group = self.highest_group;
+        census
+    }
+
     /// Done: every cell of the sheet has been counted.
     pub fn done(&mut self) {
         self.formulas.done();
+        for census in self.groups.values_mut() {
+            census.done();
+        }
     }
 }
 
@@ -804,6 +905,28 @@ impl Runs {
                 columns: runs,
             }),
         }
+    }
+
+    /// The first of the cells inside `area`, by row and then by column, or
+    /// `None` where none is. Asked once adding is [`done`](Runs::done).
+    pub fn first_in(&self, area: Area) -> Option<Cell> {
+        let (near, far) = (area.anchor(), area.far_corner());
+        self.stretches
+            .iter()
+            .filter_map(|stretch| {
+                let row = stretch.first.max(near.row());
+                let column = stretch
+                    .columns
+                    .iter()
+                    .filter_map(|(first, last)| {
+                        let column = (*first).max(near.column());
+                        (column <= (*last).min(far.column())).then_some(column)
+                    })
+                    .min()?;
+                (row <= stretch.last.min(far.row())).then_some((row, column))
+            })
+            .min()
+            .and_then(|(row, column)| Cell::new(column, row))
     }
 
     /// Whether `cell` is one of the cells.

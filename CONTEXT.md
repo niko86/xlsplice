@@ -149,7 +149,8 @@ One formula filled across a range. Its _master_ carries the formula text and
 the range; each _child_ carries only the _group_ the two have in common, and
 takes its formula from the master. A master is never overwritten while a
 child is left without a _promotion_, because that orphans the child: else it
-goes only with its whole group, in a clear of a _range_ that is no _cut_. The _group_ is what puts a cell in a shared formula; the
+goes only with its whole group, in a clear of a _range_ that is no _cut_. A
+_group write_ gives the master new text without overwriting it. The _group_ is what puts a cell in a shared formula; the
 range is advisory, and covers cells that are in no group at all in templates
 Excel wrote (see `docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
 A formula written over a _range_ of more than one cell is stored as one, under
@@ -168,6 +169,14 @@ master when the master leaves the group, so that the members left keep the
 formula they had. It carries the old master's formula moved from the old
 master's cell to its own (ADR-0014).
 _Avoid_: split, unshare, detach, re-mastering
+
+**Group write**:
+A formula written at a _shared formula_'s master that names the master's range
+as its group, giving every _member_ the new text and keeping the group: the
+master's text changes, every child keeps its formula, and every member loses
+its _cached value_ and its _calc chain_ entry. A cell of the range that is no
+member is left as it is (#155).
+_Avoid_: group rewrite, refill, regroup
 
 **Cut**:
 A _range_ that takes a formula's master but not every cell the formula holds:

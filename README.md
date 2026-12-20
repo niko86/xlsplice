@@ -21,7 +21,9 @@ which xlsplice never adds. The cell holds the formula and no value. Nothing is
 recalculated here, so put a `calc` with `full_calc_on_load` in the same `apply`
 batch as the formulas it writes. A formula written over a range is the formula
 at its top-left cell, stored as one shared formula, so Excel moves it to each
-cell and nothing is shifted here (ADR-0013).
+cell and nothing is shifted here (ADR-0013). A batch `set` at a shared
+formula's master that names the master's range as `group` gives the whole group
+new text and keeps the group (#155).
 
 `SKILL.md` is the whole of what an agent needs to drive it, and ships in every
 release archive beside the binary. `xlsplice help json` and

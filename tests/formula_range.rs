@@ -246,6 +246,7 @@ fn a_range_over_a_whole_shared_group_replaces_it_with_the_licence() {
     let asked = Batch::of(op::replacing(Operation::Set {
         target: None,
         range: Some("Inputs!E2:E5".to_owned()),
+        group: None,
         write_type: WriteType::Formula,
         value: Some("A2*3".to_owned()),
         csv: None,

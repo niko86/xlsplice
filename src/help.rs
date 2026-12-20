@@ -152,6 +152,18 @@ Its entry in the report gives the range where a cell would go, and \"cells\"
 written and \"formulas\" replaced, as a range clear's does. Only a formula is
 written over a range.
 
+A `set` of type \"formula\" at a shared formula's master takes \"group\", the
+range the master carries exactly as `cells` or `formulas` report it, with
+\"replace_formula\": true, to give its whole group new text and keep the group:
+the master's text becomes the value, every child keeps its formula, and every
+member loses its cached value and its calc chain entry. A cell of the range
+carrying no group, or another, is left as it is. It is refused at a cell that
+is no master, with a \"group\" other than the master's range or with a
+\"range\", for a group with a member outside its range, and where another
+operation names a member, or a range clear, block or formula over a range
+reaches into the group's range. Its entry gives the group's range, and
+\"cells\" and \"formulas\" as the members changed.
+
 A `set` or a `clear` takes an optional \"replace_formula\": true, which licenses
 dropping a formula the target cell holds. Without it a cell holding one is
 refused, so a mis-addressed write cannot silently destroy a template's formula.

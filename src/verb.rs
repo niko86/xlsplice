@@ -275,6 +275,7 @@ pub fn set(
     let batch = Batch::of(Operation::Set {
         target,
         range,
+        group: None,
         write_type,
         value: Some(value.to_owned()),
         csv: None,
@@ -299,6 +300,7 @@ pub fn block(
     let batch = Batch::of(Operation::Set {
         target: Some(target.to_owned()),
         range: None,
+        group: None,
         write_type,
         value: None,
         csv: Some(csv.to_owned()),

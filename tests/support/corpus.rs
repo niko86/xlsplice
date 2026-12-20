@@ -299,6 +299,7 @@ fn writing(target: &str, write_type: WriteType, value: &str) -> Operation {
     Operation::Set {
         target: Some(target.to_owned()),
         range: None,
+        group: None,
         write_type,
         value: Some(value.to_owned()),
         csv: None,

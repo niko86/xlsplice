@@ -158,11 +158,10 @@ pub(super) fn written<R: Read + Seek>(
             splices: Vec::new(),
         },
     };
+    // The master is a member, so there is always an entry to take out.
     let mut parts = vec![(at.part.clone(), edit)];
-    if census.counted.formulas > 0 {
-        let taken = Taken::Cells(census.formulas);
-        parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
-    }
+    let taken = Taken::Cells(census.formulas);
+    parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
     Ok(Asked {
         cleared: Some(Cleared {
             sheet: at.address.sheet.clone(),
@@ -201,7 +200,6 @@ fn master_of(xml: &str, at: &Resolution, group: &str, licensed: bool) -> Result<
                         .group
                         .map_or_else(|| "it belongs to".to_owned(), |si| si.to_string())
                 ),
-                Some(formula) if formula.text.is_empty() => "holds a formula".to_owned(),
                 Some(formula) => format!("holds the formula '{}'", formula.text),
             };
             return Err(Error::refused(format!(
@@ -229,8 +227,8 @@ fn master_of(xml: &str, at: &Resolution, group: &str, licensed: bool) -> Result<
         return Err(Error::refused(format!(
             "cell {master} carries the formula shared across {carried} with {unsure}, so \
              xlsplice cannot tell which cells take their formula from it and gives the group \
-             no new text. Write the master's cells one at a time instead, each with its \
-             references as they are in that cell."
+             no new text. Write the group over its range instead, as a formula written over a \
+             range, once a range clear licensed to replace formulas has taken it out."
         )));
     }
     if !licensed {

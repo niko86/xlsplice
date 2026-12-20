@@ -332,6 +332,77 @@ fn a_range_reaching_into_the_groups_range_is_refused_member_or_not() {
             )
         );
     }
+
+    let (exit, message) = refused(
+        &package,
+        &[
+            group_write("Inputs!E2", "E2:E5", "A2*3"),
+            serde_json::json!({"op": "clear", "range": "Inputs!E4:F9", "replace_formula": true}),
+        ],
+    );
+    assert_eq!(exit, 2, "{message}");
+    assert!(
+        message.starts_with(
+            "the operations at index 0 and 1 both name cell Inputs!E4: a range clear \
+             Inputs!E4:F9 reaches into Inputs!E2:E5, the range of the shared group the set at \
+             index 0 gives new text."
+        ),
+        "{message}"
+    );
+}
+
+/// A master whose group xlsplice cannot be sure of is refused: one carrying
+/// no `si`, one whose range is no range of cells, and one whose range does
+/// not hold it, since what such a master shares, and with which cells, is
+/// not a shape Excel was seen to write.
+#[test]
+fn a_master_xlsplice_cannot_be_sure_of_is_refused() {
+    for (label, master, carried, unsure) in [
+        (
+            "no-si",
+            r#"<c r="E2"><f t="shared" ref="E2:E5">A2*2</f><v>4</v></c>"#,
+            "E2:E5",
+            "no group",
+        ),
+        (
+            "no-range",
+            r#"<c r="E2"><f t="shared" ref="E:E" si="0">A2*2</f><v>4</v></c>"#,
+            "E:E",
+            "a range that is no range of cells",
+        ),
+        (
+            "off-range",
+            r#"<c r="E2"><f t="shared" ref="E3:E5" si="0">A2*2</f><v>4</v></c>"#,
+            "E3:E5",
+            "a range that does not hold it",
+        ),
+    ] {
+        let package = built(label, |workspace| {
+            workspace.feature_edited(
+                &format!("{label}.xlsx"),
+                &[(
+                    SHEET1,
+                    r#"<c r="E2"><f t="shared" ref="E2:E5" si="0">A2*2</f><v>4</v></c>"#,
+                    master,
+                )],
+            )
+        });
+
+        let (exit, message) = refused(&package, &[group_write("Inputs!E2", carried, "A2*3")]);
+
+        assert_eq!(exit, 4, "{label}: {message}");
+        assert_eq!(
+            message,
+            format!(
+                "operation at index 0 (set Inputs!E2): xl/worksheets/sheet1.xml: cell Inputs!E2 \
+                 carries the formula shared across {carried} with {unsure}, so xlsplice cannot \
+                 tell which cells take their formula from it and gives the group no new text. \
+                 Write the group over its range instead, as a formula written over a range, \
+                 once a range clear licensed to replace formulas has taken it out."
+            ),
+            "{label}"
+        );
+    }
 }
 
 /// The hole is read as the part stores it when the batch asks which

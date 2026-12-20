@@ -1852,7 +1852,10 @@ fn r1c1_on_a_clean_open(package: &Path, cells: &[&str], what: &str) -> Option<Ve
 
 /// #155: a group write to the feature fixture's group over `E2:E5`, with E4
 /// made a hole in it, a value of 8 carrying no group, and the master's `ref`
-/// left saying `E2:E5`, as Excel writes 1,070 of the corpus's groups. The
+/// left saying `E2:E5`, as Excel writes 1,070 of the corpus's groups, and
+/// E4's calc chain entry taken out, since Excel keeps none for a value: on
+/// the run of 2026-12-20 (Excel for Mac 16.118) the package with it left in
+/// came to Repair before any write, and without it opened clean. The
 /// master's text becomes `A2*3`, and no member keeps a cached value. Excel
 /// must open it clean, give every member the R1C1 form of the new text at its
 /// own place, `=RC[-4]*3`, and the hole its constant, 8 (the oracle's
@@ -1865,11 +1868,14 @@ fn a_group_given_new_text_over_a_hole_opens_clean_as_one_formula() {
     let package = built("oracle-155-group-write", |workspace| {
         workspace.feature_edited(
             "holed.xlsx",
-            &[(
-                SHEET1,
-                r#"<c r="E4"><f t="shared" si="0"/><v>8</v></c>"#,
-                r#"<c r="E4"><v>8</v></c>"#,
-            )],
+            &[
+                (
+                    SHEET1,
+                    r#"<c r="E4"><f t="shared" si="0"/><v>8</v></c>"#,
+                    r#"<c r="E4"><v>8</v></c>"#,
+                ),
+                (CALC_CHAIN, r#"<c r="E4" i="1"/>"#, ""),
+            ],
         )
     });
     let body = formula_written(

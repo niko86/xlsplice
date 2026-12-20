@@ -25,7 +25,9 @@ use xlsplice::verb::{self, Trace};
 /// value in no group, and E5's cached value an error, declared with `t="e"`.
 /// The master's `ref` still says `E2:E5`, as Excel writes 1,070 of the
 /// corpus's 76,432 groups (`docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`).
-/// The calc chain still holds an entry for E4, as it was.
+/// E4's calc chain entry is taken out, since Excel keeps none for a value:
+/// with it left in, Excel for Mac 16.118 repaired the package before any
+/// write (#155's oracle run, 2026-12-20).
 fn holed(label: &str) -> Copied {
     built(label, |workspace| {
         workspace.feature_edited(
@@ -41,6 +43,7 @@ fn holed(label: &str) -> Copied {
                     r#"<c r="E5"><f t="shared" si="0"/><v>10</v></c>"#,
                     r#"<c r="E5" t="e"><f t="shared" si="0"/><v>#N/A</v></c>"#,
                 ),
+                (CALC_CHAIN, r#"<c r="E4" i="1"/>"#, ""),
             ],
         )
     })
@@ -168,7 +171,7 @@ fn a_group_write_gives_every_member_new_text_and_leaves_the_hole() {
         part_text(&two_passes, CALC_CHAIN),
         part_text(&fixture("feature.xlsx"), CALC_CHAIN).replace(
             r#"<c r="E2" i="1" l="1"/><c r="E3" i="1"/><c r="E4" i="1"/><c r="E5" i="1"/>"#,
-            r#"<c r="E4" i="1"/>"#
+            ""
         )
     );
 }

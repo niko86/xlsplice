@@ -191,7 +191,8 @@ Every writing verb takes:
 A write to a cell the sheet does not hold puts the cell in, and the row it
 sits in with it. A write to a cell holding a formula is refused unless
 `--replace-formula` says otherwise; a shared formula's master is refused even
-then, because overwriting it orphans the rest of its range.
+then while another cell carries its group, because overwriting it orphans that
+cell. A master whose group no other cell carries is replaced as any formula is.
 
 `set --type formula` writes a formula into one cell. The value is the formula
 as the cell stores it, without a leading `=`: text beginning with `=` is

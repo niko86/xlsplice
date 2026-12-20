@@ -82,7 +82,7 @@ use crate::reference::{Area, Cell};
 use crate::splice::{self, Splice};
 use crate::sweep::{self, Cells, Census, Rows, Rule};
 use crate::walk::{self, CellElement, Piece, Reading, RowElement, Visit, Walked};
-use crate::worksheet::{self, NewCell};
+use crate::worksheet::{self, Members, NewCell};
 
 /// Which rows of one worksheet part the first pass keeps, from what the
 /// batch's operations name in it.
@@ -121,6 +121,8 @@ pub struct Skeleton {
     pieces: Vec<Kept>,
     /// Each range swept, and what the walk counted of it.
     censuses: Vec<(Area, Census)>,
+    /// Which shared groups more than one cell of the whole part carries.
+    members: Members,
 }
 
 /// One piece of a skeleton: where it starts in the skeleton and in the part,
@@ -176,6 +178,7 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         root: String::new(),
         censuses: vec![Census::default(); keep.ranges.len()],
         swept: Vec::new(),
+        members: Members::default(),
     };
     let Ok(Walked::Done {
         envelope,
@@ -196,6 +199,7 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         }
     }
     let mut skeleton = Skeleton::of(&envelope, keeping.pieces)?;
+    skeleton.members = keeping.members;
     skeleton.censuses = keep
         .ranges
         .iter()
@@ -238,6 +242,7 @@ impl Skeleton {
             text,
             pieces,
             censuses: Vec::new(),
+            members: Members::default(),
         })
     }
 
@@ -252,6 +257,12 @@ impl Skeleton {
     /// whole part's.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Which shared groups more than one cell of the whole part carries,
+    /// which the skeleton's text cannot say, since it leaves rows out.
+    pub fn members(&self) -> &Members {
+        &self.members
     }
 
     /// `splices`, byte ranges of the skeleton, moved back onto the part, in
@@ -560,6 +571,8 @@ struct Keeping<'k> {
     /// The cells of the row open inside a range: which range, which cell,
     /// and where its element sits in the part.
     swept: Vec<(usize, Cell, Range<u64>)>,
+    /// Which shared groups more than one cell of the part carries.
+    members: Members,
 }
 
 impl Visit for Keeping<'_> {
@@ -615,6 +628,7 @@ impl Visit for Keeping<'_> {
         self.column = at.column();
         self.keeping |= matches!(cell.formula_type(), Some("array" | "dataTable"));
         if let Some(group) = cell.shared_group() {
+            self.members.carried(group);
             for ((area, _), census) in self.keep.ranges.iter().zip(&mut self.censuses) {
                 census.member(*area, group, at);
             }

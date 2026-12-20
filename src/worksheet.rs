@@ -242,6 +242,40 @@ pub enum Located<'a, 'input> {
     Nowhere,
 }
 
+/// Which shared groups of one worksheet part more than one cell carries: the
+/// one question a write to a master asks of the cells it does not name
+/// (#157).
+///
+/// A master whose group no other cell carries has no child to orphan, so a
+/// write to it is a formula replace like any other. Whether another cell
+/// carries the group is a question about the whole part, wherever its cells
+/// sit, since the group and not the master's range is what makes a
+/// _member_. So it is counted over every cell: off the tree by
+/// [`Worksheet::members`], and in the two passes by the first pass, which
+/// meets every cell of the part, as it passes, and keeps no row for it
+/// ([`crate::two_passes`]). Each group is counted to two and no further, and
+/// a part carrying no shared formula costs nothing.
+#[derive(Debug, Clone, Default)]
+pub struct Members {
+    /// Each group met, and whether it was met more than once.
+    more_than_one: BTreeMap<u32, bool>,
+}
+
+impl Members {
+    /// A cell carrying `group`, master or child.
+    pub fn carried(&mut self, group: u32) {
+        self.more_than_one
+            .entry(group)
+            .and_modify(|more| *more = true)
+            .or_insert(false);
+    }
+
+    /// Whether no more than one cell of the part carries `group`.
+    pub fn alone(&self, group: u32) -> bool {
+        self.more_than_one.get(&group) != Some(&true)
+    }
+}
+
 /// The cells of one sheet, ready to be looked in.
 #[derive(Debug)]
 pub struct Worksheet<'a, 'input> {
@@ -374,6 +408,14 @@ impl<'a, 'input> Worksheet<'a, 'input> {
             }
         }
         Ok(())
+    }
+
+    /// How many cells of the sheet carry each shared group, counted off the
+    /// whole tree by [`Worksheet::shared_members`].
+    pub fn members(&self) -> Result<Members> {
+        let mut members = Members::default();
+        self.shared_members(|group, _| members.carried(group))?;
+        Ok(members)
     }
 
     /// The cell and text of the last master of shared `group` the part holds

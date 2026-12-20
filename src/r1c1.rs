@@ -21,20 +21,86 @@
 //! the sheet passes, never one per cell.
 
 use std::collections::HashMap;
+use std::fmt;
 
-use crate::reference::{Cell, MAX_COLUMN, MAX_ROW};
+use crate::reference::{Cell, MAX_COLUMN, MAX_ROW, letters};
 use crate::worksheet::{Formula, FormulaRole};
 
 /// The R1C1 form of `text`, a formula's A1 text without its leading `=`, as
 /// held in the cell `at`; `None` where the text cannot be read through.
 pub fn form(text: &str, at: Cell) -> Option<String> {
-    let mut translation = Translation {
-        rest: text,
-        out: String::with_capacity(text.len() + text.len() / 2),
-        at,
-    };
+    let mut translation = Translation::new(text, at, Mode::Form);
     translation.run()?;
     Some(translation.out)
+}
+
+/// PROTOTYPE for #156: throwaway, not for master.
+///
+/// The A1 text `text`, held in `from`, moved to `to`: each relative row and
+/// column shifts by the distance between the two, and everything else is
+/// copied as written. The walk is [`form`]'s, writing A1 where it writes
+/// R1C1. What is shifted is held to [`form`]: its R1C1 form at `to` must be
+/// that of `text` at `from`, or it is refused.
+pub fn shifted(text: &str, from: Cell, to: Cell) -> Result<String, Refused> {
+    let rows = i64::from(to.row()) - i64::from(from.row());
+    let columns = i64::from(to.column()) - i64::from(from.column());
+    let mut translation = Translation::new(text, from, Mode::Shift { rows, columns });
+    if translation.run().is_none() {
+        return Err(translation.refused.unwrap_or(Refused::Unreadable));
+    }
+    let (wanted, got) = (form(text, from), form(&translation.out, to));
+    if wanted.is_none() || wanted != got {
+        return Err(Refused::Changed { wanted, got });
+    }
+    Ok(translation.out)
+}
+
+/// PROTOTYPE for #156: why a text is not shifted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    OffSheet,
+    SpansSheets,
+    External,
+    Structured,
+    Union,
+    Unreadable,
+    Changed {
+        wanted: Option<String>,
+        got: Option<String>,
+    },
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::OffSheet => f.write_str(
+                "A relative reference in the formula would move off the sheet, so it is not moved.",
+            ),
+            Refused::SpansSheets => f.write_str(
+                "The formula has a reference that spans sheets, which Excel never shares, so it \
+                 is not moved.",
+            ),
+            Refused::External => f.write_str(
+                "The formula has a reference into another workbook, which Excel never shares, \
+                 so it is not moved.",
+            ),
+            Refused::Structured => f.write_str(
+                "The formula has a structured reference, which Excel never shares, so it is not \
+                 moved.",
+            ),
+            Refused::Union => f.write_str(
+                "The formula has a reference union, which Excel never shares, so it is not moved.",
+            ),
+            Refused::Unreadable => {
+                f.write_str("The formula cannot be read through, so it is not moved.")
+            }
+            Refused::Changed { wanted, got } => write!(
+                f,
+                "The moved formula would have the R1C1 form {got:?} where the formula has \
+                 {wanted:?}, so it is not moved."
+            ),
+        }
+    }
 }
 
 /// The R1C1 forms of the shared formulas one sheet has passed, by group.
@@ -80,6 +146,65 @@ struct Translation<'a> {
     rest: &'a str,
     out: String,
     at: Cell,
+    /// PROTOTYPE for #156: what a reference is written as, and why the walk
+    /// stopped, where a shift refused it.
+    mode: Mode,
+    refused: Option<Refused>,
+    /// For each bracket open, whether a comma inside it separates arguments
+    /// or array items rather than joining references; and whether the word
+    /// just copied names a function, whose bracket comes next.
+    groups: Vec<bool>,
+    called: bool,
+}
+
+/// PROTOTYPE for #156: what a reference is written as.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// In R1C1, relative to the cell holding the formula.
+    Form,
+    /// In A1, moved by so many rows and columns.
+    Shift { rows: i64, columns: i64 },
+}
+
+/// One reference the walk recognised.
+#[derive(Clone, Copy)]
+enum Reference {
+    Cell { column: Coordinate, row: Coordinate },
+    Rows(Coordinate, Coordinate),
+    Columns(Coordinate, Coordinate),
+}
+
+impl Reference {
+    /// Spelled in R1C1, relative to `at`.
+    fn r1c1(self, at: Cell) -> String {
+        match self {
+            Reference::Cell { column, row } => {
+                row.spelled('R', at.row()) + &column.spelled('C', at.column())
+            }
+            Reference::Rows(first, last) => span(first, last, 'R', at.row()),
+            Reference::Columns(first, last) => span(first, last, 'C', at.column()),
+        }
+    }
+
+    /// Spelled in A1 with every relative part moved, both ends of a whole
+    /// row or column range written; `None` where a part leaves the sheet.
+    fn moved(self, rows: i64, columns: i64) -> Option<String> {
+        Some(match self {
+            Reference::Cell { column, row } => {
+                column.moved(columns, MAX_COLUMN)?.letters() + &row.moved(rows, MAX_ROW)?.digits()
+            }
+            Reference::Rows(first, last) => format!(
+                "{}:{}",
+                first.moved(rows, MAX_ROW)?.digits(),
+                last.moved(rows, MAX_ROW)?.digits()
+            ),
+            Reference::Columns(first, last) => format!(
+                "{}:{}",
+                first.moved(columns, MAX_COLUMN)?.letters(),
+                last.moved(columns, MAX_COLUMN)?.letters()
+            ),
+        })
+    }
 }
 
 /// One coordinate of a reference: a row or a column number, and whether a
@@ -100,6 +225,31 @@ impl Coordinate {
             (false, 0) => letter.to_string(),
             (false, offset) => format!("{letter}[{offset}]"),
         }
+    }
+
+    /// Moved by `by` unless absolute, where it stays on a grid of `last`.
+    fn moved(self, by: i64, last: u32) -> Option<Self> {
+        if self.absolute {
+            return Some(self);
+        }
+        let number = u32::try_from(i64::from(self.number) + by).ok()?;
+        (1..=last)
+            .contains(&number)
+            .then_some(Coordinate { number, ..self })
+    }
+
+    /// As a column in A1, `$` kept.
+    fn letters(self) -> String {
+        format!(
+            "{}{}",
+            if self.absolute { "$" } else { "" },
+            letters(self.number)
+        )
+    }
+
+    /// As a row in A1, `$` kept.
+    fn digits(self) -> String {
+        format!("{}{}", if self.absolute { "$" } else { "" }, self.number)
     }
 }
 
@@ -176,13 +326,47 @@ fn dollar(text: &str) -> (bool, &str) {
     }
 }
 
-impl Translation<'_> {
+impl<'a> Translation<'a> {
+    fn new(text: &'a str, at: Cell, mode: Mode) -> Self {
+        Translation {
+            rest: text,
+            out: String::with_capacity(text.len() + text.len() / 2),
+            at,
+            mode,
+            refused: None,
+            groups: Vec::new(),
+            called: false,
+        }
+    }
+
     fn run(&mut self) -> Option<()> {
         while let Some(first) = self.rest.chars().next() {
             match first {
                 '"' => self.string()?,
                 '\'' => self.quoted_prefix()?,
-                '[' => self.bracketed()?,
+                '[' => {
+                    let inside = self.rest[1..].split(']').next().unwrap_or_default();
+                    match !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
+                        true => self.refuse(Refused::External)?,
+                        false => self.refuse(Refused::Structured)?,
+                    }
+                    self.bracketed()?;
+                }
+                '(' | '{' => {
+                    let listing = first == '{' || std::mem::take(&mut self.called);
+                    self.groups.push(listing);
+                    self.copy(1);
+                }
+                ')' | '}' => {
+                    self.groups.pop();
+                    self.copy(1);
+                }
+                ',' => {
+                    if self.groups.last() != Some(&true) {
+                        self.refuse(Refused::Union)?;
+                    }
+                    self.copy(1);
+                }
                 '#' => self.error(),
                 '$' if self.rest[1..].starts_with(|ch: char| ch.is_ascii_digit()) => {
                     self.digits()?;
@@ -201,10 +385,28 @@ impl Translation<'_> {
         self.rest = &self.rest[length..];
     }
 
-    /// Put `spelled` for the first `length` bytes.
-    fn put(&mut self, length: usize, spelled: impl FnOnce(Cell) -> String) {
-        self.out.push_str(&spelled(self.at));
+    /// Put `reference` for the first `length` bytes, or refuse where a
+    /// shift moves it off the sheet.
+    fn put(&mut self, length: usize, reference: Reference) -> Option<()> {
+        let spelled = match self.mode {
+            Mode::Form => reference.r1c1(self.at),
+            Mode::Shift { rows, columns } => match reference.moved(rows, columns) {
+                Some(spelled) => spelled,
+                None => return self.refuse(Refused::OffSheet),
+            },
+        };
+        self.out.push_str(&spelled);
         self.rest = &self.rest[length..];
+        Some(())
+    }
+
+    /// Stop the walk for `why` under a shift; a form goes on.
+    fn refuse(&mut self, why: Refused) -> Option<()> {
+        if let Mode::Form = self.mode {
+            return Some(());
+        }
+        self.refused = Some(why);
+        None
     }
 
     /// A string literal, its doubled quotes included.
@@ -234,6 +436,14 @@ impl Translation<'_> {
         }
         if !self.rest[at..].starts_with('!') {
             return None;
+        }
+        // A sheet's name holds neither `[` nor `:`, so either is another
+        // workbook's or a span of sheets.
+        let inside = &self.rest[1..at - 1];
+        if inside.contains('[') {
+            self.refuse(Refused::External)?;
+        } else if inside.contains(':') {
+            self.refuse(Refused::SpansSheets)?;
         }
         self.copy(at + 1);
         Some(())
@@ -279,7 +489,7 @@ impl Translation<'_> {
 
     /// A number, or a range of whole rows, `2:4`.
     fn digits(&mut self) -> Option<()> {
-        if self.rows() {
+        if self.rows()? {
             return Some(());
         } else if self.rest.starts_with('$') {
             // A `$` before digits is only ever a row.
@@ -306,17 +516,17 @@ impl Translation<'_> {
     }
 
     /// Put a range of whole rows, where what is left begins with one.
-    fn rows(&mut self) -> bool {
+    fn rows(&mut self) -> Option<bool> {
         let length = word_length(self.rest);
         let Some(second) = self.rest[length..].strip_prefix(':') else {
-            return false;
+            return Some(false);
         };
         let other = word_length(second);
         let (Some(first), Some(last)) = (row(&self.rest[..length]), row(&second[..other])) else {
-            return false;
+            return Some(false);
         };
-        self.put(length + 1 + other, |at| span(first, last, 'R', at.row()));
-        true
+        self.put(length + 1 + other, Reference::Rows(first, last))?;
+        Some(true)
     }
 
     /// A word: a function's name, a table's, a bare sheet prefix, a
@@ -326,8 +536,12 @@ impl Translation<'_> {
         let word = &self.rest[..length];
         let after = &self.rest[length..];
         match after.chars().next() {
-            Some('(') => self.copy(length),
+            Some('(') => {
+                self.called = true;
+                self.copy(length);
+            }
             Some('[') => {
+                self.refuse(Refused::Structured)?;
                 self.copy(length);
                 self.bracketed()?;
             }
@@ -337,18 +551,16 @@ impl Translation<'_> {
                     let other = word_length(second);
                     if other > 0 && second[other..].starts_with('!') {
                         // A prefix spanning sheets, `Sheet1:Sheet3!`.
+                        self.refuse(Refused::SpansSheets)?;
                         self.copy(length + 1 + other + 1);
                         return Some(());
                     }
                     if let (Some(first), Some(last)) = (column(word), column(&second[..other])) {
-                        self.put(length + 1 + other, |at| span(first, last, 'C', at.column()));
-                        return Some(());
+                        return self.put(length + 1 + other, Reference::Columns(first, last));
                     }
                 }
                 match cell(word) {
-                    Some((column, row)) => self.put(length, |at| {
-                        row.spelled('R', at.row()) + &column.spelled('C', at.column())
-                    }),
+                    Some((column, row)) => self.put(length, Reference::Cell { column, row })?,
                     None => self.copy(length),
                 }
             }

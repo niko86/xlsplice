@@ -51,9 +51,9 @@ pub struct Case {
 #[serde(deny_unknown_fields)]
 pub struct CaseCell {
     pub at: String,
-    formula: Option<String>,
+    pub formula: Option<String>,
     #[serde(default)]
-    role: Role,
+    pub role: Role,
     group: Option<u32>,
     range: Option<String>,
     #[serde(rename = "ref")]

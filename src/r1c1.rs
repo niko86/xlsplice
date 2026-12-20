@@ -59,7 +59,7 @@ pub fn shifted(text: &str, from: Cell, to: Cell) -> Result<String, Refused> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     OffSheet,
-    SpansSheets,
+    SheetPrefix,
     External,
     Structured,
     Union,
@@ -76,8 +76,8 @@ impl fmt::Display for Refused {
             Refused::OffSheet => f.write_str(
                 "A relative reference in the formula would move off the sheet, so it is not moved.",
             ),
-            Refused::SpansSheets => f.write_str(
-                "The formula has a reference that spans sheets, which Excel never shares, so it \
+            Refused::SheetPrefix => f.write_str(
+                "The formula has a reference with a sheet prefix, which Excel never shares, so it \
                  is not moved.",
             ),
             Refused::External => f.write_str(
@@ -437,13 +437,11 @@ impl<'a> Translation<'a> {
         if !self.rest[at..].starts_with('!') {
             return None;
         }
-        // A sheet's name holds neither `[` nor `:`, so either is another
-        // workbook's or a span of sheets.
-        let inside = &self.rest[1..at - 1];
-        if inside.contains('[') {
-            self.refuse(Refused::External)?;
-        } else if inside.contains(':') {
-            self.refuse(Refused::SpansSheets)?;
+        // A sheet's name holds no `[`, so one is another workbook's. Any
+        // other prefix, one sheet or several, is a 3D reference to MS-XLS.
+        match self.rest[1..at - 1].contains('[') {
+            true => self.refuse(Refused::External)?,
+            false => self.refuse(Refused::SheetPrefix)?,
         }
         self.copy(at + 1);
         Some(())
@@ -545,13 +543,16 @@ impl<'a> Translation<'a> {
                 self.copy(length);
                 self.bracketed()?;
             }
-            Some('!') => self.copy(length + 1),
+            Some('!') => {
+                self.refuse(Refused::SheetPrefix)?;
+                self.copy(length + 1);
+            }
             _ => {
                 if let Some(second) = after.strip_prefix(':') {
                     let other = word_length(second);
                     if other > 0 && second[other..].starts_with('!') {
                         // A prefix spanning sheets, `Sheet1:Sheet3!`.
-                        self.refuse(Refused::SpansSheets)?;
+                        self.refuse(Refused::SheetPrefix)?;
                         self.copy(length + 1 + other + 1);
                         return Some(());
                     }

@@ -1972,7 +1972,10 @@ fn promotions() -> Vec<Promotion> {
                 ("B3", child),
             ]),
         },
-        // A1's C1 and D$1 move one column right from A1 to B1.
+        // A1's C1 and D$1 move one column right from A1 to B1. Promoted in
+        // row order, B1 has A2 and A3 left of it, and the box of what is left
+        // keeps A1, the target, as its top-left corner though A1 is no longer
+        // in the group.
         Promotion {
             what: "(c) a two-dimensional group, children left of the new master".to_owned(),
             old_master: "A1".to_owned(),
@@ -1994,10 +1997,10 @@ fn promotions() -> Vec<Promotion> {
             ]),
         },
         Promotion {
-            what: "(d) a group of two, leaving a master over one cell".to_owned(),
+            what: "(d) a group of two, leaving a plain formula".to_owned(),
             old_master: "B1".to_owned(),
             before: cells(&[("B1", &shared_master("A1*2", "B1:B2")), ("B2", child)]),
-            after: cells(&[("B1", value), ("B2", &shared_master("A2*2", "B2"))]),
+            after: cells(&[("B1", value), ("B2", "<f>A2*2</f><v>0</v>")]),
         },
     ];
     for case in formula_cases::read(PUBLISHED).expect("the published file is read") {

@@ -33,8 +33,10 @@ pub fn by_hand(case: &str) -> (Hand, Hand) {
         "whole columns copied along and across" => (Moved("SUM(B:B)"), Moved("SUM(A:A)")),
         // A2 SUM(1:1) -> B4: rows move two; to A1 row 0.
         "whole rows copied along and across" => (Moved("SUM(3:3)"), No(Refused::OffSheet)),
-        "a bare sheet prefix" => (Moved("Sheet2!B3"), Moved("Sheet2!A1")),
-        "a quoted sheet prefix" => (Moved("'My Sheet'!B3"), Moved("'My Sheet'!A1")),
+        // Any sheet prefix is refused, as MS-XLS counts it a 3D reference,
+        // which Excel never shares (decided for #156, 2026-12-20).
+        "a bare sheet prefix" => (No(Refused::SheetPrefix), No(Refused::SheetPrefix)),
+        "a quoted sheet prefix" => (No(Refused::SheetPrefix), No(Refused::SheetPrefix)),
         "a defined name that looks like a cell" => (Moved("A1_rate*B3"), Moved("A1_rate*A1")),
         // Excel never shares a structured reference (#156), so it is refused.
         "a table column that looks like a cell" => {

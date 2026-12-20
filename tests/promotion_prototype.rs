@@ -43,14 +43,14 @@ fn probes() -> Vec<(
             "SUM(Sheet1:Sheet3!B3)",
             "C3",
             "D5",
-            No(Refused::SpansSheets),
+            No(Refused::SheetPrefix),
             None,
         ),
         (
             "SUM('Sheet 1:Sheet 3'!B3)",
             "C3",
             "D5",
-            No(Refused::SpansSheets),
+            No(Refused::SheetPrefix),
             None,
         ),
         ("SUM((A1,B1))", "C3", "D5", No(Refused::Union), None),
@@ -110,20 +110,20 @@ fn probes() -> Vec<(
             "Sheet2!Rate*Sheet2!$A1",
             "C3",
             "D5",
-            Moved("Sheet2!Rate*Sheet2!$A3"),
+            No(Refused::SheetPrefix),
             None,
         ),
         // A1 from B2 is one up and one left, so from the last cell too.
         ("A1", "B2", "XFD1048576", Moved("XFC1048575"), None),
         ("$A1", "B2", "XFD1048576", Moved("$A1048575"), None),
-        // A known blind spot of the walk: the second sheet prefix is read
-        // as a span of sheets, so it is refused where Excel would move it.
+        // Once a blind spot of the walk, which read the second prefix as a
+        // span of sheets; now any prefix is refused, so it is refused right.
         (
             "Sheet1!A1:Sheet1!B2",
             "C3",
             "D5",
-            Moved("Sheet1!B3:Sheet1!C4"),
-            Some("refused as spanning sheets: safe, not wrong"),
+            No(Refused::SheetPrefix),
+            None,
         ),
         // A known blind spot: with a space before its bracket LOG10 is read
         // as the cell LOG10, and moved. Excel 2007 and later reads LOG10 as
@@ -220,7 +220,7 @@ fn every_corpus_group_promotes_its_next_child() {
     let mut counts: BTreeMap<String, u64> = [
         "refused: guard failed",
         "refused: OffSheet",
-        "refused: SpansSheets",
+        "refused: SheetPrefix",
         "refused: External",
         "refused: Structured",
         "refused: Union",

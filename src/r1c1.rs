@@ -13,13 +13,15 @@
 //! form, as Excel for Mac 16.118 gave them in the #142 run. A structured
 //! reference's selector is copied as written. A word, a `:`, a second word
 //! and a `!` are a prefix spanning sheets, `Sheet1:Sheet3!`, copied as
-//! written, unless the first word spells a cell. Then they are a range whose
-//! second end has a prefix of its own, and each end is spelled relative with
-//! its prefix kept: `SUM(A1:Inputs!B2)` in D1 is `SUM(RC[-3]:Inputs!R[1]C[-2])`,
-//! as Excel for Mac 16.118 gave it in the #158 run (issuecomment-7910186741),
-//! with or without a prefix on the first end. That a sheet named like a cell
-//! is always quoted, so that a bare word spelling a cell is never a sheet's
-//! name, is inferred, not seen. The same run showed that Excel reads
+//! written, unless the first word spells a cell. Then they are two cells
+//! joined by `:`, the second with a sheet prefix of its own, and each cell is
+//! spelled relative with its prefix kept: `SUM(A1:Inputs!B2)` in D1 is
+//! `SUM(RC[-3]:Inputs!R[1]C[-2])`, as Excel for Mac 16.118 gave it in the
+//! #158 run (issuecomment-7910186741), with or without a prefix on the first
+//! cell. That a sheet named like a cell is always quoted, so that a bare word
+//! spelling a cell is never a sheet's name, is inferred, not seen; it is what
+//! [`crate::reference::quote_sheet_name`] assumes when xlsplice writes a
+//! sheet's name. The same run showed that Excel reads
 //! `LOG10 (A1)` as the cell LOG10, the space being the intersection
 //! operator, as the walk does. Text it cannot read through,
 //! such as a string with no closing quote, has no R1C1 form here, and the
@@ -112,8 +114,10 @@ pub enum Refused {
     /// A union of references: the bracket holding it.
     Union(String),
     /// A name spelled like a cell, then whitespace and a bracket. Excel reads
-    /// it as a cell and an intersection, as the walk does (#158), but this
-    /// refusal is kept until a ticket of its own decides to lift it.
+    /// it as a cell and an intersection, as the walk does (#158). It is still
+    /// refused, because the refusals are drawn around what Excel puts in a
+    /// shared formula (ADR-0014), and no formula of the corpus holds it
+    /// (#158's count of 2026-12-20).
     BeforeBracket(String),
     /// A reference whose moved row or column is off the sheet. It is not
     /// wrapped round the sheet's edge and not written as `#REF!`.
@@ -144,8 +148,8 @@ impl fmt::Display for Refused {
             Refused::Union(union) => write!(f, "the reference union {union}"),
             Refused::BeforeBracket(name) => write!(
                 f,
-                "{name} before whitespace and a bracket, which xlsplice cannot yet tell from a \
-                 function (#158)"
+                "{name} before whitespace and a bracket, an intersection that xlsplice does not \
+                 move (#158)"
             ),
             Refused::OffSheet(reference) => write!(
                 f,
@@ -628,12 +632,13 @@ impl<'a> Translation<'a> {
                 self.copy(length + 1);
             }
             _ => {
+                let spelled = cell(word);
                 if let Some(second) = after.strip_prefix(':') {
                     let other = word_length(second);
-                    if other > 0 && second[other..].starts_with('!') && cell(word).is_none() {
+                    if other > 0 && second[other..].starts_with('!') && spelled.is_none() {
                         // A prefix spanning sheets, `Sheet1:Sheet3!`. A word
-                        // that spells a cell is instead a range's first end,
-                        // its second end prefixed, as in `A1:Inputs!B2`
+                        // that spells a cell is instead the first of two
+                        // cells, the second prefixed, as in `A1:Inputs!B2`
                         // (#158).
                         let prefix = length + 1 + other + 1;
                         self.refuse(Refused::SheetPrefix(self.rest[..prefix].to_owned()))?;
@@ -644,7 +649,7 @@ impl<'a> Translation<'a> {
                         return self.put(length + 1 + other, Reference::Columns(first, last));
                     }
                 }
-                match cell(word) {
+                match spelled {
                     Some((column, row)) => {
                         if after.starts_with(char::is_whitespace)
                             && after.trim_start().starts_with('(')
@@ -734,9 +739,9 @@ mod tests {
         ("'My Sheet'!A1", "C3", "'My Sheet'!R[-2]C[-2]"),
         ("'Year''s'!$C$3", "C3", "'Year''s'!R3C3"),
         ("SUM(Sheet1:Sheet3!B3)", "C3", "SUM(Sheet1:Sheet3!RC[-1])"),
-        // A range whose second end has a prefix of its own: each end is
-        // spelled relative and keeps its prefix as written, whether the
-        // first end has one and whether the two name one sheet (#158).
+        // Two cells joined by `:`, the second with a prefix of its own: each
+        // is spelled relative and keeps its prefix as written, whether the
+        // first has one and whether the two prefixes name one sheet (#158).
         ("SUM(A1:Inputs!B2)", "D1", "SUM(RC[-3]:Inputs!R[1]C[-2])"),
         (
             "SUM(Inputs!A1:Inputs!B2)",
@@ -913,7 +918,7 @@ mod tests {
             "D5",
             Err("SheetPrefix(\"Sheet1:Sheet3!\")"),
         ),
-        // A range's first end that spells a cell is no prefix (#158).
+        // A word that spells a cell before `:` is no prefix (#158).
         (
             "SUM(A1:Inputs!B2)",
             "C3",

@@ -41,7 +41,9 @@ fn untimed(line: &str) -> String {
     };
     let digits = |part: &str| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit());
     match number.split_once('.') {
-        Some((whole, tenths)) if digits(whole) && digits(tenths) => format!("{words} in <t> s"),
+        Some((whole, fraction)) if digits(whole) && digits(fraction) => {
+            format!("{words} in <t> s")
+        }
         _ => line.to_owned(),
     }
 }
@@ -53,6 +55,10 @@ fn said(args: &[&str]) -> Vec<String> {
     stderr(&out).lines().map(untimed).collect()
 }
 
+/// The two lines before these are the run's and the batch's, and say nothing
+/// of phases. A batch this small is done long before a progress line's
+/// interval has passed, so every line it says between them is one ending a
+/// phase.
 #[test]
 fn a_write_under_verbose_ends_each_of_its_three_phases_with_its_time() {
     let workspace = Workspace::new("verbose-write");
@@ -145,32 +151,6 @@ fn verbose_leaves_the_json_envelope_byte_for_byte_as_it_was() {
     assert_eq!(without.stdout, with.stdout);
 }
 
-/// A progress line comes only once a phase has run for the interval since the
-/// last line, and a batch this small is done long before two seconds: every
-/// line `-v` says is one that ends a phase, or one of the lines it said before
-/// this change.
-#[test]
-fn a_short_batch_says_no_line_of_progress() {
-    let workspace = Workspace::new("verbose-short");
-    let package = workspace.copy_of("feature.xlsx");
-    let batch = workspace.file("batch.json", numbers(50).as_bytes());
-
-    let lines = said(&[
-        "-v",
-        "apply",
-        package.to_str().unwrap(),
-        batch.to_str().unwrap(),
-    ]);
-
-    assert_eq!(lines.len(), 7, "{lines:#?}");
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.starts_with("deciding") || line.starts_with("writing:")),
-        "{lines:#?}"
-    );
-}
-
 /// With an interval of nothing, every point a phase reports from is past it,
 /// so the lines of progress the interval holds back are all said: deciding
 /// says which operation it is resolving, then which it has reached and the
@@ -206,7 +186,7 @@ fn progress_is_said_by_each_phase_once_its_interval_has_passed() {
         format!("deciding: 1 of 2 operations ({SHEET1})"),
         format!("deciding: 2 of 2 operations ({SHEET1})"),
         "deciding: settling the batch".to_owned(),
-        format!("writing: {SHEET1}, 0 kB of it so far"),
+        format!("writing the result: {SHEET1}, 0 kB of it so far"),
     ] {
         assert!(said.contains(&line), "{line:?} not in {said:#?}");
     }
@@ -251,11 +231,11 @@ fn writing_says_how_much_of_its_part_it_has_written() {
     let said = said.into_inner();
     let written: Vec<&String> = said
         .iter()
-        .filter(|line| line.starts_with("writing: "))
+        .filter(|line| line.starts_with("writing the result: "))
         .collect();
     assert_eq!(
         written.first().map(|line| line.as_str()),
-        Some(format!("writing: {SHEET1}, 0 kB of it so far").as_str()),
+        Some(format!("writing the result: {SHEET1}, 0 kB of it so far").as_str()),
         "{said:#?}"
     );
     assert!(

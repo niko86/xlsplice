@@ -56,6 +56,13 @@
 //! rather than copied byte for byte (ADR-0001), so rebuilding a package whose
 //! parts all still say what they said would change the file without changing
 //! what it holds. Leaving it alone is what makes re-running a hydration safe.
+//!
+//! A batch is run in three phases, opening the package, deciding the batch
+//! and writing the result, and each says on the [`Progress`] it is given how
+//! far it has got and how long it took (#169). Deciding says so between one
+//! operation and the next and before each settlement, and writing as each
+//! part with edits is written, so a stretch inside one of those, or opening
+//! the package, says nothing until it ends.
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -1355,17 +1362,17 @@ impl<R: Read + Seek> Opened<R> {
     /// package already says what was asked for and is left alone; to another
     /// path, its own bytes are copied across, so the result is the input byte
     /// for byte rather than a container rebuilt around the same parts
-    /// (ADR-0003).
+    /// (ADR-0003). Whether anything was written.
     fn land(
         &mut self,
         path: &Path,
         destination: &Destination,
         content: &BTreeMap<String, Content>,
         writing: &mut Phase,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let to = destination.path(path);
         match (content.is_empty(), destination) {
-            (true, Destination::InPlace) => Ok(()),
+            (true, Destination::InPlace) => Ok(false),
             (true, Destination::Out(_)) => {
                 let cannot_copy = |err: std::io::Error| {
                     Error::internal(format!(
@@ -1379,11 +1386,13 @@ impl<R: Read + Seek> Opened<R> {
                         .map(drop)
                         .map_err(cannot_copy)
                 })
+                .map(|()| true)
             }
             // Written into the temporary file the rename publishes, part by
             // part, rather than built whole first (ADR-0012).
             (false, _) => {
                 atomic::replace_with(to, path, |out| self.package.rebuild(content, out, writing))
+                    .map(|()| true)
             }
         }
     }
@@ -1587,13 +1596,12 @@ impl Decided {
     /// writing took.
     pub fn write(mut self, destination: &Destination, progress: &Progress) -> Result<Report> {
         let mut writing = progress.phase();
-        self.opened
+        let wrote = self
+            .opened
             .land(&self.path, destination, &self.content, &mut writing)?;
-        writing.ended(|took| match (self.content.is_empty(), destination) {
-            (true, Destination::InPlace) => {
-                format!("wrote nothing, since no part changed, in {took}")
-            }
-            _ => format!("wrote {} in {took}", destination.path(&self.path).display()),
+        writing.ended(|took| match wrote {
+            false => format!("wrote nothing, since no part changed, in {took}"),
+            true => format!("wrote {} in {took}", destination.path(&self.path).display()),
         });
         Ok(self.report(destination, false))
     }
@@ -3286,11 +3294,7 @@ mod tests {
             let mut out = std::io::Cursor::new(Vec::new());
             opened
                 .package
-                .rebuild(
-                    &applied.content,
-                    &mut out,
-                    &mut crate::progress::Progress::OFF.phase(),
-                )
+                .rebuild(&applied.content, &mut out, &mut Progress::OFF.phase())
                 .expect("the package is written");
             (reads, whole, streamed, out.into_inner())
         };
@@ -3345,11 +3349,7 @@ mod tests {
             let mut out = std::io::Cursor::new(Vec::new());
             opened
                 .package
-                .rebuild(
-                    &applied.content,
-                    &mut out,
-                    &mut crate::progress::Progress::OFF.phase(),
-                )
+                .rebuild(&applied.content, &mut out, &mut Progress::OFF.phase())
                 .expect("the package is written");
             (reads, whole, streamed, out.into_inner())
         };
@@ -3380,11 +3380,7 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         opened
             .package
-            .rebuild(
-                &applied.content,
-                &mut out,
-                &mut crate::progress::Progress::OFF.phase(),
-            )
+            .rebuild(&applied.content, &mut out, &mut Progress::OFF.phase())
             .expect("the package is written");
         let bytes = out.into_inner();
         let sheet = crate::package::Package::of(bytes.clone())
@@ -3521,7 +3517,7 @@ mod tests {
                     let mut out = std::io::Cursor::new(Vec::new());
                     opened
                         .package
-                        .rebuild(&applied.content, &mut out, &mut crate::progress::Progress::OFF.phase())
+                        .rebuild(&applied.content, &mut out, &mut Progress::OFF.phase())
                         .expect("the package is written");
                     Package::of(out.into_inner())
                         .and_then(|mut rebuilt| rebuilt.read_part_text(SHEET_PART).map(str::to_owned))

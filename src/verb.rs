@@ -34,34 +34,9 @@ use crate::workbook::Workbook;
 /// The operand that means stdin rather than a path.
 const STDIN: &str = "-";
 
-/// Where a verb says what it is doing, when anyone is listening.
-///
-/// `--verbose` is the only thing that listens, so the ordinary run and every
-/// test pass [`Trace::Off`] and the lines cost nothing. It is a sink rather
-/// than a flag because the tracing happens *inside* a verb, a dozen times
-/// over: what part was opened, how many were in the package, what a batch is
-/// pointed at, what it changed. Moved to the edges those lines would be lost.
-pub enum Trace<'a> {
-    /// Nobody is listening.
-    Off,
-    /// Say it to this.
-    To(&'a dyn Fn(&str)),
-}
-
-impl Trace<'_> {
-    /// Say what is happening, if anyone asked to hear it.
-    pub fn say(&self, message: &str) {
-        if let Trace::To(sink) = self {
-            sink(message);
-        }
-    }
-
-    /// Whether anyone is listening, for a caller that would otherwise work
-    /// out what to say for nobody.
-    pub fn listening(&self) -> bool {
-        matches!(self, Trace::To(_))
-    }
-}
+/// Where a verb says what it is doing: [`crate::progress`]'s, since a batch
+/// says how far it has got through it from the layers below the verbs.
+pub use crate::progress::Trace;
 
 /// Open a package and read its workbook: what every read verb starts with.
 ///
@@ -532,19 +507,5 @@ mod tests {
 
         assert_eq!(err.code(), ErrorCode::Unreadable);
         assert!(err.message().contains("no-such-batch.json"), "{err}");
-    }
-
-    /// Nobody is listening by default, and a verb that says something into
-    /// [`Trace::Off`] is saying it to nothing at all.
-    #[test]
-    fn a_trace_nobody_asked_for_says_nothing() {
-        let said = std::cell::RefCell::new(Vec::new());
-        let sink = |message: &str| said.borrow_mut().push(message.to_owned());
-
-        Trace::Off.say("into the void");
-        assert!(said.borrow().is_empty());
-
-        Trace::To(&sink).say("out loud");
-        assert_eq!(said.borrow().as_slice(), ["out loud"]);
     }
 }

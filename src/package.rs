@@ -31,7 +31,10 @@
 //! the container as it is when the rebuild starts, and refuses one whose
 //! parts are no longer the parts that were read. Which file that is, and
 //! putting it somewhere safely, is another level altogether, and lives in
-//! [`crate::atomic`].
+//! [`crate::atomic`]. While a part is written with its edits, the rebuild
+//! tells the [`Phase`] writing the result which part it is and how much of it
+//! is written, so that `--verbose` can say so (#169); how it is said is
+//! [`crate::progress`]'s.
 //!
 //! What a package sits on is the caller's to choose: the container is read
 //! through anything that reads and seeks. [`Package::open`] puts one on a
@@ -418,12 +421,7 @@ impl<R: Read + Seek> Package<R> {
                     writer
                         .start_file(&part, options)
                         .map_err(|err| cannot_write(&err))?;
-                    let mut into = Reporting {
-                        out: &mut writer,
-                        part: &part,
-                        written: 0,
-                        writing: &mut *writing,
-                    };
+                    let mut into = writing.writing(&part, &mut writer);
                     fill(holds, &mut entry, &mut into, |err| cannot_write(&err))?;
                 }
             }
@@ -503,42 +501,6 @@ fn fill(
         Content::Bytes(bytes) => out.write_all(bytes).map_err(cannot),
         Content::Through(through) => through(stored, out),
         Content::Gone => Ok(()),
-    }
-}
-
-/// A part being written, saying which it is and how much of it has been
-/// written to the phase writing it, each time some of it is written and the
-/// phase's interval has passed: one part can hold most of a package, and take
-/// most of the time spent writing it.
-struct Reporting<'w, 'p, W> {
-    out: &'w mut W,
-    part: &'w str,
-    /// The bytes of the part written so far, before compression.
-    written: u64,
-    writing: &'w mut Phase<'p>,
-}
-
-impl<W: Write> Write for Reporting<'_, '_, W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let (part, written) = (self.part, self.written);
-        self.writing
-            .reached(|| format!("writing: {part}, {} of it so far", size(written)));
-        let wrote = self.out.write(bytes)?;
-        self.written += wrote as u64;
-        Ok(wrote)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
-    }
-}
-
-/// `bytes` as a trace says a size: in whole kilobytes below a megabyte, and in
-/// megabytes to one place above it.
-fn size(bytes: u64) -> String {
-    match bytes < 1_000_000 {
-        true => format!("{} kB", bytes / 1000),
-        false => format!("{:.1} MB", bytes as f64 / 1e6),
     }
 }
 

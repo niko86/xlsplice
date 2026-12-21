@@ -18,7 +18,8 @@
 //! Each size of a shape runs over a package of its own, built from the
 //! feature fixture with as many rows as the batch names, so that work done
 //! once for each operation over the whole sheet grows with the square too,
-//! as it does when a batch writes every row of a sheet. The sizes are picked
+//! as it does when a batch writes every row of a sheet. The one shape that
+//! writes into rows the sheet does not hold runs over the fixture itself. The sizes are picked
 //! so that each shape takes about a second on a debug build, since CI runs
 //! the suite.
 
@@ -63,6 +64,16 @@ fn batch_of(operations: impl Iterator<Item = serde_json::Value>) -> Batch {
         .expect("the test writes a batch")
 }
 
+/// The last row of `k` rows from [`FIRST`].
+fn last_row(k: usize) -> u32 {
+    rows(k).last().expect("a size holds a row")
+}
+
+/// The batch of the one operation `operation`.
+fn one_operation(operation: serde_json::Value) -> Batch {
+    batch_of(std::iter::once(operation))
+}
+
 /// The least time of three runs of `batch` over `package`, each written to
 /// `out` over the last, so that one slow run on a busy machine does not
 /// decide it. Every operation must change something, so that what is timed
@@ -93,9 +104,10 @@ const AT_MOST: f64 = 6.0;
 /// on threads of their own, are not timed against each other.
 static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The package and the batch `case_at` builds in `workspace` for `n` and
-/// for `4n`, the second taking at most [`AT_MOST`] times as long as the
-/// first. `what` names the shape in the failure.
+/// Times the package and the batch that `case_at` builds in the workspace
+/// for a size, at `n` and at `4n`, and asserts that the second took at most
+/// [`AT_MOST`] times as long as the first. `what` names the shape in the
+/// failure.
 fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (PathBuf, Batch)) {
     let workspace = Workspace::new(what);
     let out = workspace.dir().join("out.xlsx");
@@ -119,7 +131,7 @@ fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (
 
 /// The shape #168 reported, and the only one this suite timed before #173.
 #[test]
-fn a_formula_set_into_each_row_the_sheet_holds() {
+fn formula_sets_into_each_row_the_sheet_holds_grow_with_their_number() {
     grows_linearly("formula sets into rows held", 1000, |workspace, k| {
         let package = with_rows(workspace, k, number_and_formula);
         let batch = batch_of(rows(k).map(|r| {
@@ -132,9 +144,9 @@ fn a_formula_set_into_each_row_the_sheet_holds() {
     });
 }
 
-/// Each row is an insertion: the feature fixture holds no row past 6.
+/// Each row is an insertion: the feature fixture holds no row past 7.
 #[test]
-fn a_set_into_rows_the_sheet_does_not_hold() {
+fn sets_into_rows_the_sheet_does_not_hold_grow_with_their_number() {
     grows_linearly("sets into rows not held", 4000, |workspace, k| {
         let batch = batch_of(rows(k).map(|r| {
             serde_json::json!({
@@ -147,7 +159,7 @@ fn a_set_into_rows_the_sheet_does_not_hold() {
 }
 
 #[test]
-fn a_clear_of_single_cells_over_formulas() {
+fn clears_of_single_formula_cells_grow_with_their_number() {
     grows_linearly("clears of formula cells", 1000, |workspace, k| {
         let package = with_rows(workspace, k, number_and_formula);
         let batch = batch_of(rows(k).map(|r| {
@@ -168,7 +180,7 @@ fn a_clear_of_single_cells_over_formulas() {
 /// 4,000 took 2.6 s to 4.1 s, 12.9 to 17.3 times as long.
 #[test]
 #[ignore = "promotions grow with the square of their number (#TBD)"]
-fn a_promotion_at_each_of_many_masters() {
+fn promotions_at_many_masters_grow_with_their_number() {
     grows_linearly("promotions", 1000, |workspace, k| {
         let package = with_rows(workspace, k, |r| {
             let group = r - FIRST + 1;
@@ -186,22 +198,12 @@ fn a_promotion_at_each_of_many_masters() {
     });
 }
 
-/// The last row of `k` rows from [`FIRST`].
-fn last(k: usize) -> u32 {
-    rows(k).last().expect("a size holds a row")
-}
-
-/// The batch of the one operation `operation`.
-fn one(operation: serde_json::Value) -> Batch {
-    batch_of(std::iter::once(operation))
-}
-
 #[test]
-fn a_range_clear() {
+fn a_range_clear_grows_with_its_cells() {
     grows_linearly("a range clear over formulas", 1000, |workspace, k| {
         let package = with_rows(workspace, k, number_and_formula);
-        let batch = one(serde_json::json!({
-            "op": "clear", "range": format!("Inputs!C{FIRST}:C{}", last(k)),
+        let batch = one_operation(serde_json::json!({
+            "op": "clear", "range": format!("Inputs!C{FIRST}:C{}", last_row(k)),
             "replace_formula": true,
         }));
         (package, batch)
@@ -211,12 +213,12 @@ fn a_range_clear() {
 /// Two columns, the first over numbers and the second into cells the rows
 /// do not hold.
 #[test]
-fn a_block() {
+fn a_block_grows_with_its_cells() {
     grows_linearly("a block", 1000, |workspace, k| {
         let package = with_rows(workspace, k, number_and_formula);
         let text: String = rows(k).map(|r| format!("{},{r}\n", r + 1)).collect();
         let csv = workspace.file(&format!("block-{k}.csv"), text.as_bytes());
-        let batch = one(serde_json::json!({
+        let batch = one_operation(serde_json::json!({
             "op": "set", "target": format!("Inputs!A{FIRST}"), "type": "number",
             "csv": csv.to_str().expect("a temporary path is text"),
         }));
@@ -225,11 +227,11 @@ fn a_block() {
 }
 
 #[test]
-fn a_formula_set_over_a_range() {
+fn a_formula_set_over_a_range_grows_with_its_cells() {
     grows_linearly("a formula set over a range", 1000, |workspace, k| {
         let package = with_rows(workspace, k, number_and_formula);
-        let batch = one(serde_json::json!({
-            "op": "set", "range": format!("Inputs!B{FIRST}:B{}", last(k)), "type": "formula",
+        let batch = one_operation(serde_json::json!({
+            "op": "set", "range": format!("Inputs!B{FIRST}:B{}", last_row(k)), "type": "formula",
             "value": format!("A{FIRST}*2"),
         }));
         (package, batch)
@@ -239,21 +241,21 @@ fn a_formula_set_over_a_range() {
 /// One shared formula, its master at the top of D and a child in each row
 /// below it.
 #[test]
-fn a_group_write() {
+fn a_group_write_grows_with_its_members() {
     grows_linearly("a group write", 1000, |workspace, k| {
         let package = with_rows(workspace, k, |r| {
             let formula = match r {
                 FIRST => format!(
                     r#"<f t="shared" ref="D{FIRST}:D{}" si="1">A{r}+1</f>"#,
-                    last(k)
+                    last_row(k)
                 ),
                 _ => r#"<f t="shared" si="1"/>"#.to_owned(),
             };
             format!(r#"<c r="A{r}"><v>{r}</v></c><c r="D{r}">{formula}<v>0</v></c>"#)
         });
-        let batch = one(serde_json::json!({
+        let batch = one_operation(serde_json::json!({
             "op": "set", "target": format!("Inputs!D{FIRST}"),
-            "group": format!("D{FIRST}:D{}", last(k)), "type": "formula",
+            "group": format!("D{FIRST}:D{}", last_row(k)), "type": "formula",
             "value": format!("A{FIRST}*3"), "replace_formula": true,
         }));
         (package, batch)

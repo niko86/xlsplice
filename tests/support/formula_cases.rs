@@ -192,7 +192,7 @@ fn package_with_sheet(sheet: String) -> Copied {
 /// else: each a cell and what its element holds between its tags, given in
 /// part order. For a shape no case holds, such as a shared formula a test
 /// promotes (#156).
-pub fn package_of_cells(cells: &[(&str, &str)]) -> Copied {
+pub fn package_of_cells(cells: &[(String, String)]) -> Copied {
     let mut rows = String::new();
     let mut last = None;
     for (at, inner) in cells {

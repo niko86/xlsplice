@@ -247,10 +247,10 @@ fn a_formula_over_a_formula_is_refused_as_a_value_over_one_is() {
             true,
             "operation at index 0 (set Inputs!E2): xl/worksheets/sheet1.xml: \
              cell Inputs!E2 carries the formula shared \
-             across E2:E5; overwriting it would orphan the rest of the range. In a batch, \
-             \"promote\": true hands the group to the first member left, and \"group\": \
-             \"E2:E5\" on a formula gives every member the new text, each with \
-             \"replace_formula\": true; otherwise write to a cell outside it.",
+             across E2:E5; overwriting it would orphan the rest of the range. In a batch with \
+             \"replace_formula\": true, \"promote\": true hands the group to the first member \
+             left, and \"group\": \"E2:E5\" on a formula gives every member the new text; \
+             otherwise write to a cell outside it.",
         ),
     ] {
         let (exit, message) = refused_set("feature.xlsx", target, "A1+1", replace);

@@ -10,7 +10,7 @@
 //! would sit happily beside these, but it has to be reachable from outside
 //! this binary to be watched working, so it lives in [`xlsplice::crash`].
 
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::process::ExitCode;
 
 use xlsplice::answer::Answer;
@@ -98,20 +98,54 @@ impl Out {
 /// failure of the run (#171). The outcome was decided before its answer was
 /// written, and a write verb's package has landed, so the run exits with the
 /// code it came to and says nothing: only the rest of the answer is lost, and
-/// the reader chose that. Any other failure to write panics with the words
-/// `print!` panicked with when this was `print!`, though from here rather
-/// than from inside the standard library, and the panic hook takes it from
-/// there.
+/// the reader chose that. It is the broken pipe of stdout's own writes that
+/// counts, not one from stderr: a closed stderr is not the reader of the answer
+/// stopping, and is reported as any other failure is. Any other failure to
+/// write panics with the words `print!` panicked with when this was `print!`,
+/// though from here rather than from inside the standard library, and the
+/// panic hook takes it from there.
 fn write(outcome: xlsplice::Result<Answer>, mode: OutputMode) -> ExitCode {
     let came_to = exit_code(&outcome);
-    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut stdout = Watched {
+        stream: std::io::BufWriter::new(std::io::stdout().lock()),
+        reader_stopped: false,
+    };
     let mut stderr = std::io::stderr().lock();
     let exit = render_to(outcome, mode, &mut stdout, &mut stderr)
         .and_then(|exit| stdout.flush().map(|()| exit))
-        .or_else(|err| match err.kind() {
-            ErrorKind::BrokenPipe => Ok(came_to),
-            _ => Err(err),
+        .or_else(|err| match stdout.reader_stopped {
+            true => Ok(came_to),
+            false => Err(err),
         })
         .unwrap_or_else(|err| panic!("failed printing to stdout: {err}"));
     ExitCode::from(exit)
+}
+
+/// Stdout, noting whether one of its own writes met a broken pipe, which is
+/// how [`write`] tells the reader of the answer stopping from a failure on
+/// stderr that has the same kind.
+struct Watched<W> {
+    stream: W,
+    reader_stopped: bool,
+}
+
+impl<W> Watched<W> {
+    fn note<T>(&mut self, written: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &written {
+            self.reader_stopped |= err.kind() == ErrorKind::BrokenPipe;
+        }
+        written
+    }
+}
+
+impl<W: Write> Write for Watched<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.stream.write(bytes);
+        self.note(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let flushed = self.stream.flush();
+        self.note(flushed)
+    }
 }

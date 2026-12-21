@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// Run the binary with `args` and both streams captured, so stdout is a pipe
@@ -129,6 +129,14 @@ pub fn crash(args: &[&str]) -> std::process::Output {
     output_within(&mut probe, CRASH_BOUND).unwrap_or_else(|overrun| panic!("{overrun}"))
 }
 
+/// The same, with `stdout` given to the probe in place of a pipe the test
+/// reads, for a test about what the hook does with a stdout it cannot write.
+pub fn crash_into(args: &[&str], stdout: Stdio) -> std::process::Output {
+    let mut probe = std::process::Command::new(crash_probe());
+    probe.args(args);
+    output_into(&mut probe, stdout, CRASH_BOUND).unwrap_or_else(|overrun| panic!("{overrun}"))
+}
+
 /// How long the crash probe has to panic and exit before its test gives up.
 const CRASH_BOUND: Duration = Duration::from_secs(30);
 
@@ -222,18 +230,26 @@ pub fn output_within(
     command: &mut std::process::Command,
     bound: Duration,
 ) -> Result<std::process::Output, Box<Overrun>> {
-    use std::process::Stdio;
+    output_into(command, Stdio::piped(), bound)
+}
 
+/// The same, with `stdout` given to the child rather than always a pipe. What
+/// is not a pipe the test holds is not read, and comes back empty.
+pub fn output_into(
+    command: &mut std::process::Command,
+    stdout: Stdio,
+    bound: Duration,
+) -> Result<std::process::Output, Box<Overrun>> {
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .expect("the child must be runnable");
 
     // Both streams are drained while the child runs, as `output` drains them,
     // so a child that writes more than a pipe holds is not what stops it.
-    let stdout = drain(child.stdout.take().expect("stdout was piped"));
+    let stdout = child.stdout.take().map(drain);
     let stderr = drain(child.stderr.take().expect("stderr was piped"));
 
     let Some(status) = wait_within(&mut child, bound) else {
@@ -256,13 +272,15 @@ pub fn output_within(
 
     Ok(std::process::Output {
         status,
-        stdout: stdout.join().expect("the stdout reader must not panic"),
+        stdout: stdout.map_or_else(Vec::new, |stdout| {
+            stdout.join().expect("the stdout reader must not panic")
+        }),
         stderr: stderr.join().expect("the stderr reader must not panic"),
     })
 }
 
 /// Read `stream` to its end on a thread of its own.
-fn drain(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+pub fn drain(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         stream

@@ -101,6 +101,12 @@
 //! file says. The three cases the file calls xlsplice's choice are printed
 //! and not judged.
 //!
+//! Then the promotions of #156, each written by `set` with `promote` over a
+//! group built in code, (a) to (f) by shape and (e) one for each formula
+//! case a group can hold: Excel must open the package before and after
+//! clean, read every cell the batch did not write with the same R1C1 form,
+//! and after a full calculation show it the same value.
+//!
 //! And one package that is not about writing at all (#61): cells spelling
 //! their protection each of the ways that issue lists, built in code, where
 //! Excel is asked not whether it opens the package but whether each cell is
@@ -117,9 +123,10 @@ use support::container::{
     CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK, WORKBOOK_RELS, part_text, parts,
 };
 use support::corpus;
-use support::formula_cases::{self, PUBLISHED, grouped, package_of};
+use support::formula_cases::{self, PUBLISHED, SHEET, grouped, package_of, package_of_cells};
 use support::library::op;
 use support::library::{envelope, under_json};
+use support::promotion::{batch, shapes};
 use support::workspace::{
     ARRAY_OVER_E1_G1, Copied, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
     Workspace, built, copy_from, copy_of, fixture,
@@ -1907,6 +1914,57 @@ fn a_group_given_new_text_over_a_hole_opens_clean_as_one_formula() {
         return;
     };
     assert_eq!(shown, [["6", "9", "8", "15"]]);
+}
+
+/// #156: every promotion of [`shapes`], written by `set` with `promote` into
+/// a package flagged to calculate fully on load. Excel must open the package
+/// before the write and after it clean, give every cell the batch did not
+/// write the same R1C1 form in both, and show it the same value. Every
+/// disagreement is gathered before the case fails, so a run names them all.
+#[test]
+#[ignore = "drives Excel"]
+fn excel_reads_every_cell_of_a_promoted_group_as_before() {
+    let mut disagreed = Vec::new();
+    for shape in shapes() {
+        let before = package_of_cells(&shape.before);
+        formula_written(
+            &before,
+            serde_json::json!([{"op": "calc", "full_calc_on_load": true}]),
+        );
+        let after = copy_from("oracle-156-promoted", &before);
+        formula_written(&after, batch(SHEET, &shape.written));
+        let kept: Vec<&str> = shape
+            .before
+            .iter()
+            .map(|(at, _)| at.as_str())
+            .filter(|at| !shape.written.iter().any(|written| written == at))
+            .collect();
+
+        let (Some(was), Some(now)) = (
+            r1c1_on_a_clean_open(&before, &kept, &format!("{}, before", shape.what)),
+            r1c1_on_a_clean_open(&after, &kept, &format!("{}, after", shape.what)),
+        ) else {
+            return;
+        };
+        let Some(shown) =
+            shown_on_clean_opens(&[("on", before), ("on", after)], &kept, &shape.what)
+        else {
+            return;
+        };
+        for (at, ((was, now), (showed, shows))) in kept
+            .iter()
+            .zip(was.iter().zip(&now).zip(shown[0].iter().zip(&shown[1])))
+        {
+            if was != now || showed != shows {
+                disagreed.push(format!(
+                    "{}: {at} had the form {was:?} showing {showed:?}, and has {now:?} showing \
+                     {shows:?}",
+                    shape.what
+                ));
+            }
+        }
+    }
+    assert!(disagreed.is_empty(), "{}", disagreed.join("\n"));
 }
 
 /// The formula cases whose grouping is xlsplice's choice and not Excel's

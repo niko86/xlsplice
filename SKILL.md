@@ -253,10 +253,11 @@ of the members no operation names as its range. It keeps its cached value and
 its calc chain entry; the target loses both. A group left with one member
 makes it a plain formula; with none left, because no other cell carries the
 group or every other member is written by the batch, the write is a formula
-replace. Refused, writing nothing: a formula holding a sheet prefix, another
-workbook's index, a structured reference, a union, a cell-shaped name before a
-space and a bracket, or a reference the move would take off the sheet; a cell
-that is no master; `promote` with `range`, `csv` or `group`. Every entry of a
+replace. It is refused, and writes nothing, where the formula holds a sheet
+prefix, another workbook's index, a structured reference, a union, a
+cell-shaped name before a space and a bracket, or a reference the move would
+take off the sheet; at a cell that is no master; and with `range`, `csv` or
+`group`. Every entry of a
 report holding a promotion carries `promoted`: `{"cell": "E3", "range":
 "E3:E5"}`, `range` null where the member became a plain formula, both null
 where nothing was promoted, and `null` on the other entries.

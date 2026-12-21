@@ -114,11 +114,14 @@ fn refused(package: &Path, operations: &[serde_json::Value]) -> (u8, String) {
 /// one, another part changed, or the answer other than the shape's.
 fn wrong(shape: &Shape) -> Option<String> {
     let package = package_of_cells(&shape.before);
-    let (written, answer) = promoted(&package, batch(SHEET, &shape.written).as_array()?);
+    let operations = batch(SHEET, &shape.written);
+    let (written, answer) = promoted(&package, operations.as_array().expect("a batch"));
     assert_only_these_differ(&package, &written, &[SHEET1]);
     let wanted = part_text(&package_of_cells(&shape.after), SHEET1);
     let got = part_text(&written, SHEET1);
-    let entries = answer["operations"].as_array()?;
+    let entries = answer["operations"]
+        .as_array()
+        .expect("an answer lists its operations");
     let answered: Vec<&serde_json::Value> =
         entries.iter().map(|entry| &entry["promoted"]).collect();
     let mut want_answered = vec![&shape.promoted];

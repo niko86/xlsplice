@@ -417,7 +417,11 @@ impl<'a> Translation<'a> {
                     self.copy(1);
                 }
                 ',' => {
-                    if let Some(union) = self.union() {
+                    // Only a shift asks, so that reading a form never scans
+                    // for where a bracket closes.
+                    if let Mode::Shift(_) = self.mode
+                        && let Some(union) = self.union()
+                    {
                         self.refuse(Refused::Union(union.to_owned()))?;
                     }
                     self.copy(1);

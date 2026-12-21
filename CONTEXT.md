@@ -167,7 +167,9 @@ _Avoid_: group cell, sibling
 The first _member_ left, in part order, becoming its _shared formula_'s
 master when the master leaves the group, so that the members left keep the
 formula they had. It carries the old master's formula moved from the old
-master's cell to its own (ADR-0014).
+master's cell to its own, and as its range the box of the members left: the
+least rectangle holding every member no operation of the batch names
+(ADR-0014).
 _Avoid_: split, unshare, detach, re-mastering
 
 **Group write**:

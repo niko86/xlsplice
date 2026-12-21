@@ -134,6 +134,7 @@ use support::workspace::{
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
 use xlsplice::batch::WriteType;
+use xlsplice::reference::Cell;
 use xlsplice::verb::{self, Trace};
 
 /// The four fixtures, which Excel saved and so must open clean.
@@ -1916,8 +1917,28 @@ fn a_group_given_new_text_over_a_hole_opens_clean_as_one_formula() {
     assert_eq!(shown, [["6", "9", "8", "15"]]);
 }
 
+/// `cells` in part order, with every other cell of `A1:H12` holding a
+/// number of its own, its row times 100 and its column, so that a member
+/// whose formula moved to the wrong cell shows another value.
+fn valued(cells: &[(String, String)]) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for row in 1..=12 {
+        for column in 1..=8 {
+            let at = Cell::new(column, row).expect("on the grid").a1();
+            match cells.iter().find(|(cell, _)| *cell == at) {
+                Some(held) => all.push(held.clone()),
+                None => all.push((at, format!("<v>{}</v>", row * 100 + column))),
+            }
+        }
+    }
+    let kept = all.iter().filter(|cell| cells.contains(cell)).count();
+    assert_eq!(kept, cells.len(), "every cell of a shape lies in A1:H12");
+    all
+}
+
 /// #156: every promotion of [`shapes`], written by `set` with `promote` into
-/// a package flagged to calculate fully on load. Excel must open the package
+/// a package flagged to calculate fully on load, with numbers around it
+/// ([`valued`]). Excel must open the package
 /// before the write and after it clean, give every cell the batch did not
 /// write the same R1C1 form in both, and show it the same value. Every
 /// disagreement is gathered before the case fails, so a run names them all.
@@ -1926,7 +1947,7 @@ fn a_group_given_new_text_over_a_hole_opens_clean_as_one_formula() {
 fn excel_reads_every_cell_of_a_promoted_group_as_before() {
     let mut disagreed = Vec::new();
     for shape in shapes() {
-        let before = package_of_cells(&shape.before);
+        let before = package_of_cells(&valued(&shape.before));
         formula_written(
             &before,
             serde_json::json!([{"op": "calc", "full_calc_on_load": true}]),

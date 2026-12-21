@@ -530,9 +530,9 @@ impl Operation {
             Some(at) => {
                 let written = self.written(opened.dates(), &at.address)?;
                 let licensed = self.replaces_a_formula();
-                let promote = self.promotes().then(|| others.named.in_part(&at.part));
+                let promoting = self.promotes().then(|| others.named.in_part(&at.part));
                 let wrote = opened.read_sheet(&at.part, |xml, members| {
-                    splices_of(xml, members, &at, &written, licensed, promote)
+                    splices_of(xml, members, &at, &written, licensed, promoting)
                 })?;
                 let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
                 if wrote.replaced {
@@ -2032,7 +2032,7 @@ fn put_the_insertions_in<R: Read + Seek>(
 /// what goes between the cell's tags is written whole, and its calc chain
 /// entry goes with it, which is what the second half of the answer is for.
 ///
-/// `promote` is, where the operation asks to promote, every cell the batch
+/// `promoting` is, where the operation asks to promote, every cell the batch
 /// names in the part, which the member promoted is not among ([`promotion`]).
 fn splices_of(
     xml: &str,
@@ -2040,7 +2040,7 @@ fn splices_of(
     at: &Resolution,
     written: &Written,
     licensed: bool,
-    promote: Option<Vec<Area>>,
+    promoting: Option<Vec<Area>>,
 ) -> Result<Wrote> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
@@ -2054,7 +2054,7 @@ fn splices_of(
     }
     let node = match sheet.locate(cell)? {
         Located::Cell(node) => node,
-        Located::InRow(_) | Located::InSheetData(_) if promote.is_some() => {
+        Located::InRow(_) | Located::InSheetData(_) if promoting.is_some() => {
             return Err(not_a_master(&at.address, None));
         }
         // Clearing a cell that is not there would put an empty one where
@@ -2080,10 +2080,10 @@ fn splices_of(
         }
         Located::Nowhere => return Err(nowhere_to_put(&at.address)),
     };
-    let asked = promote.is_some();
+    let asked = promoting.is_some();
     let replaced = formula_to_replace(node, at, licensed, asked, || match members {
         Some(members) => Ok(Cow::Borrowed(members)),
-        None => Ok(Cow::Owned(sheet.members(promote)?)),
+        None => Ok(Cow::Owned(sheet.members(promoting)?)),
     })?;
     let mut splices = value_splices(node, xml, written)?;
     let formula_replaced = replaced != Replaced::Nothing;

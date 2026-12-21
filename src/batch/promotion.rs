@@ -108,7 +108,7 @@ pub(super) fn promoted(
             promoting.group
         )));
     };
-    let alone = left.across.anchor() == left.across.far_corner();
+    let alone = left.across.is_one_cell();
     let splices = formula_splices(node, xml, &text, (!alone).then_some(left.across))?;
     Ok((
         splices,

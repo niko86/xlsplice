@@ -1451,6 +1451,45 @@ mod tests {
         );
     }
 
+    /// A write promoting from the master B4 keeps, besides its own row and
+    /// the first row above it, 5, the row of B7, the member it promotes,
+    /// which no operation names, and not the row of B9, the member after it. A
+    /// part whose member to promote, B1, comes before the master, in a row
+    /// not kept, is handed to the tree.
+    #[test]
+    fn a_promotion_keeps_the_row_of_the_member_promoted_or_hands_the_part_back() {
+        let part = |cells: &[(u32, &str)]| {
+            let rows: String = cells
+                .iter()
+                .map(|(row, f)| format!(r#"<row r="{row}"><c r="B{row}">{f}</c></row>"#))
+                .collect();
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+            )
+        };
+        let (master, child) = (
+            r#"<f t="shared" ref="B1:B9" si="0">A1</f>"#,
+            r#"<f t="shared" si="0"/>"#,
+        );
+        let at = |a1: &str| Cell::parse(a1).expect("a cell");
+        let mut keep = Keep::default();
+        keep.promote(at("B4"), vec![Area::from(at("B4"))]);
+
+        let after = part(&[(4, master), (5, "<v>5</v>"), (7, child), (9, child)]);
+        let text = skeleton(after.as_bytes(), &keep)
+            .expect("the walker reads the part")
+            .text()
+            .to_owned();
+        assert!(
+            text.contains(r#"<row r="7">"#),
+            "the member promoted: {text}"
+        );
+        assert!(!text.contains(r#"<row r="9">"#), "and not the next: {text}");
+
+        let before = part(&[(1, child), (4, master), (9, child)]);
+        assert!(skeleton(before.as_bytes(), &keep).is_none());
+    }
+
     /// A range clear keeps none of the rows it spans, and none of a shared
     /// formula's members: what it needs of them is counted as they pass.
     /// Each pass hands a cell to the first range holding it, so a second

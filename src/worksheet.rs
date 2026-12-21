@@ -306,7 +306,7 @@ impl Members {
         }
         match left.get_mut(&group) {
             Some(left) => {
-                left.across = boxed(left.across, at);
+                left.across = left.across.covering(at);
                 false
             }
             None => {
@@ -328,16 +328,6 @@ impl Members {
     pub fn left(&self, group: u32) -> Option<Left> {
         self.left.as_ref()?.1.get(&group).copied()
     }
-}
-
-/// The box of `area` and the cell `at`.
-fn boxed(area: Area, at: Cell) -> Area {
-    let (near, far) = (area.anchor(), area.far_corner());
-    let corner = |column: u32, row: u32| Cell::new(column, row).unwrap_or(at);
-    Area::spanning(
-        corner(near.column().min(at.column()), near.row().min(at.row())),
-        corner(far.column().max(at.column()), far.row().max(at.row())),
-    )
 }
 
 /// The cells of one sheet, ready to be looked in.

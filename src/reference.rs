@@ -157,6 +157,27 @@ impl Area {
         .then_some(corner)
     }
 
+    /// The box of this area and `cell`: the least area holding both, its
+    /// top-left corner written first.
+    pub fn covering(self, cell: Cell) -> Self {
+        let (near, far) = (self.anchor(), self.far_corner());
+        Area::spanning(
+            Cell {
+                column: near.column.min(cell.column),
+                row: near.row.min(cell.row),
+            },
+            Cell {
+                column: far.column.max(cell.column),
+                row: far.row.max(cell.row),
+            },
+        )
+    }
+
+    /// Whether the area holds one cell alone.
+    pub fn is_one_cell(self) -> bool {
+        self.anchor() == self.far_corner()
+    }
+
     /// The area in A1 form, without `$`: one cell, or two around a colon.
     pub fn a1(self) -> String {
         match self.to {

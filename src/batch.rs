@@ -48,7 +48,7 @@
 //! identifiers they take. Those are settled once, for the part, after the
 //! operations' edits are merged and before anything is written, and so is how
 //! many cells a row being put into a sheet holds. Each is a settlement over
-//! [`Wanted`](crate::wanted::Wanted), which is what the batch wants written
+//! [`crate::wanted::Wanted`], which is what the batch wants written
 //! and who asked for it; the three there are are listed in [`settlements`],
 //! and what the whole of it comes to is worked out there too.
 //!
@@ -1157,7 +1157,7 @@ impl<R: Read + Seek> Opened<R> {
     /// The only way into a part's bytes from the write path, so that naming
     /// the part is not something an operation or a settlement can forget. A
     /// part module answers about its own part's contents — "the root element
-    /// is <x>, not <worksheet>", "a row is numbered 'q'" — and cannot say
+    /// is `<x>`, not `<worksheet>`", "a row is numbered 'q'" — and cannot say
     /// which part of the package that was, because a part's text does not
     /// carry its path. Saying so used to be the caller's duty at every site
     /// that read one here, eighteen of them. It is this one's now: the path

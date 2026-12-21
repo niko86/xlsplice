@@ -404,7 +404,7 @@ impl<'a, 'input> Worksheet<'a, 'input> {
     ///
     /// A part with no sheet data element has no rows, and every cell in it is
     /// outside every row; it is not rejected here, because the read path has
-    /// nothing to say about it that [`Found::NoRow`] does not say already.
+    /// nothing to say about it that [`Found::Absent`] does not say already.
     pub fn of(document: &'a Document<'input>) -> Result<Self> {
         let root = worksheet_root(document)?;
         Ok(Worksheet {

@@ -3,7 +3,7 @@
 //! Every `--json` response is an object whose first two keys are `ok` and
 //! `schema_version`. On success the verb's payload follows, flattened into the
 //! same object; on failure an `error` object holds the stable snake-case
-//! [`ErrorCode`] and a message that names the fix. Nothing else reaches
+//! [`ErrorCode`](crate::ErrorCode) and a message that names the fix. Nothing else reaches
 //! stdout, and the exit code is unchanged by `--json`.
 //!
 //! The schema is versioned and changes only additively: fields and enum values

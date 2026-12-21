@@ -161,8 +161,9 @@ fn clearing_a_formula_cell_with_the_flag_empties_it() {
 }
 
 /// A shared master carries the formula its children take theirs from, so
-/// overwriting it orphans them. No flag licenses that, and the message names
-/// the range so the caller can see what it would have taken with it.
+/// overwriting it orphans them. `--replace-formula` alone does not license
+/// that, and the message names the range so the caller can see what it would
+/// have taken with it; only a batch's promotion or group write takes a master.
 #[test]
 fn the_shared_master_is_refused_even_with_the_flag() {
     let package = copy_of("master", "feature.xlsx");

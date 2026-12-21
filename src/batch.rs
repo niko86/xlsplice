@@ -2366,12 +2366,17 @@ fn formula_to_replace<'m>(
             }
             Some(_) if promote => {}
             _ => {
+                // `set --replace-formula` on the command line reaches this
+                // too and has neither key, so the sentence says they are a
+                // batch's.
+                let range = formula.range.as_deref().unwrap_or("its group");
                 return Err(Error::refused(format!(
-                    "cell {} carries the formula shared across {}; overwriting it would \
-                     orphan the rest of the range, so no flag licenses it. Write to a \
-                     cell outside it.",
-                    at.address,
-                    formula.range.as_deref().unwrap_or("its group")
+                    "cell {} carries the formula shared across {range}; overwriting it \
+                     would orphan the rest of the range. In a batch, \"promote\": true \
+                     hands the group to the first member left, and \"group\": \"{range}\" \
+                     on a formula gives every member the new text, each with \
+                     \"replace_formula\": true; otherwise write to a cell outside it.",
+                    at.address
                 )));
             }
         }

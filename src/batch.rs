@@ -2365,7 +2365,24 @@ fn formula_to_replace<'m>(
                 }));
             }
             Some(_) if promote => {}
-            _ => {
+            // A batch has two ways to write a master whose group another
+            // member carries, each licensed by `replace_formula`. The command
+            // line's `set --replace-formula` reaches this too and has
+            // neither key, so the sentence says they are a batch's.
+            Some(_) => {
+                let range = formula.range.as_deref().unwrap_or("its group");
+                return Err(Error::refused(format!(
+                    "cell {} carries the formula shared across {range}; overwriting it \
+                     would orphan the rest of the range. In a batch with \
+                     \"replace_formula\": true, \"promote\": true hands the group to the \
+                     first member left, and \"group\": \"{range}\" on a formula gives every \
+                     member the new text; otherwise write to a cell outside it.",
+                    at.address
+                )));
+            }
+            // A master naming no group has no group to hand on in a
+            // promotion, and a group write refuses it, so neither is offered.
+            None => {
                 return Err(Error::refused(format!(
                     "cell {} carries the formula shared across {}; overwriting it would \
                      orphan the rest of the range, so no flag licenses it. Write to a \

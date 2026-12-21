@@ -50,6 +50,13 @@ jobs:
 
       - run: cargo test --locked
 
+      # The docs are a module's full account, and a link in them that points
+      # nowhere is a stale account. Built with the private items, which the
+      # docs explain, so a link to one resolves; any warning fails the step.
+      - run: cargo doc --no-deps --locked --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       # The floor `Cargo.toml` declares, held by something other than memory.
       # CI otherwise only ever builds on stable, so a dependency bump or a
       # newly-used language feature could raise the real floor above the

@@ -14,7 +14,7 @@
 //! a formula replace (#157).
 //!
 //! Which member that is, and the box, are counted over the whole part by
-//! [`worksheet::Members`], by the first pass where the part is written in two
+//! [`crate::worksheet::Members`], by the first pass where the part is written in two
 //! passes, which also keeps the member's row ([`crate::two_passes`]), and off
 //! the tree where the tree reads the part. The cells the batch names are
 //! [`super::Named`]'s, the one set ADR-0004's refusals and a group write ask.

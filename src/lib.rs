@@ -8,7 +8,7 @@
 //! [`Error`] whose stable code maps to a frozen exit code, and the JSON
 //! [`Envelope`] that is the one document a `--json` invocation writes to
 //! stdout. At the top of it, a verb comes back with an [`Answer`], and
-//! [`render`] turns that into the bytes of the two streams and the code to
+//! [`render()`] turns that into the bytes of the two streams and the code to
 //! exit with, so the whole contract can be observed without a process. Between
 //! the two sit the reading layers: a [`package`] of parts joined by
 //! [`relationships`], the [`workbook`] model over one of them, the
@@ -25,7 +25,12 @@
 //! so a write holds no more of a sheet than the rows it writes into. A
 //! _block_ is kept off a table's header row by what [`tables`] reads of it.
 //!
-//! See `CONTEXT.md` for the vocabulary, `docs/adr/` for the decisions.
+//! See `CONTEXT.md` for the vocabulary, `docs/adr/README.md` for the decisions.
+
+// The docs are written for whoever maintains xlsplice, and link the private
+// items they explain. CI builds them with `--document-private-items`, where
+// those links resolve, and refuses any other warning.
+#![allow(rustdoc::private_intra_doc_links)]
 
 pub mod answer;
 pub mod array_formulas;

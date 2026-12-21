@@ -840,7 +840,7 @@ mod tests {
     /// another, and what [`shifted`] must make of them: the text a
     /// promotion writes, or the refusal, naming what it refuses. Taken from
     /// the hand-worked table of the prototype of #156 (ADR-0014).
-    const MOVES: [(&str, &str, &str, Result<&str, &str>); 27] = [
+    const MOVES: [(&str, &str, &str, Result<&str, &str>); 29] = [
         // A relative part moves by the distance, a `$` holds it, and a
         // whole row or column range moves on its own axis only.
         ("A1*2", "B1", "B3", Ok("A3*2")),
@@ -887,12 +887,21 @@ mod tests {
         ),
         ("Sales[Q1]*A1", "B1", "C3", Err("Structured(\"Sales[Q1]\")")),
         ("[@Q1]*A1", "C3", "D5", Err("Structured(\"[@Q1]\")")),
+        // A `'` escapes the `]` after it in a selector.
+        (
+            "Sales[a']b]*A1",
+            "B1",
+            "C3",
+            Err("Structured(\"Sales[a']b]\")"),
+        ),
         (
             "INDEX((A1:A2,B1:B2),1,1,2)",
             "C3",
             "D5",
             Err("Union(\"(A1:A2,B1:B2)\")"),
         ),
+        // A union holding a bracket of its own is named to its own close.
+        ("SUM((A1,(B1)))", "C3", "D5", Err("Union(\"(A1,(B1))\")")),
         ("LOG10 (A1)", "C3", "D5", Err("BeforeBracket(\"LOG10\")")),
         ("A1+XFD1", "C3", "D3", Err("OffSheet(\"XFD1\")")),
     ];

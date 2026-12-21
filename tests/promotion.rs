@@ -388,3 +388,23 @@ fn with_no_member_left_nothing_is_promoted_and_the_answer_says_so() {
         );
     }
 }
+
+/// `promote` licenses no replace: without `replace_formula` a master with
+/// children is refused as any formula is without the licence, naming its
+/// text.
+#[test]
+fn promote_without_replace_formula_is_refused_as_a_formula_without_the_licence() {
+    let package = copy_of("promote-unlicensed", "feature.xlsx");
+    let mut operation = promoting("Inputs!E2");
+    operation["replace_formula"] = serde_json::json!(false);
+
+    let (exit, message) = refused(&package, &[operation]);
+
+    assert_eq!(exit, 4, "{message}");
+    assert_eq!(
+        message,
+        "operation at index 0 (set Inputs!E2): xl/worksheets/sheet1.xml: cell Inputs!E2 holds \
+         the formula 'A2*2'; pass --replace-formula, or replace_formula: true in a batch, to \
+         replace it and take its calc chain entry with it."
+    );
+}

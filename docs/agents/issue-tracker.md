@@ -16,6 +16,8 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 A ticket is the spec its builder works from, and nobody reviews it the way a diff is reviewed. So a line in a ticket that says how Excel, a corpus package or this code behaves names where that was seen: an oracle run, a corpus count from `scripts/corpus.py`, a test, or the code at a named symbol. A line with no such source is written as a hypothesis, and the ticket's tests are what settle it. In the #99 and #103 run, #122's ticket said a write grows the dimension, which no write does, and #127's said Excel writes `<sheetData/>` until a corpus count replaced it. The same holds for a line saying what the oracle can ask: the excel-oracle README lists each question it answers, and a ticket needing one it lacks says so, because the change then lands in excel-oracle first. #137 asked the oracle what Excel shows in a cell, which it could not yet say, and the build grew a change to excel-oracle midway.
 
+A brief names each ADR whose decision the change revisits, checked against `docs/adr/README.md`. #168's brief named ADR-0012 and not ADR-0005, which had turned down the shared parse the fix was, and only the review of the built change found it.
+
 A field, flag or message a ticket names is spelt in `CONTEXT.md`'s words. Before posting, check each new name against the glossary's terms and its _Avoid_ lines, because a name a builder publishes is harder to change than the ticket. #136's ticket called its expected answers `groups`, where the glossary already gives "group" to a shared formula, and only the review of the built change caught it.
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.

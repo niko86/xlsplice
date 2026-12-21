@@ -102,13 +102,18 @@ impl<'a> Wanted<'a> {
     /// can be wrong about, so the failure says which batch-level question was
     /// being answered when they met.
     pub fn merge(&mut self, part: String, edit: PartEdit, settling: &str) -> Result<()> {
-        let merged = match self.edits.get(&part) {
+        let merged = match self.edits.remove(&part) {
             None => edit,
-            Some(already) => already.and(&edit).ok_or_else(|| {
-                Error::internal(format!(
-                    "part '{part}' is being edited two ways at once, settling {settling}"
-                ))
-            })?,
+            Some(already) => match already.and(edit) {
+                Ok(merged) => merged,
+                Err(already) => {
+                    let err = Error::internal(format!(
+                        "part '{part}' is being edited two ways at once, settling {settling}"
+                    ));
+                    self.edits.insert(part, already);
+                    return Err(err);
+                }
+            },
         };
         self.edits.insert(part, merged);
         Ok(())
@@ -345,7 +350,7 @@ fn merged(part: &str, edits: &[(usize, &PartEdit)]) -> Result<PartEdit> {
     };
     let mut merged = (*edit).clone();
     for (other, edit) in rest {
-        merged = merged.and(edit).ok_or_else(|| {
+        merged = merged.and((*edit).clone()).map_err(|_| {
             Error::internal(format!(
                 "the operations at index {first} and {other} ask different things of part \
                  '{part}': a part is spliced, created or removed, not two of the three"

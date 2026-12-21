@@ -458,12 +458,28 @@ pub(super) fn refuse_a_cell_inside_a_range(
             at.as_ref().map(|at| (at, area.zip(Swept::by(operation))))
         })
         .collect();
+    // A pair is refused only where one of the two covers a range, so an
+    // operation that covers none is held up against the ranges before it
+    // alone, in the same order: a batch of many single cells and few ranges
+    // is checked in time growing with its size, not its square (#168).
+    let ranged: Vec<usize> = (0..spans.len())
+        .filter(|index| matches!(spans[*index], Some((_, Some(_)))))
+        .collect();
     for (later, one) in spans.iter().enumerate() {
         let Some((one, one_range)) = one else {
             continue;
         };
-        for (earlier, other) in spans[..later].iter().enumerate() {
-            let Some((other, other_range)) = other else {
+        let earlier_ones: Box<dyn Iterator<Item = usize>> = match one_range {
+            Some(_) => Box::new(0..later),
+            None => Box::new(
+                ranged
+                    .iter()
+                    .copied()
+                    .take_while(move |index| *index < later),
+            ),
+        };
+        for earlier in earlier_ones {
+            let Some((other, other_range)) = &spans[earlier] else {
                 continue;
             };
             let Some((range, swept)) = other_range.or(*one_range) else {

@@ -15,7 +15,7 @@ pub const MAX_COLUMN: u32 = 16_384;
 pub const MAX_ROW: u32 = 1_048_576;
 
 /// One cell of a sheet, by column and row, both counted from one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cell {
     row: u32,
     column: u32,
@@ -210,7 +210,7 @@ impl From<Cell> for Area {
 
 /// One cell of one sheet: the thing a defined name resolves to, and the thing
 /// a `Sheet!A1` token names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Address {
     /// The sheet, in the package's own spelling.
     pub sheet: String,

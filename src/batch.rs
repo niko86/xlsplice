@@ -58,7 +58,8 @@
 //! what it holds. Leaving it alone is what makes re-running a hydration safe.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -66,7 +67,6 @@ use std::path::{Path, PathBuf};
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 
-use crate::array_formulas::ArrayFormulas;
 use crate::atomic;
 use crate::calc_chain::{self, Taken, Unchained};
 use crate::calculation;
@@ -90,6 +90,7 @@ use crate::workbook::{DateSystem, SheetKind, Workbook};
 use crate::worksheet::{
     self, FormulaRole, Located, Members, NewCell, Worksheet, Written, formula_of, value_splices,
 };
+use sheets::{Parsed, Sheets, Texts};
 
 pub use block::Block;
 pub use promotion::Promoted;
@@ -100,6 +101,7 @@ mod formula_over;
 mod group_write;
 mod promotion;
 mod range;
+mod sheets;
 
 /// One thing to do to a package.
 ///
@@ -429,6 +431,7 @@ impl Operation {
         at: Option<Resolution>,
         area: Option<Area>,
         others: Others,
+        sheets: &Sheets,
         opened: &mut Opened<R>,
     ) -> Result<Asked> {
         match self {
@@ -460,7 +463,7 @@ impl Operation {
                 ..
             } => range::cleared(range, at, *replace_formula, opened),
             Operation::Set { .. } | Operation::Clear { .. } => {
-                self.written_into(at, others, opened)
+                self.written_into(at, others, sheets, opened)
             }
             Operation::PropsSet { name, .. } => {
                 // The value is read here, so that a value that is not one
@@ -524,6 +527,7 @@ impl Operation {
         &self,
         at: Option<Resolution>,
         others: Others,
+        sheets: &Sheets,
         opened: &mut Opened<R>,
     ) -> Result<Asked> {
         match at {
@@ -531,9 +535,9 @@ impl Operation {
                 let written = self.written(opened.dates(), &at.address)?;
                 let licensed = self.replaces_a_formula();
                 let promoting = self.promotes().then(|| others.named.in_part(&at.part));
-                let wrote = opened.read_sheet(&at.part, |xml, members| {
-                    splices_of(xml, members, &at, &written, licensed, promoting)
-                })?;
+                let sheet = sheets.sheet(&at.part, opened)?;
+                let wrote = splices_of(sheet, &at, &written, licensed, promoting)
+                    .map_err(|err| err.within(&at.part))?;
                 let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
                 if wrote.replaced {
                     let taken = Taken::Cell(at.address.cell);
@@ -785,8 +789,8 @@ pub enum PartEdit {
 }
 
 impl PartEdit {
-    /// The two edits as the one edit they come to, or `None` where they
-    /// disagree about what is being done to the part.
+    /// The two edits as the one edit they come to, or this one given back
+    /// where they disagree about what is being done to the part.
     ///
     /// Splices merge, because they are ranges of one text and
     /// [`splice::apply`] is what says whether two of them collide; sweeps
@@ -796,28 +800,42 @@ impl PartEdit {
     /// done with a part; two creations merge only if they carry the same
     /// bytes. A part is spliced and swept, created or removed, not two of
     /// the three.
-    pub(crate) fn and(&self, other: &PartEdit) -> Option<PartEdit> {
+    ///
+    /// The two are taken rather than borrowed, so that a part many operations
+    /// splice grows its one list of splices rather than copying it for each
+    /// (#168).
+    pub(crate) fn and(self, other: PartEdit) -> std::result::Result<PartEdit, PartEdit> {
         match (self, other) {
-            (PartEdit::Splice(mine), PartEdit::Splice(theirs)) => {
-                let mut both = mine.clone();
-                both.extend(theirs.iter().cloned());
-                Some(PartEdit::Splice(both))
+            (PartEdit::Splice(mut mine), PartEdit::Splice(theirs)) => {
+                mine.extend(theirs);
+                Ok(PartEdit::Splice(mine))
             }
             (
-                PartEdit::Splice(_) | PartEdit::Sweep { .. },
-                PartEdit::Splice(_) | PartEdit::Sweep { .. },
+                mine @ (PartEdit::Splice(_) | PartEdit::Sweep { .. }),
+                theirs @ (PartEdit::Splice(_) | PartEdit::Sweep { .. }),
             ) => {
-                let mut sweeps = self.sweeps().to_vec();
-                sweeps.extend(other.sweeps().iter().cloned());
-                let mut splices = self.splices().to_vec();
-                splices.extend(other.splices().iter().cloned());
-                Some(PartEdit::Sweep { sweeps, splices })
+                let (mut sweeps, mut splices) = mine.into_sweeps_and_splices();
+                let (their_sweeps, their_splices) = theirs.into_sweeps_and_splices();
+                sweeps.extend(their_sweeps);
+                splices.extend(their_splices);
+                Ok(PartEdit::Sweep { sweeps, splices })
             }
             (PartEdit::Create(mine), PartEdit::Create(theirs)) if mine == theirs => {
-                Some(PartEdit::Create(mine.clone()))
+                Ok(PartEdit::Create(mine))
             }
-            (PartEdit::Remove, PartEdit::Remove) => Some(PartEdit::Remove),
-            _ => None,
+            (PartEdit::Remove, PartEdit::Remove) => Ok(PartEdit::Remove),
+            (mine, _) => Err(mine),
+        }
+    }
+
+    /// The sweeps and the splices of an edit that splices or sweeps a part.
+    /// A part created or removed has neither, as [`PartEdit::splices`] and
+    /// [`PartEdit::sweeps`] answer for one.
+    fn into_sweeps_and_splices(self) -> (Vec<Sweep>, Vec<Splice>) {
+        match self {
+            PartEdit::Splice(splices) => (Vec::new(), splices),
+            PartEdit::Sweep { sweeps, splices } => (sweeps, splices),
+            PartEdit::Create(_) | PartEdit::Remove => (Vec::new(), Vec::new()),
         }
     }
 
@@ -1630,6 +1648,8 @@ fn decided<R: Read + Seek>(
     // Every operation is then asked what it wants before anything is done to
     // a part, so a batch that fails on its last operation has changed nothing
     // for its first.
+    let texts = Texts::of(&land_at);
+    let sheets = Sheets::of(&texts);
     let asked: Vec<Asked> = batch
         .operations
         .iter()
@@ -1641,7 +1661,7 @@ fn decided<R: Read + Seek>(
                 index,
             };
             operation
-                .edits(at, area, others, opened)
+                .edits(at, area, others, &sheets, opened)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
@@ -1745,12 +1765,21 @@ impl Others<'_> {
 /// said, so a batch naming one cell by its address and again by a defined
 /// name that anchors there is the same contradiction and is refused the same
 /// way.
+///
+/// Each cell is looked up among those named before it, so a batch of many
+/// cells is checked in time growing with its size, not its square (#168).
+/// The message names the first operation to name the cell again, and the
+/// first to have named it.
 fn refuse_a_repeated_cell(land_at: &[Option<Resolution>]) -> Result<()> {
+    let mut first: HashMap<(&str, &Address), usize> = HashMap::new();
     for (later, one) in land_at.iter().enumerate() {
         let Some(one) = one else { continue };
-        for (earlier, other) in land_at[..later].iter().enumerate() {
-            let Some(other) = other else { continue };
-            if other.part == one.part && other.address == one.address {
+        match first.entry((one.part.as_str(), &one.address)) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(later);
+            }
+            Entry::Occupied(earlier) => {
+                let earlier = *earlier.get();
                 return Err(Error::usage(format!(
                     "the operations at index {earlier} and {later} both name cell {}; \
                      a batch is applied to the package as it was read, so one cell \
@@ -2007,25 +2036,25 @@ fn put_the_insertions_in<R: Read + Seek>(
     Ok(())
 }
 
-/// The splices that put `written` into the cell `at` names, in the part whose
-/// text is `xml`, and whether a formula was replaced to do it.
+/// The splices that put `written` into the cell `at` names, in the part
+/// `sheet`, and whether a formula was replaced to do it.
 ///
-/// The part is parsed here, by the operation that named it, and the splices
-/// are byte ranges of the text handed in: the same text every other operation
-/// on this part is handed, so their ranges all mean the same thing.
+/// The part was parsed once for the whole batch ([`Sheets`]), and the splices
+/// are byte ranges of its text: the same text every other operation on this
+/// part is handed, so their ranges all mean the same thing.
 ///
-/// Nothing here says which part it was reading. It is handed one part's text
-/// and answers about that text, and [`Opened::read_part`], which took the
-/// text out of the container, is what puts the part's name in front of
-/// whatever this comes back with.
+/// Nothing here says which part it was reading. It is handed one part and
+/// answers about it, and its caller puts the part's name in front of whatever
+/// this comes back with.
 ///
 /// A cell the part does not hold is answered as one to put there, and the
 /// batch puts it in, with the row it would sit in where that is missing too.
 /// There is nothing to replace in a cell that was not there, so a formula
 /// never is.
 ///
-/// `members` is which shared groups more than one cell of the part carries,
-/// where `xml` is a skeleton and cannot say; see [`Opened::read_sheet`].
+/// The sheet's `members` is which shared groups more than one cell of the
+/// part carries, where its text is a skeleton and cannot say; see
+/// [`Opened::read_sheet`].
 ///
 /// `licensed` is whether the operation said a formula may be replaced. A
 /// formula that is replaced goes with the value that replaces it, because
@@ -2035,21 +2064,26 @@ fn put_the_insertions_in<R: Read + Seek>(
 /// `promoting` is, where the operation asks to promote, every cell the batch
 /// names in the part, which the member promoted is not among ([`promotion`]).
 fn splices_of(
-    xml: &str,
-    members: Option<&Members>,
+    sheet: &Parsed,
     at: &Resolution,
     written: &Written,
     licensed: bool,
     promoting: Option<Vec<Area>>,
 ) -> Result<Wrote> {
-    let document = worksheet::parsed(xml)?;
-    let sheet = Worksheet::of(&document)?;
+    let Parsed {
+        xml,
+        members,
+        document,
+        arrays,
+        rows,
+    } = sheet;
+    let sheet = Worksheet::indexed(document, rows)?;
     let cell = at.address.cell;
     // A spill cell's element says nothing of the formula it belongs to, so
     // what covers the cell is asked of the sheet's anchors, and asked before
     // anything else: no write lands in the cells of a formula over more than
     // one cell, a cell the part does not hold included.
-    if let Some(formula) = ArrayFormulas::of(&document).covering(cell) {
+    if let Some(formula) = arrays.covering(cell) {
         return Err(formula.refusal(&at.address));
     }
     let node = match sheet.locate(cell)? {
@@ -2811,8 +2845,15 @@ mod tests {
         let operation = writing("Inputs!A1", WriteType::Number, "1");
         let at = operation.at(&opened).expect("the target resolves");
 
+        let texts = Texts::of(std::slice::from_ref(&at));
         let err = operation
-            .edits(at, None, alone(&NONE_NAMED), &mut opened)
+            .edits(
+                at,
+                None,
+                alone(&NONE_NAMED),
+                &Sheets::of(&texts),
+                &mut opened,
+            )
             .expect_err("that worksheet part is not valid XML");
 
         assert_eq!(err.code(), ErrorCode::Unreadable);
@@ -3103,10 +3144,12 @@ mod tests {
 
         let opening = opened.reads();
         let (at_one, at_two) = (at(&one), at(&two));
-        one.edits(at_one, None, alone(&NONE_NAMED), &mut opened)
+        let texts = Texts::of(&[at_one.clone(), at_two.clone()]);
+        let sheets = Sheets::of(&texts);
+        one.edits(at_one, None, alone(&NONE_NAMED), &sheets, &mut opened)
             .expect("A4 must be writable");
         let after_one = opened.reads();
-        two.edits(at_two, None, alone(&NONE_NAMED), &mut opened)
+        two.edits(at_two, None, alone(&NONE_NAMED), &sheets, &mut opened)
             .expect("B4 must be writable");
 
         assert_eq!(

@@ -113,10 +113,18 @@ pub fn apply(source: &str, splices: &[Splice]) -> Result<String> {
         reached = end;
     }
 
-    let mut spliced = source.to_owned();
-    for splice in ordered.iter().rev() {
-        spliced.replace_range(splice.range.clone(), &splice.text);
+    // Written forwards, the text between splices copied once, rather than
+    // each splice replaced in place from the end, which moves every byte
+    // after it each time: a part many cells are written into took time
+    // growing with the square of their number (#168).
+    let mut spliced = String::with_capacity(source.len());
+    let mut copied = 0;
+    for splice in &ordered {
+        spliced.push_str(&source[copied..splice.range.start]);
+        spliced.push_str(&splice.text);
+        copied = splice.range.end;
     }
+    spliced.push_str(&source[copied..]);
     Ok(spliced)
 }
 

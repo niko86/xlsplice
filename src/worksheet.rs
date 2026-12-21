@@ -14,10 +14,10 @@
 //! is what has to be put in and where: a cell into its row, or a row holding
 //! it into the sheet data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek};
 
-use roxmltree::{Document, Node};
+use roxmltree::{Document, Node, NodeId};
 
 use crate::error::{Error, Result};
 use crate::package::Package;
@@ -337,6 +337,51 @@ pub struct Worksheet<'a, 'input> {
     /// The column definitions, which say what style a column gives the cells
     /// in it that carry none of their own.
     cols: Option<Node<'a, 'input>>,
+    /// Where each row is, where the part was indexed once for many lookups.
+    rows: Option<&'a Rows>,
+}
+
+/// Where each row of a parsed worksheet part is, counted once, so that a
+/// batch of many writes to one part finds each row without walking the part
+/// from its top (#168).
+///
+/// It answers as a walk down the rows does: the first row of a number,
+/// and the walk's refusal where a row before it is numbered wrongly. So it
+/// holds the rows up to the first numbered wrongly, and that number.
+#[derive(Debug, Default)]
+pub struct Rows {
+    at: HashMap<u32, NodeId>,
+    misnumbered: Option<String>,
+}
+
+impl Rows {
+    /// Count the rows of `document`, a worksheet part.
+    pub fn of(document: &Document) -> Result<Self> {
+        let mut rows = Rows::default();
+        let Some(data) = children(worksheet_root(document)?, "sheetData").next() else {
+            return Ok(rows);
+        };
+        let mut number = 0;
+        for row in children(data, "row") {
+            number = match row.attribute("r") {
+                None => number + 1,
+                Some(r) => match r.parse() {
+                    Ok(number) => number,
+                    Err(_) => {
+                        rows.misnumbered = Some(r.to_owned());
+                        break;
+                    }
+                },
+            };
+            rows.at.entry(number).or_insert(row.id());
+        }
+        Ok(rows)
+    }
+}
+
+/// The refusal of a row numbered `r`, which is not a row.
+fn misnumbered(r: &str) -> Error {
+    Error::unreadable(format!("a row is numbered '{r}', which is not a row"))
 }
 
 impl<'a, 'input> Worksheet<'a, 'input> {
@@ -350,6 +395,16 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         Ok(Worksheet {
             data: children(root, "sheetData").next(),
             cols: children(root, "cols").next(),
+            rows: None,
+        })
+    }
+
+    /// Take the sheet data of a parsed worksheet part whose `rows` were
+    /// counted once, for many lookups.
+    pub fn indexed(document: &'a Document<'input>, rows: &'a Rows) -> Result<Self> {
+        Ok(Worksheet {
+            rows: Some(rows),
+            ..Worksheet::of(document)?
         })
     }
 
@@ -569,13 +624,18 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         let Some(data) = self.data else {
             return Ok(None);
         };
+        if let Some(rows) = self.rows {
+            return match (rows.at.get(&wanted), &rows.misnumbered) {
+                (Some(id), _) => Ok(data.document().get_node(*id)),
+                (None, Some(r)) => Err(misnumbered(r)),
+                (None, None) => Ok(None),
+            };
+        }
         let mut number = 0;
         for row in children(data, "row") {
             number = match row.attribute("r") {
                 None => number + 1,
-                Some(r) => r.parse().map_err(|_| {
-                    Error::unreadable(format!("a row is numbered '{r}', which is not a row"))
-                })?,
+                Some(r) => r.parse().map_err(|_| misnumbered(r))?,
             };
             if number == wanted {
                 return Ok(Some(row));
@@ -810,7 +870,8 @@ pub struct NewCell {
 /// ranged against.
 pub fn cells_put_in(xml: &str, cells: &[NewCell]) -> Result<Vec<Splice>> {
     let document = parsed(xml)?;
-    let sheet = Worksheet::of(&document)?;
+    let rows = Rows::of(&document)?;
+    let sheet = Worksheet::indexed(&document, &rows)?;
     let mut by_row: BTreeMap<u32, Vec<NewCell>> = BTreeMap::new();
     for cell in cells {
         by_row.entry(cell.at.row()).or_default().push(cell.clone());

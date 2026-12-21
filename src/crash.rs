@@ -38,9 +38,16 @@ pub fn install(mode: OutputMode) {
         let what = info.payload_as_str().unwrap_or("panicked");
 
         let rendered = render::crash(at, what, mode);
-        print!("{}", rendered.stdout);
-        eprint!("{}", rendered.stderr);
-        let _ = std::io::stdout().flush();
+        // Written with `write_all` rather than `print!`, whose failure is a
+        // panic: inside the hook that is a panic while panicking, and the
+        // process aborts rather than exiting with the crash's code. A stream
+        // that cannot be written, such as a stdout whose reader has gone
+        // (#171), loses what was for it, and the other stream and the exit
+        // still happen.
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(rendered.stdout.as_bytes());
+        let _ = stdout.flush();
+        let _ = std::io::stderr().write_all(rendered.stderr.as_bytes());
         std::process::exit(i32::from(rendered.exit));
     }));
 }

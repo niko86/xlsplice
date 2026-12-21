@@ -84,7 +84,8 @@ pub struct Formulas {
     /// chain entry with it. Without this a cell holding a formula is refused,
     /// so that a mis-addressed write cannot silently destroy one. A shared
     /// formula's master is refused even with this while another cell carries
-    /// its group, because overwriting it orphans that cell, and so is every
+    /// its group, because overwriting it orphans that cell (a batch can ask
+    /// to promote another member instead), and so is every
     /// cell of an array formula or data table over more than one cell, which
     /// goes only whole.
     /// A range clear or a block takes either whole, when it holds every

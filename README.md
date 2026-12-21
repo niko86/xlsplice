@@ -23,7 +23,9 @@ batch as the formulas it writes. A formula written over a range is the formula
 at its top-left cell, stored as one shared formula, so Excel moves it to each
 cell and nothing is shifted here (ADR-0013). A batch `set` at a shared
 formula's master that names the master's range as `group` gives the whole group
-new text and keeps the group (#155).
+new text and keeps the group (#155); one with `promote` writes the master and
+hands the group to the next member, its formula moved to that member's cell,
+the one formula xlsplice shifts (ADR-0014).
 
 `SKILL.md` is the whole of what an agent needs to drive it, and ships in every
 release archive beside the binary. `xlsplice help json` and

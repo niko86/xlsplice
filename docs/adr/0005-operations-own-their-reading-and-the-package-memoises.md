@@ -25,6 +25,19 @@ borrows the text it parsed, so handing a parsed document from one operation to
 the next means a lifetime in the operation's signature, in exchange for the
 parse of a part that is already in memory.
 
+Note of 2026-12-21: the parse became measurable, and the batch now parses a
+worksheet part once for all the writes to one cell that land in it
+([#168](https://github.com/niko86/xlsplice/issues/168)). On the two passes of
+ADR-0012 each operation parsed the part's skeleton, which holds every row the
+batch names, so a batch's time grew with the square of its size: 4,000 formula
+writes on one sheet took 5.77 s, where 1,000 took 0.35 s (Apple M5, release
+build), and a reporter's batch of 32,785 did not finish in half an hour. The
+change is the one the second option below names: `batch::sheets` holds each
+part's text and its tree, and `Operation::edits` takes them, with the lifetime
+that brings. Operations still own their reading, the part-edit vocabulary did
+not move, and a range clear, a block, a group write and a formula over a range
+still parse their part themselves.
+
 ## Considered options
 
 - Keep resolving to cells first and special-case the operations that have none:

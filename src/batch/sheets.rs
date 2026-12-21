@@ -3,16 +3,35 @@
 //! (#168).
 //!
 //! Every operation is handed the same text of a part, so that the byte
-//! ranges of their splices all mean the same thing ([`super::Opened::read_sheet`]).
+//! ranges of their splices all mean the same thing ([`Opened::read_sheet`]).
 //! Parsing it again for each operation cost the batch time growing with the
 //! square of its size, since on the two passes the text is the part's
-//! skeleton, and the skeleton holds every row the batch names.
+//! skeleton, and the skeleton holds every row the batch names. So the first
+//! operation to land in a part reads and parses it, and every later one is
+//! handed the same [`Parsed`]: the text, the members the skeleton cannot
+//! count, the tree, the array formulas over more than one cell and a
+//! [`RowIndex`], each worked out once.
 //!
-//! Each part is read when an operation first asks for it and not before, so a
-//! batch fails where it failed when each operation read its own: on the
-//! operation that first meets a part that cannot be read. The text is copied
-//! out of the [`super::Opened`] that holds it, because the operations after
-//! it still read other parts through that.
+//! roxmltree's tree borrows the text it was parsed from, so the text and the
+//! tree live in two values, [`Texts`] owning each part's text and [`Sheets`]
+//! borrowing it, made one after the other by the batch before its operations
+//! are asked. That ties [`super::Operation::edits`] to the lifetime of the
+//! texts, which ADR-0005 put off until a parse was measured to cost; #168
+//! measured it. The text is copied out of the [`Opened`] that holds it,
+//! because the operations after the first still read other parts through
+//! that. Where a part is read whole rather than as its skeleton, the copy
+//! holds it a second time.
+//!
+//! Each part is read when an operation first asks for it and not before, so
+//! a batch fails where it failed when each operation read its own: on the
+//! operation that first meets a part that cannot be read, with the part's
+//! name in front of the failure as [`Opened::read_sheet`] puts it. A part
+//! asked for that no operation landed in is a fault in the batch, and
+//! `internal`.
+//!
+//! A range clear, a block, a group write and a formula over a range each read
+//! their part through [`Opened::read_part`] and parse it themselves, once
+//! each: a batch holds few of them, and each walks its whole range anyway.
 
 use std::cell::OnceCell;
 use std::io::{Read, Seek};
@@ -23,7 +42,7 @@ use super::Opened;
 use crate::array_formulas::ArrayFormulas;
 use crate::error::{Error, Result};
 use crate::target::Resolution;
-use crate::worksheet::{self, Members, Rows};
+use crate::worksheet::{self, Members, RowIndex};
 
 /// The text of each part the batch's operations land in, read once each.
 pub(crate) struct Texts {
@@ -67,7 +86,7 @@ pub(crate) struct Parsed<'t> {
     /// The array formulas and data tables over more than one cell.
     pub arrays: ArrayFormulas,
     /// Where each row is.
-    pub rows: Rows,
+    pub rows: RowIndex,
 }
 
 impl<'t> Sheets<'t> {
@@ -112,7 +131,7 @@ impl<'t> Sheets<'t> {
             None => {
                 let document = worksheet::parsed(&text.xml).map_err(|err| err.within(part))?;
                 let arrays = ArrayFormulas::of(&document);
-                let rows = Rows::of(&document).map_err(|err| err.within(part))?;
+                let rows = RowIndex::of(&document).map_err(|err| err.within(part))?;
                 Ok(parsed.get_or_init(|| Parsed {
                     xml: &text.xml,
                     members: text.members.as_ref(),

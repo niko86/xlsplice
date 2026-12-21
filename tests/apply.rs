@@ -339,3 +339,55 @@ fn the_help_lists_both_operands_and_the_writing_flags() {
 fn the_fixtures_are_never_written_to() {
     assert!(Path::new(&fixture("feature.xlsx")).exists());
 }
+
+/// A batch finds the row each cell goes in, or the row a new row goes in
+/// front of, as a walk down the rows from the top would: a row numbered
+/// wrongly stops the walk, so a write it meets first is refused naming the
+/// part, and a write to a row above it is not (#168, which counts the rows
+/// once for the whole batch rather than walking them for each write).
+#[test]
+fn a_row_numbered_wrongly_refuses_the_writes_below_it_and_not_those_above() {
+    let workspace = Workspace::new("misnumbered");
+    let package = workspace.feature_edited(
+        "misnumbered.xlsx",
+        &[(
+            SHEET1,
+            "</sheetData>",
+            r#"<row r="q"/><row r="40"><c r="A40"><v>1</v></c></row></sheetData>"#,
+        )],
+    );
+    let file = package.display().to_string();
+
+    for (target, refused) in [
+        ("Inputs!B2", false),
+        ("Inputs!B40", true),
+        ("Inputs!B30", true),
+    ] {
+        let batch = batch_file(
+            &workspace,
+            "batch.json",
+            &format!(
+                r#"[{{"op": "set", "target": "{target}", "type": "number", "value": "1"}},
+                    {{"op": "set", "target": "Inputs!D2", "type": "number", "value": "2"}}]"#
+            ),
+        );
+
+        let out = run(&["apply", "--dry-run", "--json", &file, &batch]);
+
+        let body = json(&out);
+        match refused {
+            false => assert_eq!(exit_code(&out), 0, "{target}: {body}"),
+            true => {
+                assert_eq!(body["error"]["code"], "unreadable", "{target}: {body}");
+                assert_eq!(
+                    body["error"]["message"],
+                    format!(
+                        "operation at index 0 (set {target}): {SHEET1}: a row is numbered \
+                         'q', which is not a row"
+                    ),
+                    "{target}"
+                );
+            }
+        }
+    }
+}

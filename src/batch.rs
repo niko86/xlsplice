@@ -829,6 +829,8 @@ impl PartEdit {
     }
 
     /// The sweeps and the splices of an edit that splices or sweeps a part.
+    /// A part created or removed has neither, as [`PartEdit::splices`] and
+    /// [`PartEdit::sweeps`] answer for one.
     fn into_sweeps_and_splices(self) -> (Vec<Sweep>, Vec<Splice>) {
         match self {
             PartEdit::Splice(splices) => (Vec::new(), splices),
@@ -1764,10 +1766,10 @@ impl Others<'_> {
 /// name that anchors there is the same contradiction and is refused the same
 /// way.
 ///
-/// Each cell is looked up among those named before it rather than held up
-/// against each of them, so a batch of many cells is refused or passed in time
-/// growing with its size, not its square (#168). The first named is kept, so
-/// the message names the same two operations the pairwise search found.
+/// Each cell is looked up among those named before it, so a batch of many
+/// cells is checked in time growing with its size, not its square (#168).
+/// The message names the first operation to name the cell again, and the
+/// first to have named it.
 fn refuse_a_repeated_cell(land_at: &[Option<Resolution>]) -> Result<()> {
     let mut first: HashMap<(&str, &Address), usize> = HashMap::new();
     for (later, one) in land_at.iter().enumerate() {

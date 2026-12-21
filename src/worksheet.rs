@@ -338,50 +338,65 @@ pub struct Worksheet<'a, 'input> {
     /// in it that carry none of their own.
     cols: Option<Node<'a, 'input>>,
     /// Where each row is, where the part was indexed once for many lookups.
-    rows: Option<&'a Rows>,
+    rows: Option<&'a RowIndex>,
 }
 
 /// Where each row of a parsed worksheet part is, counted once, so that a
 /// batch of many writes to one part finds each row without walking the part
-/// from its top (#168).
+/// from its top for each (#168).
 ///
-/// It answers as a walk down the rows does: the first row of a number,
-/// and the walk's refusal where a row before it is numbered wrongly. So it
-/// holds the rows up to the first numbered wrongly, and that number.
+/// It answers as a walk down the rows does, counting them by [`row_number`]:
+/// the first row of a number, and the walk's refusal where a row met before
+/// it is numbered wrongly. So it holds the rows up to the first numbered
+/// wrongly, and that row's refusal.
 #[derive(Debug, Default)]
-pub struct Rows {
-    at: HashMap<u32, NodeId>,
-    misnumbered: Option<String>,
+pub(crate) struct RowIndex {
+    /// The first row of each number.
+    first: HashMap<u32, NodeId>,
+    /// The refusal of the first row numbered wrongly.
+    misnumbered: Option<Error>,
 }
 
-impl Rows {
+impl RowIndex {
     /// Count the rows of `document`, a worksheet part.
-    pub fn of(document: &Document) -> Result<Self> {
-        let mut rows = Rows::default();
+    pub(crate) fn of(document: &Document) -> Result<Self> {
+        let mut index = RowIndex::default();
         let Some(data) = children(worksheet_root(document)?, "sheetData").next() else {
-            return Ok(rows);
+            return Ok(index);
         };
         let mut number = 0;
         for row in children(data, "row") {
-            number = match row.attribute("r") {
-                None => number + 1,
-                Some(r) => match r.parse() {
-                    Ok(number) => number,
-                    Err(_) => {
-                        rows.misnumbered = Some(r.to_owned());
-                        break;
-                    }
-                },
+            number = match row_number(row.attribute("r"), number) {
+                Ok(number) => number,
+                Err(err) => {
+                    index.misnumbered = Some(err);
+                    break;
+                }
             };
-            rows.at.entry(number).or_insert(row.id());
+            index.first.entry(number).or_insert(row.id());
         }
-        Ok(rows)
+        Ok(index)
     }
-}
 
-/// The refusal of a row numbered `r`, which is not a row.
-fn misnumbered(r: &str) -> Error {
-    Error::unreadable(format!("a row is numbered '{r}', which is not a row"))
+    /// The first row numbered `wanted`, as [`Worksheet::locate`] finds it.
+    fn row<'a, 'input>(
+        &self,
+        data: Node<'a, 'input>,
+        wanted: u32,
+    ) -> Result<Option<Node<'a, 'input>>> {
+        match self.first.get(&wanted) {
+            Some(id) => Ok(data.document().get_node(*id)),
+            None => self.unless_misnumbered(),
+        }
+    }
+
+    /// No row, or the refusal of the row the walk would have met first.
+    fn unless_misnumbered<T>(&self) -> Result<Option<T>> {
+        match &self.misnumbered {
+            Some(err) => Err(err.clone()),
+            None => Ok(None),
+        }
+    }
 }
 
 impl<'a, 'input> Worksheet<'a, 'input> {
@@ -401,7 +416,7 @@ impl<'a, 'input> Worksheet<'a, 'input> {
 
     /// Take the sheet data of a parsed worksheet part whose `rows` were
     /// counted once, for many lookups.
-    pub fn indexed(document: &'a Document<'input>, rows: &'a Rows) -> Result<Self> {
+    pub(crate) fn indexed(document: &'a Document<'input>, rows: &'a RowIndex) -> Result<Self> {
         Ok(Worksheet {
             rows: Some(rows),
             ..Worksheet::of(document)?
@@ -625,18 +640,11 @@ impl<'a, 'input> Worksheet<'a, 'input> {
             return Ok(None);
         };
         if let Some(rows) = self.rows {
-            return match (rows.at.get(&wanted), &rows.misnumbered) {
-                (Some(id), _) => Ok(data.document().get_node(*id)),
-                (None, Some(r)) => Err(misnumbered(r)),
-                (None, None) => Ok(None),
-            };
+            return rows.row(data, wanted);
         }
         let mut number = 0;
         for row in children(data, "row") {
-            number = match row.attribute("r") {
-                None => number + 1,
-                Some(r) => r.parse().map_err(|_| misnumbered(r))?,
-            };
+            number = row_number(row.attribute("r"), number)?;
             if number == wanted {
                 return Ok(Some(row));
             }
@@ -870,7 +878,7 @@ pub struct NewCell {
 /// ranged against.
 pub fn cells_put_in(xml: &str, cells: &[NewCell]) -> Result<Vec<Splice>> {
     let document = parsed(xml)?;
-    let rows = Rows::of(&document)?;
+    let rows = RowIndex::of(&document)?;
     let sheet = Worksheet::indexed(&document, &rows)?;
     let mut by_row: BTreeMap<u32, Vec<NewCell>> = BTreeMap::new();
     for cell in cells {
@@ -934,6 +942,22 @@ fn rows_inserted(data: Node, source: &str, rows: &[(u32, Vec<NewCell>)]) -> Resu
         .collect()
 }
 
+/// The first row of `data` numbered above `wanted`, which is the row a new one
+/// goes in front of. Counted the way [`Worksheet::row`] counts.
+fn first_row_after<'a, 'input>(
+    data: Node<'a, 'input>,
+    wanted: u32,
+) -> Result<Option<Node<'a, 'input>>> {
+    let mut number = 0;
+    for row in children(data, "row") {
+        number = row_number(row.attribute("r"), number)?;
+        if number > wanted {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
 /// The element of a row numbered `row` and holding `cells`, being put into
 /// sheet data written with the namespace prefix `prefix`: its cells in column
 /// order whatever order they are given in, which is the order a row has to
@@ -978,27 +1002,6 @@ fn first_cell_after<'a, 'input>(
         column = at.column();
         if column > wanted.column() {
             return Ok(Some(node));
-        }
-    }
-    Ok(None)
-}
-
-/// The first row of `data` numbered above `wanted`, which is the row a new one
-/// goes in front of. Counted the way [`Worksheet::row`] counts.
-fn first_row_after<'a, 'input>(
-    data: Node<'a, 'input>,
-    wanted: u32,
-) -> Result<Option<Node<'a, 'input>>> {
-    let mut number = 0;
-    for row in children(data, "row") {
-        number = match row.attribute("r") {
-            None => number + 1,
-            Some(r) => r.parse().map_err(|_| {
-                Error::unreadable(format!("a row is numbered '{r}', which is not a row"))
-            })?,
-        };
-        if number > wanted {
-            return Ok(Some(row));
         }
     }
     Ok(None)

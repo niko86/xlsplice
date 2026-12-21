@@ -11,7 +11,19 @@
 //! part of its sheet prefix, and the reference after it is spelled relative
 //! to the cell, so `[1]Sheet1!A1` in B1 and `[1]Sheet1!A2` in B2 are one
 //! form, as Excel for Mac 16.118 gave them in the #142 run. A structured
-//! reference's selector is copied as written. Text it cannot read through,
+//! reference's selector is copied as written. A word, a `:`, a second word
+//! and a `!` are a prefix spanning sheets, `Sheet1:Sheet3!`, copied as
+//! written, unless the first word spells a cell. Then they are two cells
+//! joined by `:`, the second with a sheet prefix of its own, and each cell is
+//! spelled relative with its prefix kept: `SUM(A1:Inputs!B2)` in D1 is
+//! `SUM(RC[-3]:Inputs!R[1]C[-2])`, as Excel for Mac 16.118 gave it in the
+//! #158 run (issuecomment-7910186741), with or without a prefix on the first
+//! cell. That a sheet named like a cell is always quoted, so that a bare word
+//! spelling a cell is never a sheet's name, is inferred, not seen; it is what
+//! [`crate::reference::quote_sheet_name`] assumes when xlsplice writes a
+//! sheet's name. The same run showed that Excel reads
+//! `LOG10 (A1)` as the cell LOG10, the space being the intersection
+//! operator, as the walk does. Text it cannot read through,
 //! such as a string with no closing quote, has no R1C1 form here, and the
 //! caller reports `null` for it rather than failing the read.
 //!
@@ -101,8 +113,11 @@ pub enum Refused {
     Structured(String),
     /// A union of references: the bracket holding it.
     Union(String),
-    /// A name spelled like a cell, then whitespace and a bracket, which the
-    /// walk cannot yet tell from a function or an intersection (#158).
+    /// A name spelled like a cell, then whitespace and a bracket. Excel reads
+    /// it as a cell and an intersection, as the walk does (#158). It is still
+    /// refused, because the refusals are drawn around what Excel puts in a
+    /// shared formula (ADR-0014), and no formula of the corpus holds it
+    /// (#158's count of 2026-12-20).
     BeforeBracket(String),
     /// A reference whose moved row or column is off the sheet. It is not
     /// wrapped round the sheet's edge and not written as `#REF!`.
@@ -133,8 +148,8 @@ impl fmt::Display for Refused {
             Refused::Union(union) => write!(f, "the reference union {union}"),
             Refused::BeforeBracket(name) => write!(
                 f,
-                "{name} before whitespace and a bracket, which xlsplice cannot yet tell from a \
-                 function (#158)"
+                "{name} before whitespace and a bracket, an intersection that xlsplice does not \
+                 move (#158)"
             ),
             Refused::OffSheet(reference) => write!(
                 f,
@@ -617,10 +632,14 @@ impl<'a> Translation<'a> {
                 self.copy(length + 1);
             }
             _ => {
+                let spelled = cell(word);
                 if let Some(second) = after.strip_prefix(':') {
                     let other = word_length(second);
-                    if other > 0 && second[other..].starts_with('!') {
-                        // A prefix spanning sheets, `Sheet1:Sheet3!`.
+                    if other > 0 && second[other..].starts_with('!') && spelled.is_none() {
+                        // A prefix spanning sheets, `Sheet1:Sheet3!`. A word
+                        // that spells a cell is instead the first of two
+                        // cells, the second prefixed, as in `A1:Inputs!B2`
+                        // (#158).
                         let prefix = length + 1 + other + 1;
                         self.refuse(Refused::SheetPrefix(self.rest[..prefix].to_owned()))?;
                         self.copy(prefix);
@@ -630,7 +649,7 @@ impl<'a> Translation<'a> {
                         return self.put(length + 1 + other, Reference::Columns(first, last));
                     }
                 }
-                match cell(word) {
+                match spelled {
                     Some((column, row)) => {
                         if after.starts_with(char::is_whitespace)
                             && after.trim_start().starts_with('(')
@@ -692,7 +711,7 @@ mod tests {
 
     /// The fixture set #58 asks for, each with the cell holding it and the
     /// R1C1 form Excel shows for it there.
-    const FIXTURES: [(&str, &str, &str); 24] = [
+    const FIXTURES: [(&str, &str, &str); 28] = [
         // Relative, with an offset of nothing written bare.
         ("A1+B2", "C3", "R[-2]C[-2]+R[-1]C[-1]"),
         ("C2*B3/C3", "C3", "R[-1]C*RC[-1]/RC"),
@@ -720,6 +739,20 @@ mod tests {
         ("'My Sheet'!A1", "C3", "'My Sheet'!R[-2]C[-2]"),
         ("'Year''s'!$C$3", "C3", "'Year''s'!R3C3"),
         ("SUM(Sheet1:Sheet3!B3)", "C3", "SUM(Sheet1:Sheet3!RC[-1])"),
+        // Two cells joined by `:`, the second with a prefix of its own: each
+        // is spelled relative and keeps its prefix as written, whether the
+        // first has one and whether the two prefixes name one sheet (#158).
+        ("SUM(A1:Inputs!B2)", "D1", "SUM(RC[-3]:Inputs!R[1]C[-2])"),
+        (
+            "SUM(Inputs!A1:Inputs!B2)",
+            "D1",
+            "SUM(Inputs!RC[-3]:Inputs!R[1]C[-2])",
+        ),
+        (
+            "SUM(Inputs!A1:Notes!B2)",
+            "D1",
+            "SUM(Inputs!RC[-3]:Notes!R[1]C[-2])",
+        ),
         // A defined name, and functions spelled like cells.
         ("Rate*A1", "C3", "Rate*R[-2]C[-2]"),
         (
@@ -727,6 +760,9 @@ mod tests {
             "C3",
             "LOG10(R[-2]C[-2])+ATAN2(RC[-1],R[-1]C)",
         ),
+        // A cell-shaped name before a space and a bracket is a cell, the
+        // space the intersection operator (#158).
+        ("LOG10 (A1)", "E1", "R[9]C[8504] (RC[-4])"),
         // A string holding a cell's address, its doubled quotes too.
         (
             r#""A1"&A1&"say ""B2""""#,
@@ -844,7 +880,7 @@ mod tests {
     /// another, and what [`shifted`] must make of them: the text a
     /// promotion writes, or the refusal, naming what it refuses. Taken from
     /// the hand-worked table of the prototype of #156 (ADR-0014).
-    const MOVES: [(&str, &str, &str, Result<&str, &str>); 29] = [
+    const MOVES: [(&str, &str, &str, Result<&str, &str>); 30] = [
         // A relative part moves by the distance, a `$` holds it, and a
         // whole row or column range moves on its own axis only.
         ("A1*2", "B1", "B3", Ok("A3*2")),
@@ -881,6 +917,13 @@ mod tests {
             "C3",
             "D5",
             Err("SheetPrefix(\"Sheet1:Sheet3!\")"),
+        ),
+        // A word that spells a cell before `:` is no prefix (#158).
+        (
+            "SUM(A1:Inputs!B2)",
+            "C3",
+            "D5",
+            Err("SheetPrefix(\"Inputs!\")"),
         ),
         ("[1]Sheet1!A1", "B1", "C3", Err("External(\"[1]\")")),
         (

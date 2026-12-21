@@ -269,8 +269,8 @@ fn a_union_a_name_before_a_bracket_and_a_reference_off_the_sheet_are_refused() {
             below("LOG10 (A1)"),
             "B1:B2",
             "B2",
-            "LOG10 before whitespace and a bracket, which xlsplice cannot yet tell from a \
-             function (#158)",
+            "LOG10 before whitespace and a bracket, an intersection that xlsplice does not \
+             move (#158)",
         ),
         (
             [("B1", master("A1*2", "A1:B2")), ("A2", CHILD.to_owned())],

@@ -177,9 +177,11 @@ fn clears_of_single_formula_cells_grow_with_their_number() {
 ///
 /// Measured 2026-12-21 on an Apple M5, debug build, each run alone on a
 /// machine running another suite: 1,000 promotions took 0.20 s to 0.25 s and
-/// 4,000 took 2.6 s to 4.1 s, 12.9 to 17.3 times as long.
+/// 4,000 took 2.6 s to 4.1 s, 12.9 to 17.3 times as long. On a quiet
+/// machine, the suite run three times: 1,000 promotions took 0.168 s and
+/// 4,000 took 1.65 s, 9.8 to 9.9 times as long.
 #[test]
-#[ignore = "promotions grow with the square of their number (#TBD)"]
+#[ignore = "promotions grow with the square of their number (#178)"]
 fn promotions_at_many_masters_grow_with_their_number() {
     grows_linearly("promotions", 1000, |workspace, k| {
         let package = with_rows(workspace, k, |r| {

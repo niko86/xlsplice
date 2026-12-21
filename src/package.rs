@@ -56,6 +56,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
+use crate::progress::Phase;
 
 /// What a rebuild is to make of one part.
 ///
@@ -370,10 +371,15 @@ impl<R: Read + Seek> Package<R> {
     /// must still have the CRC-32 and the size it was read with; where it
     /// does not, the rebuild fails as `internal`, because what it would
     /// write was decided against a package that is no longer there.
+    ///
+    /// While a part is written with its edits, `writing` is told which part
+    /// it is, as often as its interval allows: a part copied as it is takes
+    /// no time worth saying.
     pub fn rebuild<W: Write + Seek>(
         &mut self,
         content: &BTreeMap<String, Content>,
         out: W,
+        writing: &mut Phase,
     ) -> Result<()> {
         let file = self.name.clone();
         let mut archive = self.as_read()?;
@@ -412,7 +418,13 @@ impl<R: Read + Seek> Package<R> {
                     writer
                         .start_file(&part, options)
                         .map_err(|err| cannot_write(&err))?;
-                    fill(holds, &mut entry, &mut writer, |err| cannot_write(&err))?;
+                    let mut into = Reporting {
+                        out: &mut writer,
+                        part: &part,
+                        written: 0,
+                        writing: &mut *writing,
+                    };
+                    fill(holds, &mut entry, &mut into, |err| cannot_write(&err))?;
                 }
             }
         }
@@ -494,6 +506,42 @@ fn fill(
     }
 }
 
+/// A part being written, saying which it is and how much of it has been
+/// written to the phase writing it, each time some of it is written and the
+/// phase's interval has passed: one part can hold most of a package, and take
+/// most of the time spent writing it.
+struct Reporting<'w, 'p, W> {
+    out: &'w mut W,
+    part: &'w str,
+    /// The bytes of the part written so far, before compression.
+    written: u64,
+    writing: &'w mut Phase<'p>,
+}
+
+impl<W: Write> Write for Reporting<'_, '_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let (part, written) = (self.part, self.written);
+        self.writing
+            .reached(|| format!("writing: {part}, {} of it so far", size(written)));
+        let wrote = self.out.write(bytes)?;
+        self.written += wrote as u64;
+        Ok(wrote)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// `bytes` as a trace says a size: in whole kilobytes below a megabyte, and in
+/// megabytes to one place above it.
+fn size(bytes: u64) -> String {
+    match bytes < 1_000_000 {
+        true => format!("{} kB", bytes / 1000),
+        false => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
 /// The bytes of a container holding `parts`, in the order given.
 ///
 /// This is what a test hands [`Package::of`] when the package is what it
@@ -548,7 +596,11 @@ mod tests {
     fn rebuilt(package: &mut Package<FromBytes>, content: &BTreeMap<String, Content>) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
         package
-            .rebuild(content, &mut out)
+            .rebuild(
+                content,
+                &mut out,
+                &mut crate::progress::Progress::OFF.phase(),
+            )
             .expect("a package rebuilds");
         out.into_inner()
     }
@@ -871,7 +923,11 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
 
         let error = package
-            .rebuild(&content, &mut out)
+            .rebuild(
+                &content,
+                &mut out,
+                &mut crate::progress::Progress::OFF.phase(),
+            )
             .expect_err("the part failed");
 
         assert_eq!(error.code(), crate::ErrorCode::Refused);

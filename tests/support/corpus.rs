@@ -467,5 +467,6 @@ fn first_missing(held: &[u32], last: u32) -> Option<u32> {
 /// Apply `batch` to the package at `path` in place, reading its worksheet
 /// parts by `write_path`: what `batch::run` does, with the path chosen.
 pub fn run_by(path: &Path, batch: &Batch, write_path: WritePath) -> xlsplice::Result<Report> {
-    batch::decide(path, batch, write_path)?.write(&Destination::InPlace)
+    batch::decide(path, batch, write_path, &xlsplice::batch::Progress::OFF)?
+        .write(&Destination::InPlace, &xlsplice::batch::Progress::OFF)
 }

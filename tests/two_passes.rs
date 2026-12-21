@@ -32,6 +32,7 @@ fn a_package_changed_between_the_passes_fails_as_internal_and_is_left_untouched(
         &package,
         &Batch::of(writing("Sheet1!A2", WriteType::Number, "7")),
         WritePath::TwoPasses,
+        &xlsplice::batch::Progress::OFF,
     )
     .expect("the write is decided");
 
@@ -52,7 +53,7 @@ fn a_package_changed_between_the_passes_fails_as_internal_and_is_left_untouched(
     )
     .expect("the other writer writes");
 
-    let Err(err) = decided.write(&Destination::InPlace) else {
+    let Err(err) = decided.write(&Destination::InPlace, &xlsplice::batch::Progress::OFF) else {
         panic!("a package changed between the passes is not written over");
     };
 
@@ -94,6 +95,7 @@ fn a_string_a_row_the_batch_does_not_write_into_refers_to_is_not_blanked() {
         },
         &Destination::InPlace,
         false,
+        &xlsplice::batch::Progress::OFF,
     )
     .expect("the batch is applied");
 

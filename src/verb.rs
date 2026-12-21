@@ -25,6 +25,7 @@ use crate::error::Error;
 use crate::formulas;
 use crate::merged;
 use crate::package::{FromFile, Package};
+use crate::progress::Progress;
 use crate::properties;
 use crate::relationships::Relationships;
 use crate::validations;
@@ -53,6 +54,12 @@ impl Trace<'_> {
         if let Trace::To(sink) = self {
             sink(message);
         }
+    }
+
+    /// Whether anyone is listening, for a caller that would otherwise work
+    /// out what to say for nobody.
+    pub fn listening(&self) -> bool {
+        matches!(self, Trace::To(_))
     }
 }
 
@@ -473,7 +480,7 @@ pub fn run(
         destination.path(file).display(),
         if dry_run { " (dry run)" } else { "" }
     ));
-    let report = batch::run(file, batch, destination, dry_run)?;
+    let report = batch::run(file, batch, destination, dry_run, &Progress::to(trace))?;
     trace.say(&format!(
         "{} part(s) changed: {}",
         report.parts.changed.len(),

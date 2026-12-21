@@ -428,7 +428,12 @@ fn refused_on_either_path(package: &Path, target: &str, text: &str, says: &str) 
         replace_formula: false,
         promote: false,
     });
-    let decided = |write_path: WritePath| match batch::decide(package, &asked, write_path) {
+    let decided = |write_path: WritePath| match batch::decide(
+        package,
+        &asked,
+        write_path,
+        &xlsplice::batch::Progress::OFF,
+    ) {
         Ok(_) => panic!("{target}: the block is refused by either path"),
         Err(err) => err,
     };

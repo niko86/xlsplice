@@ -74,6 +74,8 @@ use crate::date;
 use crate::declared;
 use crate::error::{Error, Result};
 use crate::package::{Content, FromBytes, FromFile, Package};
+use crate::progress::Phase;
+pub use crate::progress::Progress;
 use crate::properties;
 use crate::r1c1;
 use crate::reference::{Address, Area};
@@ -1359,6 +1361,7 @@ impl<R: Read + Seek> Opened<R> {
         path: &Path,
         destination: &Destination,
         content: &BTreeMap<String, Content>,
+        writing: &mut Phase,
     ) -> Result<()> {
         let to = destination.path(path);
         match (content.is_empty(), destination) {
@@ -1379,7 +1382,9 @@ impl<R: Read + Seek> Opened<R> {
             }
             // Written into the temporary file the rename publishes, part by
             // part, rather than built whole first (ADR-0012).
-            (false, _) => atomic::replace_with(to, path, |out| self.package.rebuild(content, out)),
+            (false, _) => {
+                atomic::replace_with(to, path, |out| self.package.rebuild(content, out, writing))
+            }
         }
     }
 }
@@ -1521,11 +1526,21 @@ pub struct Report {
 /// anywhere leaves both the input and the destination as they were. It is
 /// [`decide`] and then [`Decided::write`], or, for a dry run, [`decide`]
 /// alone.
-pub fn run(path: &Path, batch: &Batch, destination: &Destination, dry_run: bool) -> Result<Report> {
-    let decided = decide(path, batch, WritePath::TwoPasses)?;
+///
+/// Each of its phases says on `progress` how far it has got and how long it
+/// took: opening the package and deciding the batch, and then writing the
+/// result unless this is a dry run.
+pub fn run(
+    path: &Path,
+    batch: &Batch,
+    destination: &Destination,
+    dry_run: bool,
+    progress: &Progress,
+) -> Result<Report> {
+    let decided = decide(path, batch, WritePath::TwoPasses, progress)?;
     match dry_run {
         true => Ok(decided.dry_run(destination)),
-        false => decided.write(destination),
+        false => decided.write(destination, progress),
     }
 }
 
@@ -1567,8 +1582,19 @@ impl Decided {
     /// as its bytes pass. A package that is not the one the first pass read
     /// fails as [`internal`](crate::error::ErrorCode::Internal), and nothing
     /// is written.
-    pub fn write(mut self, destination: &Destination) -> Result<Report> {
-        self.opened.land(&self.path, destination, &self.content)?;
+    ///
+    /// It says on `progress` which part it is writing, and how long the
+    /// writing took.
+    pub fn write(mut self, destination: &Destination, progress: &Progress) -> Result<Report> {
+        let mut writing = progress.phase();
+        self.opened
+            .land(&self.path, destination, &self.content, &mut writing)?;
+        writing.ended(|took| match (self.content.is_empty(), destination) {
+            (true, Destination::InPlace) => {
+                format!("wrote nothing, since no part changed, in {took}")
+            }
+            _ => format!("wrote {} in {took}", destination.path(&self.path).display()),
+        });
         Ok(self.report(destination, false))
     }
 
@@ -1589,9 +1615,21 @@ impl Decided {
 
 /// Decide everything `batch` asks of the package at `path`, reading its
 /// worksheet parts by `write_path`, and write nothing.
-pub fn decide(path: &Path, batch: &Batch, write_path: WritePath) -> Result<Decided> {
+///
+/// It says on `progress` how long opening the package took, and how far
+/// deciding the batch has got and how long that took.
+pub fn decide(
+    path: &Path,
+    batch: &Batch,
+    write_path: WritePath,
+    progress: &Progress,
+) -> Result<Decided> {
+    let opening = progress.phase();
     let mut opened = Opened::open(path)?;
-    let (operations, applied) = decided(&mut opened, batch, write_path)?;
+    opening.ended(|took| format!("opened the package in {took}"));
+    let mut deciding = progress.phase();
+    let (operations, applied) = decided(&mut opened, batch, write_path, &mut deciding)?;
+    deciding.ended(|took| format!("decided {} in {took}", operations_counted(batch)));
     Ok(Decided {
         operations,
         opened,
@@ -1607,6 +1645,7 @@ fn decided<R: Read + Seek>(
     opened: &mut Opened<R>,
     batch: &Batch,
     write_path: WritePath,
+    deciding: &mut Phase,
 ) -> Result<(Vec<OperationReport>, Applied)> {
     // Where every operation lands is settled before any part is read, both
     // because the operations are held up against each other there and because
@@ -1617,6 +1656,13 @@ fn decided<R: Read + Seek>(
         .iter()
         .enumerate()
         .map(|(index, operation)| {
+            deciding.reached(|| {
+                format!(
+                    "deciding: resolving {} of {}",
+                    index + 1,
+                    operations_counted(batch)
+                )
+            });
             operation
                 .at(opened)
                 .map_err(|err| err.within(operation.within(index)))
@@ -1656,6 +1702,15 @@ fn decided<R: Read + Seek>(
         .zip(land_at.into_iter().zip(areas))
         .enumerate()
         .map(|(index, (operation, (at, area)))| {
+            deciding.reached(|| {
+                let part = at.as_ref().map(|at| format!(" ({})", at.part));
+                format!(
+                    "deciding: {} of {}{}",
+                    index + 1,
+                    operations_counted(batch),
+                    part.unwrap_or_default()
+                )
+            });
             let others = Others {
                 named: &named,
                 index,
@@ -1666,8 +1721,17 @@ fn decided<R: Read + Seek>(
         })
         .collect::<Result<_>>()?;
 
-    let applied = apply(opened, &batch.operations, &asked)?;
+    let applied = apply(opened, &batch.operations, &asked, deciding)?;
     Ok((reports(&batch.operations, &asked, &applied), applied))
+}
+
+/// How many operations `batch` holds, as a trace says it: `1 operation`,
+/// `2 operations`.
+fn operations_counted(batch: &Batch) -> String {
+    match batch.operations.len() {
+        1 => "1 operation".to_owned(),
+        count => format!("{count} operations"),
+    }
 }
 
 /// The cells each operation of a batch names, by its target or its range,
@@ -1881,9 +1945,11 @@ fn apply<R: Read + Seek>(
     opened: &mut Opened<R>,
     operations: &[Operation],
     asked: &[Asked],
+    deciding: &mut Phase,
 ) -> Result<Applied> {
     let mut wanted = Wanted::of(operations, asked)?;
     for settle in settlements() {
+        deciding.reached(|| "deciding: settling the batch".to_owned());
         settle(opened, &mut wanted)?;
     }
     wanted.into_applied(opened)
@@ -3212,15 +3278,19 @@ mod tests {
         let written = |write_path: WritePath| {
             let mut opened = opened(&[]);
             let opening = opened.reads();
-            let (_, applied) =
-                decided(&mut opened, &batch, write_path).expect("the batch is decided");
+            let (_, applied) = decided(&mut opened, &batch, write_path, &mut Progress::OFF.phase())
+                .expect("the batch is decided");
             let reads = opened.reads() - opening;
             let whole = opened.package.holds_text(SHEET_PART);
             let streamed = matches!(applied.content.get(SHEET_PART), Some(Content::Through(_)));
             let mut out = std::io::Cursor::new(Vec::new());
             opened
                 .package
-                .rebuild(&applied.content, &mut out)
+                .rebuild(
+                    &applied.content,
+                    &mut out,
+                    &mut crate::progress::Progress::OFF.phase(),
+                )
                 .expect("the package is written");
             (reads, whole, streamed, out.into_inner())
         };
@@ -3267,15 +3337,19 @@ mod tests {
         let written = |write_path: WritePath| {
             let mut opened = opened(&[]);
             let opening = opened.reads();
-            let (_, applied) =
-                decided(&mut opened, &batch, write_path).expect("the batch is decided");
+            let (_, applied) = decided(&mut opened, &batch, write_path, &mut Progress::OFF.phase())
+                .expect("the batch is decided");
             let reads = opened.reads() - opening;
             let whole = opened.package.holds_text(SHEET_PART);
             let streamed = matches!(applied.content.get(SHEET_PART), Some(Content::Through(_)));
             let mut out = std::io::Cursor::new(Vec::new());
             opened
                 .package
-                .rebuild(&applied.content, &mut out)
+                .rebuild(
+                    &applied.content,
+                    &mut out,
+                    &mut crate::progress::Progress::OFF.phase(),
+                )
                 .expect("the package is written");
             (reads, whole, streamed, out.into_inner())
         };
@@ -3301,11 +3375,16 @@ mod tests {
     /// written by `write_path`, and its worksheet part's text.
     fn rebuilt(parts: &[(&str, &str)], batch: &Batch, write_path: WritePath) -> (Vec<u8>, String) {
         let mut opened = opened(parts);
-        let (_, applied) = decided(&mut opened, batch, write_path).expect("the batch is decided");
+        let (_, applied) = decided(&mut opened, batch, write_path, &mut Progress::OFF.phase())
+            .expect("the batch is decided");
         let mut out = std::io::Cursor::new(Vec::new());
         opened
             .package
-            .rebuild(&applied.content, &mut out)
+            .rebuild(
+                &applied.content,
+                &mut out,
+                &mut crate::progress::Progress::OFF.phase(),
+            )
             .expect("the package is written");
         let bytes = out.into_inner();
         let sheet = crate::package::Package::of(bytes.clone())
@@ -3438,11 +3517,11 @@ mod tests {
             let batch = Batch::of(writing("Inputs!B3", WriteType::Number, "7"));
             let came_to = |write_path: WritePath| {
                 let mut opened = opened(&[(SHEET_PART, &sheet)]);
-                let outcome = decided(&mut opened, &batch, write_path).map(|(_, applied)| {
+                let outcome = decided(&mut opened, &batch, write_path, &mut Progress::OFF.phase()).map(|(_, applied)| {
                     let mut out = std::io::Cursor::new(Vec::new());
                     opened
                         .package
-                        .rebuild(&applied.content, &mut out)
+                        .rebuild(&applied.content, &mut out, &mut crate::progress::Progress::OFF.phase())
                         .expect("the package is written");
                     Package::of(out.into_inner())
                         .and_then(|mut rebuilt| rebuilt.read_part_text(SHEET_PART).map(str::to_owned))

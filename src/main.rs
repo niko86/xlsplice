@@ -74,9 +74,13 @@ fn run(command: Command, verb: &str, out: &Out) -> ExitCode {
     ));
     // The trace goes to stderr, and only when it was asked for. Built once
     // here so that every verb below says what it is doing into the same
-    // place.
+    // place. Where nobody asked, it is no trace at all, so that what a verb
+    // would say while a batch runs is never worked out (#169).
     let sink = |message: &str| out.trace(message);
-    let trace = Trace::To(&sink);
+    let trace = match out.verbose() {
+        true => Trace::To(&sink),
+        false => Trace::Off,
+    };
 
     out.emit(match command {
         Command::Sheets { file } => verb::sheets(&file, &trace),

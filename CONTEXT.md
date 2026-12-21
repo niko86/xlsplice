@@ -366,6 +366,15 @@ A batch done in full and put nowhere. It writes no file at all, and reports
 what a real run would have changed.
 _Avoid_: preview, simulation, check
 
+**Phase**:
+One of the stretches a batch runs in, as `--verbose` names them: opening the
+package; deciding the batch, ADR-0012's first pass, which resolves every
+operation, holds them up against each other and makes every settlement; and
+writing the result, the second pass, which copies each part into the package
+that replaces it with the decided edits applied. A dry run is the first two.
+Not a settlement, which is one answer the deciding phase gives.
+_Avoid_: stage, step
+
 **Difference**:
 What two packages come to, compared _part_ by part: for each part, whether
 both hold it with the same bytes, both hold it with different bytes, or only

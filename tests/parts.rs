@@ -36,7 +36,7 @@ fn rebuilt(label: &str, edits: &BTreeMap<String, Content>) -> (Copied, std::path
     let after = before.workspace().dir().join("after.xlsx");
     let file = std::fs::File::create(&after).expect("a test must be able to write its own files");
     package
-        .rebuild(edits, file)
+        .rebuild(edits, file, &mut xlsplice::batch::Progress::OFF.phase())
         .expect("the container must rebuild");
     (before, after)
 }

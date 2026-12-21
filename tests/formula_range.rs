@@ -255,9 +255,19 @@ fn a_range_over_a_whole_shared_group_replaces_it_with_the_licence() {
     }));
     let written = |write_path: WritePath, name: &str| {
         let out = package.beside(name);
-        batch::decide(&package, &asked, write_path)
-            .and_then(|decided| decided.write(&Destination::Out(out.clone())))
-            .unwrap_or_else(|err| panic!("{write_path:?} must write: {err}"));
+        batch::decide(
+            &package,
+            &asked,
+            write_path,
+            &xlsplice::batch::Progress::OFF,
+        )
+        .and_then(|decided| {
+            decided.write(
+                &Destination::Out(out.clone()),
+                &xlsplice::batch::Progress::OFF,
+            )
+        })
+        .unwrap_or_else(|err| panic!("{write_path:?} must write: {err}"));
         out
     };
     let two_passes = written(WritePath::TwoPasses, "two-passes.xlsx");
@@ -297,7 +307,12 @@ fn refused(package: &Path, operation: serde_json::Value) -> (u8, String) {
     let before = std::fs::read(package).expect("the package reads");
     let document = serde_json::json!([operation]).to_string();
     let asked = Batch::parse(&document).expect("the batch parses");
-    let decided = |write_path: WritePath| match batch::decide(package, &asked, write_path) {
+    let decided = |write_path: WritePath| match batch::decide(
+        package,
+        &asked,
+        write_path,
+        &xlsplice::batch::Progress::OFF,
+    ) {
         Ok(_) => panic!("{operation}: refused by either path"),
         Err(err) => err,
     };
@@ -588,9 +603,19 @@ fn the_two_passes_and_the_tree_write_a_formula_range_alike() {
         let asked = Batch::parse(&operations.to_string()).expect("the batch parses");
         let written = |write_path: WritePath, name: &str| {
             let out = package.beside(name);
-            batch::decide(&package, &asked, write_path)
-                .and_then(|decided| decided.write(&Destination::Out(out.clone())))
-                .unwrap_or_else(|err| panic!("{fixture_name} {write_path:?} must write: {err}"));
+            batch::decide(
+                &package,
+                &asked,
+                write_path,
+                &xlsplice::batch::Progress::OFF,
+            )
+            .and_then(|decided| {
+                decided.write(
+                    &Destination::Out(out.clone()),
+                    &xlsplice::batch::Progress::OFF,
+                )
+            })
+            .unwrap_or_else(|err| panic!("{fixture_name} {write_path:?} must write: {err}"));
             out
         };
 

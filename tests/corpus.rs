@@ -194,7 +194,13 @@ fn clears_as_its_cells(package: &Path) -> CameTo {
 /// copy of the same package, by the tree: the two must come to the same
 /// thing, the same bytes or a refusal with the same code.
 fn both_ways(path: &Path, by_tree: &Path, batch: &Batch, what: &str) -> xlsplice::Result<Report> {
-    let out = batch::run(path, batch, &Destination::InPlace, false);
+    let out = batch::run(
+        path,
+        batch,
+        &Destination::InPlace,
+        false,
+        &xlsplice::batch::Progress::OFF,
+    );
     let reference = corpus::run_by(by_tree, batch, WritePath::Tree);
     match (&out, &reference) {
         (Ok(_), Ok(_)) => assert_written_alike(by_tree, path, what),

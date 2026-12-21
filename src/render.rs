@@ -114,27 +114,37 @@ pub fn render_to(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> io::Result<u8> {
+    let exit = exit_code(&outcome);
     match outcome {
-        Ok(answer) => {
-            match mode {
-                OutputMode::Json(style) => {
-                    answer.envelope(style, stdout)?;
-                    stdout.write_all(b"\n")?;
-                }
-                OutputMode::Text(style) => lay_out(style, answer.shape(), stdout)?,
+        Ok(answer) => match mode {
+            OutputMode::Json(style) => {
+                answer.envelope(style, stdout)?;
+                stdout.write_all(b"\n")?;
             }
-            Ok(answer.success_code())
-        }
-        Err(error) => {
-            match mode {
-                OutputMode::Json(style) => {
-                    Envelope::failure(&error).write(style, stdout)?;
-                    stdout.write_all(b"\n")?;
-                }
-                OutputMode::Text(_) => stderr.write_all(diagnostic(&error).as_bytes())?,
+            OutputMode::Text(style) => lay_out(style, answer.shape(), stdout)?,
+        },
+        Err(error) => match mode {
+            OutputMode::Json(style) => {
+                Envelope::failure(&error).write(style, stdout)?;
+                stdout.write_all(b"\n")?;
             }
-            Ok(error.exit_code())
-        }
+            OutputMode::Text(_) => stderr.write_all(diagnostic(&error).as_bytes())?,
+        },
+    }
+    Ok(exit)
+}
+
+/// The code a run exits with, which its outcome decides before a byte of its
+/// answer is written: the answer's own code for a success, and the frozen
+/// table's for a failure.
+///
+/// [`render_to`] gives it back once the answer is written. It is asked for on
+/// its own by a caller whose stream stopped taking the answer part way, which
+/// is a reader that stopped reading rather than a different outcome (#171).
+pub fn exit_code(outcome: &Result<Answer>) -> u8 {
+    match outcome {
+        Ok(answer) => answer.success_code(),
+        Err(error) => error.exit_code(),
     }
 }
 

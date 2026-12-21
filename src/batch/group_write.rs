@@ -173,6 +173,7 @@ pub(super) fn written<R: Read + Seek>(
         parts,
         insertions: Vec::new(),
         block: None,
+        promoted: None,
     })
 }
 
@@ -192,16 +193,7 @@ fn master_of(xml: &str, at: &Resolution, group: &str, licensed: bool) -> Result<
     let formula = match formula {
         Some(formula) if formula.role == FormulaRole::SharedMaster => formula,
         other => {
-            let holds = match other {
-                None => "holds no formula".to_owned(),
-                Some(formula) if formula.role == FormulaRole::SharedChild => format!(
-                    "takes its formula from shared group {}",
-                    formula
-                        .group
-                        .map_or_else(|| "it belongs to".to_owned(), |si| si.to_string())
-                ),
-                Some(formula) => format!("holds the formula '{}'", formula.text),
-            };
+            let holds = holding(other.as_ref());
             return Err(Error::refused(format!(
                 "cell {master} {holds}, so it is no shared formula's master and has no group \
                  to give new text. Name the group at its master, the cell carrying its formula \
@@ -239,6 +231,21 @@ fn master_of(xml: &str, at: &Resolution, group: &str, licensed: bool) -> Result<
         )));
     }
     Ok(formula)
+}
+
+/// What a cell that is no shared formula's master holds, `formula` or none,
+/// as a write to a master refuses it in: a group write and a promotion.
+pub(super) fn holding(formula: Option<&Formula>) -> String {
+    match formula {
+        None => "holds no formula".to_owned(),
+        Some(formula) if formula.role == FormulaRole::SharedChild => format!(
+            "takes its formula from shared group {}",
+            formula
+                .group
+                .map_or_else(|| "it belongs to".to_owned(), |si| si.to_string())
+        ),
+        Some(formula) => format!("holds the formula '{}'", formula.text),
+    }
 }
 
 /// The census of `area` taken off the tree of the part whose text is `xml`,

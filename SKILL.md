@@ -192,7 +192,8 @@ A write to a cell the sheet does not hold puts the cell in, and the row it
 sits in with it. A write to a cell holding a formula is refused unless
 `--replace-formula` says otherwise; a shared formula's master is refused even
 then while another cell carries its group, because overwriting it orphans that
-cell. A master whose group no other cell carries is replaced as any formula is.
+cell, unless a batch asks it to promote another member (below). A master whose
+group no other cell carries is replaced as any formula is.
 
 `set --type formula` writes a formula into one cell. The value is the formula
 as the cell stores it, without a leading `=`: text beginning with `=` is
@@ -240,7 +241,26 @@ master's range, `group` with `range`, a group with a member outside its range,
 another operation naming a member, and a range clear, block or formula over a
 range reaching into the group's range at all. The report gives the group's
 range and counts `cells` and `formulas` as the members changed, master
-included. Without `group`, a write to a master is refused as before.
+included. Without `group`, a write to a master is refused as before, unless
+it promotes.
+
+A batch `set` of one cell at a shared formula's master with `"promote": true`
+and `"replace_formula": true` writes the master as any cell is written and
+hands its group on: the first member, in the sheet's order, that no operation
+of the batch names becomes the master, carrying the old master's formula moved
+to its own cell, as Excel moves a formula, under the group's `si`, with the box
+of the members no operation names as its range. It keeps its cached value and
+its calc chain entry; the target loses both. A group left with one member
+makes it a plain formula; with none left, because no other cell carries the
+group or every other member is written by the batch, the write is a formula
+replace. It is refused, and writes nothing, where the formula holds a sheet
+prefix, another workbook's index, a structured reference, a union, a
+cell-shaped name before a space and a bracket, or a reference the move would
+take off the sheet; at a cell that is no master; and with `range`, `csv` or
+`group`. Every entry of a
+report holding a promotion carries `promoted`: `{"cell": "E3", "range":
+"E3:E5"}`, `range` null where the member became a plain formula, both null
+where nothing was promoted, and `null` on the other entries.
 
 `clear` also takes a range by address, `Sheet!B2:D9`: the clear of every cell
 in it. A cell the sheet does not hold is not put in, and no row is put in or

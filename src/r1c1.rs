@@ -19,22 +19,136 @@
 //! a fill-down has the same R1C1 form, so a child is given its master's form
 //! without translating anything: [`Forms`] remembers one form per group as
 //! the sheet passes, never one per cell.
+//!
+//! The same walk moves a formula's text from one cell to another, for a
+//! _promotion_ ([`shifted`], ADR-0014): each reference it finds is written
+//! in A1 at the new cell rather than in R1C1, and nothing else changes. A
+//! move refuses what Excel never puts in a shared formula, and is held to
+//! [`form`]: the text moved must have, at its new cell, the R1C1 form the
+//! text had at its old one.
 
 use std::collections::HashMap;
+use std::fmt;
 
-use crate::reference::{Cell, MAX_COLUMN, MAX_ROW};
+use crate::reference::{Cell, MAX_COLUMN, MAX_ROW, letters};
 use crate::worksheet::{Formula, FormulaRole};
 
 /// The R1C1 form of `text`, a formula's A1 text without its leading `=`, as
 /// held in the cell `at`; `None` where the text cannot be read through.
 pub fn form(text: &str, at: Cell) -> Option<String> {
-    let mut translation = Translation {
-        rest: text,
-        out: String::with_capacity(text.len() + text.len() / 2),
-        at,
-    };
+    let mut translation = Translation::new(text, at, Mode::Form);
     translation.run()?;
     Some(translation.out)
+}
+
+/// The A1 text `text`, held in `from`, moved to `to`, as Excel moves a
+/// formula filled from one to the other: each relative row and column moves
+/// by the distance between the two cells, a `$` holds its part where it is,
+/// a whole-row or whole-column range moves along its own axis only, and
+/// names, strings and functions stay as written. A reference comes out in
+/// upper case, as Excel writes it.
+///
+/// Refused where the text holds what Excel never shares, a reference the
+/// move takes off the sheet, or a cell-shaped name before a space and a
+/// bracket (#158); and where the guard finds the R1C1 form of the moved text
+/// at `to` is not that of `text` at `from`, which checks the arithmetic of
+/// the move but not which tokens are references, since both forms come out
+/// of this one walk (ADR-0014).
+pub fn shifted(text: &str, from: Cell, to: Cell) -> Result<String, Refused> {
+    let by = Distance {
+        rows: i64::from(to.row()) - i64::from(from.row()),
+        columns: i64::from(to.column()) - i64::from(from.column()),
+    };
+    guarded(text, from, to, moved_by(text, from, by)?)
+}
+
+/// How far a move takes a formula: rows down and columns right.
+#[derive(Debug, Clone, Copy)]
+struct Distance {
+    rows: i64,
+    columns: i64,
+}
+
+/// `text`, held in `at`, with every reference moved `by` so far.
+fn moved_by(text: &str, at: Cell, by: Distance) -> Result<String, Refused> {
+    let mut translation = Translation::new(text, at, Mode::Shift(by));
+    match translation.run() {
+        Some(()) => Ok(translation.out),
+        None => Err(translation.refused.unwrap_or(Refused::Unreadable)),
+    }
+}
+
+/// `moved`, the text `text` at `from` moved to `to`, where its R1C1 form at
+/// `to` is that of `text` at `from`, and the guard's refusal where it is not.
+fn guarded(text: &str, from: Cell, to: Cell, moved: String) -> Result<String, Refused> {
+    let (was, now) = (form(text, from), form(&moved, to));
+    match was.is_some() && was == now {
+        true => Ok(moved),
+        false => Err(Refused::Changed { was, now }),
+    }
+}
+
+/// Why a formula's text is not moved, each naming what the walk met as the
+/// text spells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// A sheet prefix, bare or quoted, one sheet or several, which MS-XLS
+    /// counts as a 3D reference and Excel never shares.
+    SheetPrefix(String),
+    /// An index into another workbook, bracketed or inside a quoted prefix.
+    External(String),
+    /// A structured reference: a table's selector, its name before it.
+    Structured(String),
+    /// A union of references: the bracket holding it.
+    Union(String),
+    /// A name spelled like a cell, then whitespace and a bracket, which the
+    /// walk cannot yet tell from a function or an intersection (#158).
+    BeforeBracket(String),
+    /// A reference whose moved row or column is off the sheet. It is not
+    /// wrapped round the sheet's edge and not written as `#REF!`.
+    OffSheet(String),
+    /// Text the walk cannot read through, such as a string left open.
+    Unreadable,
+    /// The guard: the moved text's R1C1 form at its new cell, `now`, is not
+    /// the text's at its own, `was`.
+    Changed {
+        was: Option<String>,
+        now: Option<String>,
+    },
+}
+
+impl fmt::Display for Refused {
+    /// What the text holds, as the object of a sentence saying so.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::SheetPrefix(prefix) => {
+                write!(f, "a reference with the sheet prefix {prefix}")
+            }
+            Refused::External(index) => {
+                write!(f, "a reference into another workbook, {index}")
+            }
+            Refused::Structured(reference) => {
+                write!(f, "the structured reference {reference}")
+            }
+            Refused::Union(union) => write!(f, "the reference union {union}"),
+            Refused::BeforeBracket(name) => write!(
+                f,
+                "{name} before whitespace and a bracket, which xlsplice cannot yet tell from a \
+                 function (#158)"
+            ),
+            Refused::OffSheet(reference) => write!(
+                f,
+                "the reference {reference}, which the move would take off the sheet"
+            ),
+            Refused::Unreadable => f.write_str("text xlsplice cannot read through"),
+            Refused::Changed { was, now } => write!(
+                f,
+                "references the move gets wrong: moved, it has the R1C1 form {} where it had {}",
+                now.as_deref().unwrap_or("of nothing"),
+                was.as_deref().unwrap_or("of nothing")
+            ),
+        }
+    }
 }
 
 /// The R1C1 forms of the shared formulas one sheet has passed, by group.
@@ -75,11 +189,70 @@ impl Forms {
     }
 }
 
-/// One formula's text being read, and its R1C1 form so far.
+/// One formula's text being read, and its R1C1 form so far, or under a
+/// shift its moved text.
 struct Translation<'a> {
+    text: &'a str,
     rest: &'a str,
     out: String,
     at: Cell,
+    mode: Mode,
+    /// Why a shift stopped the walk, where it refused the text.
+    refused: Option<Refused>,
+    /// For each bracket open, where it opened and whether a comma inside it
+    /// separates arguments or array items rather than joining references.
+    brackets: Vec<(usize, bool)>,
+    /// Whether the word just copied names a function, whose arguments the
+    /// bracket next opens.
+    called: bool,
+}
+
+/// What a reference is written as.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    /// In R1C1, relative to the cell holding the formula.
+    Form,
+    /// In A1, moved so far.
+    Shift(Distance),
+}
+
+/// One reference the walk recognised.
+#[derive(Clone, Copy)]
+enum Reference {
+    Cell { column: Coordinate, row: Coordinate },
+    Rows(Coordinate, Coordinate),
+    Columns(Coordinate, Coordinate),
+}
+
+impl Reference {
+    /// Spelled in R1C1, relative to `at`.
+    fn r1c1(self, at: Cell) -> String {
+        match self {
+            Reference::Cell { column, row } => {
+                row.spelled('R', at.row()) + &column.spelled('C', at.column())
+            }
+            Reference::Rows(first, last) => span(first, last, 'R', at.row()),
+            Reference::Columns(first, last) => span(first, last, 'C', at.column()),
+        }
+    }
+
+    /// Spelled in A1 with every relative part moved `by`, both ends of a
+    /// whole-row or whole-column range written; `None` where a part leaves
+    /// the sheet.
+    fn moved(self, by: Distance) -> Option<String> {
+        let row =
+            |coordinate: Coordinate| coordinate.moved(by.rows, MAX_ROW).map(Coordinate::digits);
+        let column = |coordinate: Coordinate| {
+            coordinate
+                .moved(by.columns, MAX_COLUMN)
+                .map(Coordinate::letters)
+        };
+        Some(match self {
+            Reference::Cell { column: c, row: r } => column(c)? + &row(r)?,
+            Reference::Rows(first, last) => format!("{}:{}", row(first)?, row(last)?),
+            Reference::Columns(first, last) => format!("{}:{}", column(first)?, column(last)?),
+        })
+    }
 }
 
 /// One coordinate of a reference: a row or a column number, and whether a
@@ -99,6 +272,35 @@ impl Coordinate {
             (true, _) => format!("{letter}{}", self.number),
             (false, 0) => letter.to_string(),
             (false, offset) => format!("{letter}[{offset}]"),
+        }
+    }
+
+    /// Moved `by` unless absolute, where it is still on a grid whose last
+    /// row or column is `last`.
+    fn moved(self, by: i64, last: u32) -> Option<Self> {
+        if self.absolute {
+            return Some(self);
+        }
+        let number = u32::try_from(i64::from(self.number) + by).ok()?;
+        (1..=last)
+            .contains(&number)
+            .then_some(Coordinate { number, ..self })
+    }
+
+    /// As a column in A1, its `$` kept.
+    fn letters(self) -> String {
+        format!("{}{}", self.dollar(), letters(self.number))
+    }
+
+    /// As a row in A1, its `$` kept.
+    fn digits(self) -> String {
+        format!("{}{}", self.dollar(), self.number)
+    }
+
+    fn dollar(self) -> &'static str {
+        match self.absolute {
+            true => "$",
+            false => "",
         }
     }
 }
@@ -176,13 +378,54 @@ fn dollar(text: &str) -> (bool, &str) {
     }
 }
 
-impl Translation<'_> {
+impl<'a> Translation<'a> {
+    fn new(text: &'a str, at: Cell, mode: Mode) -> Self {
+        Translation {
+            text,
+            rest: text,
+            out: String::with_capacity(text.len() + text.len() / 2),
+            at,
+            mode,
+            refused: None,
+            brackets: Vec::new(),
+            called: false,
+        }
+    }
+
     fn run(&mut self) -> Option<()> {
         while let Some(first) = self.rest.chars().next() {
             match first {
                 '"' => self.string()?,
                 '\'' => self.quoted_prefix()?,
-                '[' => self.bracketed()?,
+                '[' => {
+                    let selector = &self.rest[..bracket_length(self.rest)?];
+                    let inside = &selector[1..selector.len() - 1];
+                    match !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
+                        true => self.refuse(Refused::External(selector.to_owned()))?,
+                        false => self.refuse(Refused::Structured(selector.to_owned()))?,
+                    }
+                    self.bracketed()?;
+                }
+                '(' | '{' => {
+                    let listing = first == '{' || std::mem::take(&mut self.called);
+                    self.brackets
+                        .push((self.text.len() - self.rest.len(), listing));
+                    self.copy(1);
+                }
+                ')' | '}' => {
+                    self.brackets.pop();
+                    self.copy(1);
+                }
+                ',' => {
+                    // Only a shift asks, so that reading a form never scans
+                    // for where a bracket closes.
+                    if let Mode::Shift(_) = self.mode
+                        && let Some(union) = self.union()
+                    {
+                        self.refuse(Refused::Union(union.to_owned()))?;
+                    }
+                    self.copy(1);
+                }
                 '#' => self.error(),
                 '$' if self.rest[1..].starts_with(|ch: char| ch.is_ascii_digit()) => {
                     self.digits()?;
@@ -201,10 +444,49 @@ impl Translation<'_> {
         self.rest = &self.rest[length..];
     }
 
-    /// Put `spelled` for the first `length` bytes.
-    fn put(&mut self, length: usize, spelled: impl FnOnce(Cell) -> String) {
-        self.out.push_str(&spelled(self.at));
+    /// Put `reference` for the first `length` bytes, or refuse where a
+    /// shift moves it off the sheet.
+    fn put(&mut self, length: usize, reference: Reference) -> Option<()> {
+        let spelled = match self.mode {
+            Mode::Form => reference.r1c1(self.at),
+            Mode::Shift(by) => match reference.moved(by) {
+                Some(spelled) => spelled,
+                None => return self.refuse(Refused::OffSheet(self.rest[..length].to_owned())),
+            },
+        };
+        self.out.push_str(&spelled);
         self.rest = &self.rest[length..];
+        Some(())
+    }
+
+    /// Stop the walk for `why` under a shift; reading a form goes on.
+    fn refuse(&mut self, why: Refused) -> Option<()> {
+        if let Mode::Shift(_) = self.mode {
+            self.refused = Some(why);
+            return None;
+        }
+        Some(())
+    }
+
+    /// The bracket a comma about to be read joins references in, where it
+    /// is in no function's arguments and no array: from where it opened to
+    /// where it closes, or to the end of the text where it does not.
+    fn union(&self) -> Option<&'a str> {
+        let open = match self.brackets.last() {
+            Some((_, true)) => return None,
+            Some((open, false)) => *open,
+            None => 0,
+        };
+        let mut depth = 0;
+        for (at, ch) in self.text[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth <= 1 => return Some(&self.text[open..open + at + 1]),
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        Some(&self.text[open..])
     }
 
     /// A string literal, its doubled quotes included.
@@ -235,6 +517,13 @@ impl Translation<'_> {
         if !self.rest[at..].starts_with('!') {
             return None;
         }
+        // A sheet's name holds no `[`, so a prefix holding one is another
+        // workbook's.
+        let prefix = self.rest[..at + 1].to_owned();
+        match prefix.contains('[') {
+            true => self.refuse(Refused::External(prefix))?,
+            false => self.refuse(Refused::SheetPrefix(prefix))?,
+        }
         self.copy(at + 1);
         Some(())
     }
@@ -243,24 +532,8 @@ impl Translation<'_> {
     /// structured reference's selector, inside which `'` escapes the
     /// character after it.
     fn bracketed(&mut self) -> Option<()> {
-        let mut depth = 0;
-        let mut escaped = false;
-        for (at, ch) in self.rest.char_indices() {
-            match (escaped, ch) {
-                (true, _) => escaped = false,
-                (false, '\'') => escaped = true,
-                (false, '[') => depth += 1,
-                (false, ']') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.copy(at + 1);
-                        return Some(());
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        self.copy(bracket_length(self.rest)?);
+        Some(())
     }
 
     /// An error literal, or else the spill operator after a reference, which
@@ -279,7 +552,7 @@ impl Translation<'_> {
 
     /// A number, or a range of whole rows, `2:4`.
     fn digits(&mut self) -> Option<()> {
-        if self.rows() {
+        if self.rows()? {
             return Some(());
         } else if self.rest.starts_with('$') {
             // A `$` before digits is only ever a row.
@@ -305,18 +578,19 @@ impl Translation<'_> {
         Some(())
     }
 
-    /// Put a range of whole rows, where what is left begins with one.
-    fn rows(&mut self) -> bool {
+    /// Put a range of whole rows, where what is left begins with one, and
+    /// say whether it did.
+    fn rows(&mut self) -> Option<bool> {
         let length = word_length(self.rest);
         let Some(second) = self.rest[length..].strip_prefix(':') else {
-            return false;
+            return Some(false);
         };
         let other = word_length(second);
         let (Some(first), Some(last)) = (row(&self.rest[..length]), row(&second[..other])) else {
-            return false;
+            return Some(false);
         };
-        self.put(length + 1 + other, |at| span(first, last, 'R', at.row()));
-        true
+        self.put(length + 1 + other, Reference::Rows(first, last))?;
+        Some(true)
     }
 
     /// A word: a function's name, a table's, a bare sheet prefix, a
@@ -326,35 +600,75 @@ impl Translation<'_> {
         let word = &self.rest[..length];
         let after = &self.rest[length..];
         match after.chars().next() {
-            Some('(') => self.copy(length),
+            Some('(') => {
+                self.called = true;
+                self.copy(length);
+            }
             Some('[') => {
+                let selector = bracket_length(after)?;
+                self.refuse(Refused::Structured(
+                    self.rest[..length + selector].to_owned(),
+                ))?;
                 self.copy(length);
                 self.bracketed()?;
             }
-            Some('!') => self.copy(length + 1),
+            Some('!') => {
+                self.refuse(Refused::SheetPrefix(self.rest[..length + 1].to_owned()))?;
+                self.copy(length + 1);
+            }
             _ => {
                 if let Some(second) = after.strip_prefix(':') {
                     let other = word_length(second);
                     if other > 0 && second[other..].starts_with('!') {
                         // A prefix spanning sheets, `Sheet1:Sheet3!`.
-                        self.copy(length + 1 + other + 1);
+                        let prefix = length + 1 + other + 1;
+                        self.refuse(Refused::SheetPrefix(self.rest[..prefix].to_owned()))?;
+                        self.copy(prefix);
                         return Some(());
                     }
                     if let (Some(first), Some(last)) = (column(word), column(&second[..other])) {
-                        self.put(length + 1 + other, |at| span(first, last, 'C', at.column()));
-                        return Some(());
+                        return self.put(length + 1 + other, Reference::Columns(first, last));
                     }
                 }
                 match cell(word) {
-                    Some((column, row)) => self.put(length, |at| {
-                        row.spelled('R', at.row()) + &column.spelled('C', at.column())
-                    }),
+                    Some((column, row)) => {
+                        if after.starts_with(char::is_whitespace)
+                            && after.trim_start().starts_with('(')
+                        {
+                            self.refuse(Refused::BeforeBracket(word.to_owned()))?;
+                        }
+                        self.put(length, Reference::Cell { column, row })?;
+                    }
                     None => self.copy(length),
                 }
             }
         }
         Some(())
     }
+}
+
+/// The length of the bracketed group `text` begins with, its brackets
+/// included: an external workbook's index, or a structured reference's
+/// selector, inside which `'` escapes the character after it. `None` where
+/// it does not close.
+fn bracket_length(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut escaped = false;
+    for (at, ch) in text.char_indices() {
+        match (escaped, ch) {
+            (true, _) => escaped = false,
+            (false, '\'') => escaped = true,
+            (false, '[') => depth += 1,
+            (false, ']') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A range of whole rows or columns, said once where both ends spell the
@@ -524,6 +838,118 @@ mod tests {
         assert_eq!(forms.of(&child, at("B9")).as_deref(), Some("RC[-1]*2"));
         let stranger = formula(FormulaRole::SharedChild, "", Some(1));
         assert_eq!(forms.of(&stranger, at("B9")), None);
+    }
+
+    /// Texts moved by hand from Excel's rules, each from its cell to
+    /// another, and what [`shifted`] must make of them: the text a
+    /// promotion writes, or the refusal, naming what it refuses. Taken from
+    /// the hand-worked table of the prototype of #156 (ADR-0014).
+    const MOVES: [(&str, &str, &str, Result<&str, &str>); 29] = [
+        // A relative part moves by the distance, a `$` holds it, and a
+        // whole row or column range moves on its own axis only.
+        ("A1*2", "B1", "B3", Ok("A3*2")),
+        ("$A2*B$1", "B2", "C4", Ok("$A4*C$1")),
+        ("SUM($A:B)+SUM(1:$3)", "C3", "D5", Ok("SUM($A:C)+SUM(3:$3)")),
+        ("SUM(A1:B2 B1:C2)", "C3", "D5", Ok("SUM(B3:C4 C3:D4)")),
+        ("A1", "B2", "XFD1048576", Ok("XFC1048575")),
+        ("$XFD$1+A1", "C3", "D5", Ok("$XFD$1+B3")),
+        // Lower case comes out in upper case, as Excel writes it.
+        ("a1*2", "B1", "C3", Ok("B3*2")),
+        // Names, strings, functions, numbers, errors and spills as written.
+        ("A1_rate*A1", "B1", "C3", Ok("A1_rate*B3")),
+        ("LOG10(A1)", "B1", "C3", Ok("LOG10(B3)")),
+        ("\"A1\"&A1", "B1", "C3", Ok("\"A1\"&B3")),
+        ("XFE1*A1", "C3", "D5", Ok("XFE1*B3")),
+        ("#REF!+1E+3*A1", "C3", "D5", Ok("#REF!+1E+3*B3")),
+        ("A1#", "C3", "D5", Ok("B3#")),
+        // A comma between arguments, array items or in a string joins no
+        // references.
+        ("SUM(A1,B1)", "C3", "D5", Ok("SUM(B3,C3)")),
+        ("SUM({1,2;3,4})*A1", "C3", "D5", Ok("SUM({1,2;3,4})*B3")),
+        ("IF(A1>0,(B1),C1)", "C3", "D5", Ok("IF(B3>0,(C3),D3)")),
+        ("_xlfn.LET(x,A1,x*2)", "C3", "D5", Ok("_xlfn.LET(x,B3,x*2)")),
+        // What Excel never shares is refused, naming what was met.
+        ("Sheet2!A1*2", "B1", "C3", Err("SheetPrefix(\"Sheet2!\")")),
+        (
+            "SUM('My Sheet'!B3)",
+            "C3",
+            "D5",
+            Err("SheetPrefix(\"'My Sheet'!\")"),
+        ),
+        (
+            "SUM(Sheet1:Sheet3!B3)",
+            "C3",
+            "D5",
+            Err("SheetPrefix(\"Sheet1:Sheet3!\")"),
+        ),
+        ("[1]Sheet1!A1", "B1", "C3", Err("External(\"[1]\")")),
+        (
+            "'[1]My Sheet'!A1",
+            "C3",
+            "D5",
+            Err("External(\"'[1]My Sheet'!\")"),
+        ),
+        ("Sales[Q1]*A1", "B1", "C3", Err("Structured(\"Sales[Q1]\")")),
+        ("[@Q1]*A1", "C3", "D5", Err("Structured(\"[@Q1]\")")),
+        // A `'` escapes the `]` after it in a selector.
+        (
+            "Sales[a']b]*A1",
+            "B1",
+            "C3",
+            Err("Structured(\"Sales[a']b]\")"),
+        ),
+        (
+            "INDEX((A1:A2,B1:B2),1,1,2)",
+            "C3",
+            "D5",
+            Err("Union(\"(A1:A2,B1:B2)\")"),
+        ),
+        // A union holding a bracket of its own is named to its own close.
+        ("SUM((A1,(B1)))", "C3", "D5", Err("Union(\"(A1,(B1))\")")),
+        ("LOG10 (A1)", "C3", "D5", Err("BeforeBracket(\"LOG10\")")),
+        ("A1+XFD1", "C3", "D3", Err("OffSheet(\"XFD1\")")),
+    ];
+
+    #[test]
+    fn a_text_moves_as_worked_out_by_hand_or_is_refused_naming_what_it_met() {
+        for (text, from, to, wanted) in MOVES {
+            let got = shifted(text, at(from), at(to));
+            let got = got.as_deref().map_err(|why| format!("{why:?}"));
+            assert_eq!(
+                got,
+                wanted.map_err(str::to_owned),
+                "{text} from {from} to {to}"
+            );
+        }
+    }
+
+    /// The guard holds the arithmetic of a move: a writer moving the text by
+    /// a row too many gives a text whose R1C1 form at its new cell is not the
+    /// formula's, and it is refused saying both.
+    #[test]
+    fn a_text_moved_by_the_wrong_distance_is_refused_by_the_guard() {
+        let one_row_too_many = Distance {
+            rows: 3,
+            columns: 0,
+        };
+        let wrong = moved_by("A1*2", at("B1"), one_row_too_many).expect("it moves");
+        assert_eq!(wrong, "A4*2");
+
+        assert_eq!(
+            guarded("A1*2", at("B1"), at("B3"), wrong),
+            Err(Refused::Changed {
+                was: Some("RC[-1]*2".to_owned()),
+                now: Some("R[1]C[-1]*2".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_read_through_is_refused_as_unreadable() {
+        assert_eq!(
+            shifted("\"unterminated", at("B1"), at("B2")),
+            Err(Refused::Unreadable)
+        );
     }
 
     #[test]

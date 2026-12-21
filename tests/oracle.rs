@@ -101,6 +101,12 @@
 //! file says. The three cases the file calls xlsplice's choice are printed
 //! and not judged.
 //!
+//! Then the promotions of #156, each written by `set` with `promote` over a
+//! group built in code, (a) to (f) by shape and (e) one for each formula
+//! case a group can hold: Excel must open the package before and after
+//! clean, read every cell the batch did not write with the same R1C1 form,
+//! and after a full calculation show it the same value.
+//!
 //! And one package that is not about writing at all (#61): cells spelling
 //! their protection each of the ways that issue lists, built in code, where
 //! Excel is asked not whether it opens the package but whether each cell is
@@ -117,9 +123,10 @@ use support::container::{
     CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK, WORKBOOK_RELS, part_text, parts,
 };
 use support::corpus;
-use support::formula_cases::{self, PUBLISHED, grouped, package_of};
+use support::formula_cases::{self, PUBLISHED, SHEET, grouped, package_of, package_of_cells};
 use support::library::op;
 use support::library::{envelope, under_json};
+use support::promotion::shapes;
 use support::workspace::{
     ARRAY_OVER_E1_G1, Copied, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
     Workspace, built, copy_from, copy_of, fixture,
@@ -127,6 +134,7 @@ use support::workspace::{
 use xlsplice::batch::Batch;
 use xlsplice::batch::Destination;
 use xlsplice::batch::WriteType;
+use xlsplice::reference::Cell;
 use xlsplice::verb::{self, Trace};
 
 /// The four fixtures, which Excel saved and so must open clean.
@@ -1149,6 +1157,7 @@ fn a_block_replacing_a_whole_shared_group_opens_clean() {
             value: None,
             csv: Some(values),
             replace_formula: true,
+            promote: false,
         }),
         &Destination::InPlace,
         false,
@@ -1906,6 +1915,110 @@ fn a_group_given_new_text_over_a_hole_opens_clean_as_one_formula() {
         return;
     };
     assert_eq!(shown, [["6", "9", "8", "15"]]);
+}
+
+/// `cells` in part order, with every other cell of `A1:H12` holding a
+/// number of its own, its row times 100 and its column, so that a member
+/// whose formula moved to the wrong cell shows another value.
+fn valued(cells: &[(String, String)]) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for row in 1..=12 {
+        for column in 1..=8 {
+            let at = Cell::new(column, row).expect("on the grid").a1();
+            match cells.iter().find(|(cell, _)| *cell == at) {
+                Some(held) => all.push(held.clone()),
+                None => all.push((at, format!("<v>{}</v>", row * 100 + column))),
+            }
+        }
+    }
+    let kept = all.iter().filter(|cell| cells.contains(cell)).count();
+    assert_eq!(kept, cells.len(), "every cell of a shape lies in A1:H12");
+    all
+}
+
+/// #156: every promotion of [`shapes`], written by `set` with `promote` into
+/// a package flagged to calculate fully on load, with numbers around it
+/// ([`valued`]). Excel must open the package before the write and after it
+/// clean, give every cell the batch did not write the same R1C1 form in both,
+/// and show it the same value. Every disagreement is gathered before the case
+/// fails, so a run names them all.
+///
+/// Each cell the batch writes is given the value Excel showed in it before,
+/// as a number where it showed one and as text where it did not, so that no
+/// kept cell's value may change even where it reads a written cell: on the
+/// run of 2026-12-21 (Excel for Mac 16.118) "whole columns copied along and
+/// across" changed C3's and C4's `SUM(C[-1])` from 15534 to 7729 when its
+/// target B1, in the column they sum, was written with 7. A moved formula
+/// that went wrong still shows another value.
+#[test]
+#[ignore = "drives Excel"]
+fn excel_reads_every_cell_of_a_promoted_group_as_before() {
+    let mut disagreed = Vec::new();
+    for shape in shapes() {
+        let before = package_of_cells(&valued(&shape.before));
+        formula_written(
+            &before,
+            serde_json::json!([{"op": "calc", "full_calc_on_load": true}]),
+        );
+        let after = copy_from("oracle-156-promoted", &before);
+        let kept: Vec<&str> = shape
+            .before
+            .iter()
+            .map(|(at, _)| at.as_str())
+            .filter(|at| !shape.written.iter().any(|written| written == at))
+            .collect();
+        let mut asked = kept.clone();
+        asked.extend(shape.written.iter().map(String::as_str));
+
+        let Some(was) = r1c1_on_a_clean_open(&before, &kept, &format!("{}, before", shape.what))
+        else {
+            return;
+        };
+        let what = format!("{}, before", shape.what);
+        let Some(showed) = shown_on_clean_opens(&[("on", before)], &asked, &what) else {
+            return;
+        };
+        let (showed, targets) = showed[0].split_at(kept.len());
+        let operations: Vec<serde_json::Value> = shape
+            .written
+            .iter()
+            .zip(targets)
+            .enumerate()
+            .map(|(index, (cell, shown))| {
+                let kind = match shown.parse::<f64>() {
+                    Ok(number) if number.is_finite() => "number",
+                    _ => "text",
+                };
+                serde_json::json!({
+                    "op": "set", "target": format!("{SHEET}!{cell}"), "type": kind,
+                    "value": shown, "replace_formula": true, "promote": index == 0
+                })
+            })
+            .collect();
+        formula_written(&after, serde_json::json!(operations));
+
+        let Some(now) = r1c1_on_a_clean_open(&after, &kept, &format!("{}, after", shape.what))
+        else {
+            return;
+        };
+        let what = format!("{}, after", shape.what);
+        let Some(shows) = shown_on_clean_opens(&[("on", after)], &kept, &what) else {
+            return;
+        };
+        for (at, ((was, now), (showed, shows))) in kept
+            .iter()
+            .zip(was.iter().zip(&now).zip(showed.iter().zip(&shows[0])))
+        {
+            if was != now || showed != shows {
+                disagreed.push(format!(
+                    "{}: {at} had the form {was:?} showing {showed:?}, and has {now:?} showing \
+                     {shows:?}",
+                    shape.what
+                ));
+            }
+        }
+    }
+    assert!(disagreed.is_empty(), "{}", disagreed.join("\n"));
 }
 
 /// The formula cases whose grouping is xlsplice's choice and not Excel's

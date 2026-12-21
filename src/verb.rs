@@ -280,6 +280,7 @@ pub fn set(
         value: Some(value.to_owned()),
         csv: None,
         replace_formula,
+        promote: false,
     });
     run(file, &batch, destination, dry_run, trace)
 }
@@ -305,6 +306,7 @@ pub fn block(
         value: None,
         csv: Some(csv.to_owned()),
         replace_formula,
+        promote: false,
     });
     run(file, &batch, destination, dry_run, trace)
 }

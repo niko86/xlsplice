@@ -47,17 +47,23 @@ impl Cell {
 
     /// The cell in A1 form, without `$`.
     pub fn a1(self) -> String {
-        let mut letters = String::new();
-        let mut remaining = self.column;
-        while remaining > 0 {
-            let offset = (remaining - 1) % 26;
-            letters.push(char::from(b'A' + offset as u8));
-            remaining = (remaining - 1) / 26;
-        }
-        let mut a1: String = letters.chars().rev().collect();
+        let mut a1 = letters(self.column);
         a1.push_str(&self.row.to_string());
         a1
     }
+}
+
+/// The letters that spell `column`, counted from one, so 1 is `A` and 28 is
+/// `AB`.
+pub fn letters(column: u32) -> String {
+    let mut letters = String::new();
+    let mut remaining = column;
+    while remaining > 0 {
+        let offset = (remaining - 1) % 26;
+        letters.push(char::from(b'A' + offset as u8));
+        remaining = (remaining - 1) / 26;
+    }
+    letters.chars().rev().collect()
 }
 
 impl fmt::Display for Cell {
@@ -149,6 +155,27 @@ impl Area {
         (corner.column <= far.column.min(other_far.column)
             && corner.row <= far.row.min(other_far.row))
         .then_some(corner)
+    }
+
+    /// The box of this area and `cell`: the least area holding both, its
+    /// top-left corner written first.
+    pub fn covering(self, cell: Cell) -> Self {
+        let (near, far) = (self.anchor(), self.far_corner());
+        Area::spanning(
+            Cell {
+                column: near.column.min(cell.column),
+                row: near.row.min(cell.row),
+            },
+            Cell {
+                column: far.column.max(cell.column),
+                row: far.row.max(cell.row),
+            },
+        )
+    }
+
+    /// Whether the area holds one cell alone.
+    pub fn is_one_cell(self) -> bool {
+        self.anchor() == self.far_corner()
     }
 
     /// The area in A1 form, without `$`: one cell, or two around a colon.

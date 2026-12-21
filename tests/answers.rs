@@ -141,6 +141,7 @@ fn an_operation_naming_no_cell_reports_a_null_address_and_one_naming_one_does_no
                 cleared: None,
                 block: None,
                 strings: None,
+                promoted: None,
             },
             OperationReport {
                 target: None,
@@ -150,6 +151,7 @@ fn an_operation_naming_no_cell_reports_a_null_address_and_one_naming_one_does_no
                 cleared: None,
                 block: None,
                 strings: None,
+                promoted: None,
             },
         ],
         parts: Parts {

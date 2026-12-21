@@ -24,5 +24,7 @@ pub mod container;
 pub mod formula_cases;
 /// Calling a verb in process, and the operations a batch is made of.
 pub mod library;
+/// The promotions #156 asks about, and the texts moved by hand.
+pub mod promotion;
 /// Somewhere to put a package, and the packages a test builds itself.
 pub mod workspace;

@@ -350,6 +350,7 @@ fn replacing_block(dir: &Path, target: &str, text: &str) -> Operation {
         value: None,
         csv: Some(csv),
         replace_formula: false,
+        promote: false,
     })
 }
 

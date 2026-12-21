@@ -251,6 +251,7 @@ fn a_range_over_a_whole_shared_group_replaces_it_with_the_licence() {
         value: Some("A2*3".to_owned()),
         csv: None,
         replace_formula: false,
+        promote: false,
     }));
     let written = |write_path: WritePath, name: &str| {
         let out = package.beside(name);

@@ -164,6 +164,21 @@ operation names a member, or a range clear, block or formula over a range
 reaches into the group's range. Its entry gives the group's range, and
 \"cells\" and \"formulas\" as the members changed.
 
+A `set` of one cell at a shared formula's master takes \"promote\": true, with
+\"replace_formula\": true, to write the master as any cell is written and hand
+its group to the first member, in the sheet's order, that no operation of the
+batch names: that member becomes the master, carrying the old master's formula
+moved to its own cell, and its range is the box of the members no operation
+names. It keeps its cached value and its calc chain entry; the target loses
+both. A group left with one member makes it a plain formula, and with none
+left the write is a formula replace. It is refused where the formula holds a
+sheet prefix, another workbook's index, a structured reference, a union, a
+cell-shaped name before a space and a bracket, or a reference the move takes
+off the sheet; at a cell that is no master; and with \"range\", \"csv\" or
+\"group\". Every entry of a report holding one carries \"promoted\": the cell
+promoted and its \"range\", null where it became a plain formula, both null
+where none was, and null on the other entries.
+
 A `set` or a `clear` takes an optional \"replace_formula\": true, which licenses
 dropping a formula the target cell holds. Without it a cell holding one is
 refused, so a mis-addressed write cannot silently destroy a template's formula.

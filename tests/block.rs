@@ -426,6 +426,7 @@ fn refused_on_either_path(package: &Path, target: &str, text: &str, says: &str) 
         value: None,
         csv: Some(values.clone()),
         replace_formula: false,
+        promote: false,
     });
     let decided = |write_path: WritePath| match batch::decide(package, &asked, write_path) {
         Ok(_) => panic!("{target}: the block is refused by either path"),

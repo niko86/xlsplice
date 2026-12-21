@@ -20,7 +20,13 @@
 //! [`Keep::range`] fails a plan that breaks the rule all the same. The
 //! walk also counts, of every shared group, whether more than one cell of
 //! the part carries it ([`worksheet::Members`]), which a write to a master
-//! asks and no row kept can answer (#157). With
+//! asks and no row kept can answer (#157). Where a write promotes (#156),
+//! it also keeps the row of the member it promotes, which no operation names:
+//! the first member of the master's group, in part order, that the batch
+//! names nowhere, found as the walk meets it once it has met the master
+//! ([`worksheet::Members`]). A member to promote that comes before its
+//! master in part order has passed unkept by then, so that part is read by
+//! the tree; Excel writes a master before its children. With
 //! the sheet data's own
 //! tags, and the worksheet envelope the walker already keeps, those rows make
 //! the _skeleton_: a worksheet part in its own right, small, which the write
@@ -101,6 +107,10 @@ pub struct Keep {
     /// The ranges swept, each with its rule, each counted into a census of
     /// its own.
     ranges: Vec<(Area, Rule)>,
+    /// The masters a write promotes from.
+    promoting: Vec<Cell>,
+    /// Where a write promotes, every cell the batch names in the part.
+    named: Option<Vec<Area>>,
 }
 
 impl Keep {
@@ -110,6 +120,15 @@ impl Keep {
     pub fn cell(&mut self, row: u32) {
         self.rows.insert(row);
         self.above.insert(row);
+    }
+
+    /// A write to the master `master` promoting another member, where the
+    /// batch names the cells `named` of the part: the master's row as for
+    /// any write, and the row of the member promoted once the walk finds it.
+    pub fn promote(&mut self, master: Cell, named: Vec<Area>) {
+        self.cell(master.row());
+        self.promoting.push(master);
+        self.named = Some(named);
     }
 
     /// A sweep of `area` by `rule`, a range clear or a block: no row is
@@ -199,7 +218,9 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
         root: String::new(),
         censuses: vec![Census::default(); keep.ranges.len()],
         swept: Vec::new(),
-        members: Members::default(),
+        members: Members::new(keep.named.clone()),
+        promoting: BTreeSet::new(),
+        passed: BTreeSet::new(),
     };
     let Ok(Walked::Done {
         envelope,
@@ -208,6 +229,14 @@ pub fn skeleton(part: impl Read, keep: &Keep) -> Option<Skeleton> {
     else {
         return None;
     };
+    if keeping
+        .promoting
+        .intersection(&keeping.passed)
+        .next()
+        .is_some()
+    {
+        return None;
+    }
     for ((rows, (area, _)), census) in keeping
         .rows
         .iter_mut()
@@ -593,8 +622,14 @@ struct Keeping<'k> {
     /// The cells of the row open inside a range: which range, which cell,
     /// and where its element sits in the part.
     swept: Vec<(usize, Cell, Range<u64>)>,
-    /// Which shared groups more than one cell of the part carries.
+    /// Which shared groups more than one cell of the part carries, and
+    /// where a write promotes, the members of each the batch leaves.
     members: Members,
+    /// The groups of the masters met that a write promotes from.
+    promoting: BTreeSet<u32>,
+    /// The groups whose first member left was met, in a row not kept,
+    /// before any master a write promotes from.
+    passed: BTreeSet<u32>,
 }
 
 impl Visit for Keeping<'_> {
@@ -650,7 +685,15 @@ impl Visit for Keeping<'_> {
         self.column = at.column();
         self.keeping |= matches!(cell.formula_type(), Some("array" | "dataTable"));
         if let Some(group) = cell.shared_group() {
-            self.members.carried(group);
+            let first_left = self.members.carried(group, at);
+            if self.keep.promoting.contains(&at) {
+                self.promoting.insert(group);
+            }
+            if first_left && self.promoting.contains(&group) {
+                self.keeping = true;
+            } else if first_left && !self.keeping {
+                self.passed.insert(group);
+            }
             for ((area, _), census) in self.keep.ranges.iter().zip(&mut self.censuses) {
                 census.member(*area, group, at);
             }
@@ -1406,6 +1449,45 @@ mod tests {
             text.contains("<extLst>"),
             "with the envelope the walker keeps"
         );
+    }
+
+    /// A write promoting from the master B4 keeps, besides its own row and
+    /// the first row above it, 5, the row of B7, the member it promotes,
+    /// which no operation names, and not the row of B9, the member after it. A
+    /// part whose member to promote, B1, comes before the master, in a row
+    /// not kept, is handed to the tree.
+    #[test]
+    fn a_promotion_keeps_the_row_of_the_member_promoted_or_hands_the_part_back() {
+        let part = |cells: &[(u32, &str)]| {
+            let rows: String = cells
+                .iter()
+                .map(|(row, f)| format!(r#"<row r="{row}"><c r="B{row}">{f}</c></row>"#))
+                .collect();
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+            )
+        };
+        let (master, child) = (
+            r#"<f t="shared" ref="B1:B9" si="0">A1</f>"#,
+            r#"<f t="shared" si="0"/>"#,
+        );
+        let at = |a1: &str| Cell::parse(a1).expect("a cell");
+        let mut keep = Keep::default();
+        keep.promote(at("B4"), vec![Area::from(at("B4"))]);
+
+        let after = part(&[(4, master), (5, "<v>5</v>"), (7, child), (9, child)]);
+        let text = skeleton(after.as_bytes(), &keep)
+            .expect("the walker reads the part")
+            .text()
+            .to_owned();
+        assert!(
+            text.contains(r#"<row r="7">"#),
+            "the member promoted: {text}"
+        );
+        assert!(!text.contains(r#"<row r="9">"#), "and not the next: {text}");
+
+        let before = part(&[(1, child), (4, master), (9, child)]);
+        assert!(skeleton(before.as_bytes(), &keep).is_none());
     }
 
     /// A range clear keeps none of the rows it spans, and none of a shared

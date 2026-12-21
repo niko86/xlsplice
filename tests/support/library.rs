@@ -32,6 +32,7 @@ pub mod op {
             value: Some(value.to_owned()),
             csv: None,
             replace_formula: false,
+            promote: false,
         }
     }
 
@@ -90,6 +91,7 @@ pub mod op {
                 value,
                 csv,
                 replace_formula: true,
+                promote: false,
             },
             Operation::Clear { target, range, .. } => Operation::Clear {
                 target,

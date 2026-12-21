@@ -57,6 +57,7 @@
 //! parts all still say what they said would change the file without changing
 //! what it holds. Leaving it alone is what makes re-running a hydration safe.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek};
@@ -91,11 +92,13 @@ use crate::worksheet::{
 };
 
 pub use block::Block;
+pub use promotion::Promoted;
 pub use range::Cleared;
 
 mod block;
 mod formula_over;
 mod group_write;
+mod promotion;
 mod range;
 
 /// One thing to do to a package.
@@ -143,9 +146,16 @@ pub enum Operation {
         /// write cannot silently destroy it; a shared formula's master is
         /// refused even with it while another cell carries its group,
         /// because overwriting one orphans its children, unless `group`
-        /// makes the write a group write.
+        /// makes the write a group write or `promote` a promotion.
         #[serde(default)]
         replace_formula: bool,
+        /// Whether a write to a shared formula's master hands its group to
+        /// the first member no operation of the batch names, a _promotion_
+        /// ([`promotion`]), rather than being refused for orphaning it.
+        /// Only a single cell's write, licensed by `replace_formula`,
+        /// promotes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        promote: bool,
     },
     /// Empty the cell a target names, or every cell of a range, keeping each
     /// element and its style. Exactly one of the two is given.
@@ -269,6 +279,12 @@ impl Operation {
         matches!(self, Operation::Set { group: Some(_), .. })
     }
 
+    /// Whether the operation asks to promote a member of the group whose
+    /// master it writes ([`promotion`]).
+    fn promotes(&self) -> bool {
+        matches!(self, Operation::Set { promote: true, .. })
+    }
+
     /// Whether the operation says a formula in the cell it names may be
     /// replaced.
     fn replaces_a_formula(&self) -> bool {
@@ -336,8 +352,12 @@ impl Operation {
                 write_type,
                 value,
                 csv,
+                promote,
                 ..
             } => {
+                if *promote {
+                    promotion::asked(range, group, csv)?;
+                }
                 if group.is_some() {
                     group_write::asked(*write_type, range)?;
                 }
@@ -439,7 +459,9 @@ impl Operation {
                 replace_formula,
                 ..
             } => range::cleared(range, at, *replace_formula, opened),
-            Operation::Set { .. } | Operation::Clear { .. } => self.written_into(at, opened),
+            Operation::Set { .. } | Operation::Clear { .. } => {
+                self.written_into(at, others, opened)
+            }
             Operation::PropsSet { name, .. } => {
                 // The value is read here, so that a value that is not one
                 // fails against the operation that gave it even though it is
@@ -496,17 +518,21 @@ impl Operation {
 
     /// The edits that put this operation's value into the cell `at`, and take
     /// a formula it replaced out of the calc chain.
+    ///
+    /// Where it promotes, `others` is asked which cells the batch names.
     fn written_into<R: Read + Seek>(
         &self,
         at: Option<Resolution>,
+        others: Others,
         opened: &mut Opened<R>,
     ) -> Result<Asked> {
         match at {
             Some(at) => {
                 let written = self.written(opened.dates(), &at.address)?;
                 let licensed = self.replaces_a_formula();
+                let promoting = self.promotes().then(|| others.named.in_part(&at.part));
                 let wrote = opened.read_sheet(&at.part, |xml, members| {
-                    splices_of(xml, members, &at, &written, licensed)
+                    splices_of(xml, members, &at, &written, licensed, promoting)
                 })?;
                 let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
                 if wrote.replaced {
@@ -519,6 +545,7 @@ impl Operation {
                     insertions: wrote.insertions,
                     cleared: None,
                     block: None,
+                    promoted: wrote.promoted,
                 })
             }
             None => Err(Error::internal(format!(
@@ -860,6 +887,9 @@ pub struct Asked {
     /// What a block came to, for its report; `None` for every other
     /// operation.
     pub block: Option<Block>,
+    /// What a write asking to promote came to, for its report; `None` for
+    /// every other operation.
+    pub promoted: Option<Promoted>,
 }
 
 /// A package open for writing, with the models an operation reads it through.
@@ -952,6 +982,7 @@ impl<R: Read + Seek> Opened<R> {
         operations: &[Operation],
         land_at: &[Option<Resolution>],
         areas: &[Option<Area>],
+        named: &Named,
     ) -> Result<()> {
         self.two_passes = true;
         let dates = self.dates();
@@ -980,6 +1011,12 @@ impl<R: Read + Seek> Opened<R> {
                         (Some(area), Some(rule)) => keep.range(*area, rule),
                         _ => Ok(()),
                     }
+                }
+                // The master's row is kept, and the row of the member it
+                // promotes once the walk finds it.
+                (Operation::Set { promote: true, .. }, _) => {
+                    keep.promote(at.address.cell, named.in_part(&at.part));
+                    Ok(())
                 }
                 (Operation::Clear { .. }, Some(area)) => keep.range(*area, Rule::Clear),
                 (
@@ -1426,6 +1463,9 @@ pub struct OperationReport {
     /// How many unused strings it blanked, or `None` for an operation that
     /// blanks none by its nature.
     pub strings: Option<usize>,
+    /// What a write asking to promote came to; `None` for every other
+    /// operation.
+    pub promoted: Option<Promoted>,
 }
 
 /// Which parts of the package a batch left different from the ones it read.
@@ -1584,7 +1624,7 @@ fn decided<R: Read + Seek>(
     refuse_a_repeated_cell(&land_at)?;
     refuse_a_repeated_property(&batch.operations)?;
     if write_path == WritePath::TwoPasses {
-        opened.plan(&batch.operations, &land_at, &areas)?;
+        opened.plan(&batch.operations, &land_at, &areas, &named)?;
     }
 
     // Every operation is then asked what it wants before anything is done to
@@ -1645,6 +1685,17 @@ impl Named {
             })
             .collect();
         Named { spans }
+    }
+
+    /// Every range the batch names of `part`, in batch order: what a
+    /// promotion leaves the members outside of.
+    fn in_part(&self, part: &str) -> Vec<Area> {
+        self.spans
+            .iter()
+            .flatten()
+            .filter(|(named, _)| named == part)
+            .map(|(_, area)| *area)
+            .collect()
     }
 
     /// The operation at `index`'s part and range, or `None` where it names
@@ -1764,6 +1815,7 @@ fn reports(operations: &[Operation], asked: &[Asked], applied: &Applied) -> Vec<
             cleared: edits.cleared.clone(),
             block: edits.block.clone(),
             strings: *strings,
+            promoted: edits.promoted,
         })
         .collect()
 }
@@ -1979,12 +2031,16 @@ fn put_the_insertions_in<R: Read + Seek>(
 /// formula that is replaced goes with the value that replaces it, because
 /// what goes between the cell's tags is written whole, and its calc chain
 /// entry goes with it, which is what the second half of the answer is for.
+///
+/// `promoting` is, where the operation asks to promote, every cell the batch
+/// names in the part, which the member promoted is not among ([`promotion`]).
 fn splices_of(
     xml: &str,
     members: Option<&Members>,
     at: &Resolution,
     written: &Written,
     licensed: bool,
+    promoting: Option<Vec<Area>>,
 ) -> Result<Wrote> {
     let document = worksheet::parsed(xml)?;
     let sheet = Worksheet::of(&document)?;
@@ -1998,6 +2054,9 @@ fn splices_of(
     }
     let node = match sheet.locate(cell)? {
         Located::Cell(node) => node,
+        Located::InRow(_) | Located::InSheetData(_) if promoting.is_some() => {
+            return Err(not_a_master(&at.address, None));
+        }
         // Clearing a cell that is not there would put an empty one where
         // there was nothing, which is a change with nothing behind it: an
         // absent cell already holds nothing and already shows the format its
@@ -2021,12 +2080,25 @@ fn splices_of(
         }
         Located::Nowhere => return Err(nowhere_to_put(&at.address)),
     };
+    let asked = promoting.is_some();
+    let replaced = formula_to_replace(node, at, licensed, asked, || match members {
+        Some(members) => Ok(Cow::Borrowed(members)),
+        None => Ok(Cow::Owned(sheet.members(promoting)?)),
+    })?;
+    let mut splices = value_splices(node, xml, written)?;
+    let formula_replaced = replaced != Replaced::Nothing;
+    let promoted = match replaced {
+        Replaced::Master(promoting) => {
+            let (moved, promoted) = promotion::promoted(&sheet, xml, at, promoting)?;
+            splices.extend(moved);
+            promoted
+        }
+        _ => Promoted::Nothing,
+    };
     Ok(Wrote {
-        replaced: formula_to_replace(node, at, licensed, |group| match members {
-            Some(members) => Ok(members.alone(group)),
-            None => Ok(sheet.members()?.alone(group)),
-        })?,
-        splices: value_splices(node, xml, written)?,
+        replaced: formula_replaced,
+        promoted: asked.then_some(promoted),
+        splices,
         insertions: Vec::new(),
     })
 }
@@ -2055,6 +2127,8 @@ struct Wrote {
     /// of [`Asked::insertions`]. The batch puts it in; see
     /// [`put_the_insertions_in`].
     insertions: Vec<NewCell>,
+    /// What a write asking to promote came to.
+    promoted: Option<Promoted>,
 }
 
 /// The edit that makes the workbook say whether it recalculates fully on
@@ -2073,6 +2147,7 @@ fn calculated<R: Read + Seek>(full_calc_on_load: bool, opened: &mut Opened<R>) -
         insertions: Vec::new(),
         cleared: None,
         block: None,
+        promoted: None,
     })
 }
 
@@ -2100,6 +2175,7 @@ fn property_written<R: Read + Seek>(
             insertions: Vec::new(),
             cleared: None,
             block: None,
+            promoted: None,
         },
     })
 }
@@ -2121,6 +2197,7 @@ fn property_withdrawn<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Res
         insertions: Vec::new(),
         cleared: None,
         block: None,
+        promoted: None,
     })
 }
 
@@ -2132,6 +2209,7 @@ fn nothing_asked() -> Asked {
         insertions: Vec::new(),
         cleared: None,
         block: None,
+        promoted: None,
     }
 }
 
@@ -2213,32 +2291,56 @@ pub(crate) fn uncalculated<R: Read + Seek>(
 /// says it meant it. A shared master carries the formula its children take
 /// theirs from, and overwriting it orphans them, so it is refused whatever the
 /// operation says, and its range is in the message so the caller can see what
-/// it would have taken with it.
+/// it would have taken with it; unless the operation asks to promote
+/// (`promote`), when a licensed write hands the group to a member left
+/// ([`promotion`]). A write asking to promote at a cell that is no master is
+/// refused.
 ///
 /// A master whose group no other cell of the part carries has no child to
 /// orphan, so it is replaced as a plain formula is, licensed or refused in
-/// the same words (#157). `alone` answers whether that is so of a group,
-/// asked only of a master's; a master naming no group is refused as before,
-/// since nothing says what it shares.
-fn formula_to_replace(
+/// the same words (#157). `members` answers whether that is so of a group,
+/// and which members the batch leaves, asked only of a master's; a master
+/// naming no group is refused as before, since nothing says what it shares.
+fn formula_to_replace<'m>(
     node: Node,
     at: &Resolution,
     licensed: bool,
-    alone: impl FnOnce(u32) -> Result<bool>,
-) -> Result<bool> {
+    promote: bool,
+    members: impl FnOnce() -> Result<Cow<'m, Members>>,
+) -> Result<Replaced> {
     let Some(formula) = formula_of(node, at.address.cell)? else {
-        return Ok(false);
+        return match promote {
+            true => Err(not_a_master(&at.address, None)),
+            false => Ok(Replaced::Nothing),
+        };
     };
-    if formula.role == FormulaRole::SharedMaster
-        && !formula.group.map(alone).transpose()?.unwrap_or(false)
-    {
-        return Err(Error::refused(format!(
-            "cell {} carries the formula shared across {}; overwriting it would \
-             orphan the rest of the range, so no flag licenses it. Write to a \
-             cell outside it.",
-            at.address,
-            formula.range.as_deref().unwrap_or("its group")
-        )));
+    if promote && formula.role != FormulaRole::SharedMaster {
+        return Err(not_a_master(&at.address, Some(&formula)));
+    }
+    if formula.role == FormulaRole::SharedMaster {
+        let members = formula.group.map(|_| members()).transpose()?;
+        let left = formula.group.zip(members.as_deref());
+        match left {
+            Some((group, members)) if members.alone(group) => {}
+            Some((group, members)) if promote && licensed => {
+                return Ok(Replaced::Master(promotion::Promoting {
+                    group,
+                    left: members.left(group),
+                    text: formula.text,
+                    range: formula.range,
+                }));
+            }
+            Some(_) if promote => {}
+            _ => {
+                return Err(Error::refused(format!(
+                    "cell {} carries the formula shared across {}; overwriting it would \
+                     orphan the rest of the range, so no flag licenses it. Write to a \
+                     cell outside it.",
+                    at.address,
+                    formula.range.as_deref().unwrap_or("its group")
+                )));
+            }
+        }
     }
     if licensed {
         // A child let through stops carrying its group, and the master keeps
@@ -2249,7 +2351,7 @@ fn formula_to_replace(
         // reach a cell the caller never named and may not name. See
         // `docs/research/2026-09-16-the-shared-formula-range-in-the-corpus.md`
         // and ADR-0001.
-        return Ok(true);
+        return Ok(Replaced::Formula);
     }
     // A shared child stores no formula text of its own, so what names it is
     // the group it takes one from.
@@ -2268,6 +2370,28 @@ fn formula_to_replace(
          batch, to replace it and take its calc chain entry with it.",
         at.address
     )))
+}
+
+/// What a write found in the cell it writes.
+#[derive(Debug, PartialEq, Eq)]
+enum Replaced {
+    /// No formula.
+    Nothing,
+    /// A formula it replaces, whose calc chain entry goes with it.
+    Formula,
+    /// A shared master it replaces, promoting a member left.
+    Master(promotion::Promoting),
+}
+
+/// The refusal of a write asking to promote at the cell `address`, which
+/// holds `formula` and so is no shared formula's master.
+fn not_a_master(address: &Address, formula: Option<&worksheet::Formula>) -> Error {
+    Error::refused(format!(
+        "cell {address} {}, so it is no shared formula's master and has no group to hand \
+         to another member: \"promote\" is for a write to a master, the cell carrying its \
+         group's formula text and its range.",
+        group_write::holding(formula)
+    ))
 }
 
 #[cfg(test)]
@@ -2359,6 +2483,7 @@ mod tests {
             value: Some("hello".to_owned()),
             csv: None,
             replace_formula: false,
+            promote: false,
         };
 
         let at = Address {
@@ -2387,6 +2512,7 @@ mod tests {
             value: Some(value.to_owned()),
             csv: None,
             replace_formula: false,
+            promote: false,
         }
     }
 
@@ -2408,6 +2534,7 @@ mod tests {
                     value: Some(" kept ".to_owned()),
                     csv: None,
                     replace_formula: true,
+                    promote: false,
                 },
             ],
         };
@@ -2561,6 +2688,7 @@ mod tests {
                 insertions: Vec::new(),
                 cleared: None,
                 block: None,
+                promoted: None,
             },
             Asked {
                 at: None,
@@ -2568,6 +2696,7 @@ mod tests {
                 insertions: Vec::new(),
                 cleared: None,
                 block: None,
+                promoted: None,
             },
         ];
 
@@ -2712,6 +2841,7 @@ mod tests {
             insertions: Vec::new(),
             cleared: None,
             block: None,
+            promoted: None,
         }
     }
 
@@ -2962,6 +3092,7 @@ mod tests {
             value: Some("7".to_owned()),
             csv: None,
             replace_formula: false,
+            promote: false,
         };
         let (one, two) = (write("Inputs!A4"), write("Inputs!B4"));
         let at = |operation: &Operation| {
@@ -3061,6 +3192,7 @@ mod tests {
             value: None,
             csv: Some(path.clone()),
             replace_formula: true,
+            promote: false,
         });
         (batch, path)
     }
@@ -3366,6 +3498,7 @@ mod tests {
             }],
             cleared: None,
             block: None,
+            promoted: None,
         }
     }
 }

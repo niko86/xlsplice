@@ -126,7 +126,7 @@ use support::corpus;
 use support::formula_cases::{self, PUBLISHED, SHEET, grouped, package_of, package_of_cells};
 use support::library::op;
 use support::library::{envelope, under_json};
-use support::promotion::{batch, shapes};
+use support::promotion::shapes;
 use support::workspace::{
     ARRAY_OVER_E1_G1, Copied, DYNAMIC_ARRAY_METADATA, GROUPS_ON_TWO_SHEETS, PROTECTION_SPELLINGS,
     Workspace, built, copy_from, copy_of, fixture,
@@ -1938,10 +1938,18 @@ fn valued(cells: &[(String, String)]) -> Vec<(String, String)> {
 
 /// #156: every promotion of [`shapes`], written by `set` with `promote` into
 /// a package flagged to calculate fully on load, with numbers around it
-/// ([`valued`]). Excel must open the package
-/// before the write and after it clean, give every cell the batch did not
-/// write the same R1C1 form in both, and show it the same value. Every
-/// disagreement is gathered before the case fails, so a run names them all.
+/// ([`valued`]). Excel must open the package before the write and after it
+/// clean, give every cell the batch did not write the same R1C1 form in both,
+/// and show it the same value. Every disagreement is gathered before the case
+/// fails, so a run names them all.
+///
+/// Each cell the batch writes is given the value Excel showed in it before,
+/// as a number where it showed one and as text where it did not, so that no
+/// kept cell's value may change even where it reads a written cell: on the
+/// run of 2026-12-21 (Excel for Mac 16.118) "whole columns copied along and
+/// across" changed C3's and C4's `SUM(C[-1])` from 15534 to 7729 when its
+/// target B1, in the column they sum, was written with 7. A moved formula
+/// that went wrong still shows another value.
 #[test]
 #[ignore = "drives Excel"]
 fn excel_reads_every_cell_of_a_promoted_group_as_before() {
@@ -1953,28 +1961,53 @@ fn excel_reads_every_cell_of_a_promoted_group_as_before() {
             serde_json::json!([{"op": "calc", "full_calc_on_load": true}]),
         );
         let after = copy_from("oracle-156-promoted", &before);
-        formula_written(&after, batch(SHEET, &shape.written));
         let kept: Vec<&str> = shape
             .before
             .iter()
             .map(|(at, _)| at.as_str())
             .filter(|at| !shape.written.iter().any(|written| written == at))
             .collect();
+        let mut asked = kept.clone();
+        asked.extend(shape.written.iter().map(String::as_str));
 
-        let (Some(was), Some(now)) = (
-            r1c1_on_a_clean_open(&before, &kept, &format!("{}, before", shape.what)),
-            r1c1_on_a_clean_open(&after, &kept, &format!("{}, after", shape.what)),
-        ) else {
+        let Some(was) = r1c1_on_a_clean_open(&before, &kept, &format!("{}, before", shape.what))
+        else {
             return;
         };
-        let Some(shown) =
-            shown_on_clean_opens(&[("on", before), ("on", after)], &kept, &shape.what)
+        let what = format!("{}, before", shape.what);
+        let Some(showed) = shown_on_clean_opens(&[("on", before)], &asked, &what) else {
+            return;
+        };
+        let (showed, targets) = showed[0].split_at(kept.len());
+        let operations: Vec<serde_json::Value> = shape
+            .written
+            .iter()
+            .zip(targets)
+            .enumerate()
+            .map(|(index, (cell, shown))| {
+                let kind = match shown.parse::<f64>() {
+                    Ok(number) if number.is_finite() => "number",
+                    _ => "text",
+                };
+                serde_json::json!({
+                    "op": "set", "target": format!("{SHEET}!{cell}"), "type": kind,
+                    "value": shown, "replace_formula": true, "promote": index == 0
+                })
+            })
+            .collect();
+        formula_written(&after, serde_json::json!(operations));
+
+        let Some(now) = r1c1_on_a_clean_open(&after, &kept, &format!("{}, after", shape.what))
         else {
+            return;
+        };
+        let what = format!("{}, after", shape.what);
+        let Some(shows) = shown_on_clean_opens(&[("on", after)], &kept, &what) else {
             return;
         };
         for (at, ((was, now), (showed, shows))) in kept
             .iter()
-            .zip(was.iter().zip(&now).zip(shown[0].iter().zip(&shown[1])))
+            .zip(was.iter().zip(&now).zip(showed.iter().zip(&shows[0])))
         {
             if was != now || showed != shows {
                 disagreed.push(format!(

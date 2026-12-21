@@ -711,7 +711,7 @@ mod tests {
 
     /// The fixture set #58 asks for, each with the cell holding it and the
     /// R1C1 form Excel shows for it there.
-    const FIXTURES: [(&str, &str, &str); 28] = [
+    const FIXTURES: &[(&str, &str, &str)] = &[
         // Relative, with an offset of nothing written bare.
         ("A1+B2", "C3", "R[-2]C[-2]+R[-1]C[-1]"),
         ("C2*B3/C3", "C3", "R[-1]C*RC[-1]/RC"),
@@ -800,13 +800,15 @@ mod tests {
 
     #[test]
     fn each_fixture_has_the_r1c1_form_excel_shows_at_its_cell() {
-        for (a1, holder, expected) in FIXTURES {
-            assert_eq!(
-                form(a1, at(holder)).as_deref(),
-                Some(expected),
-                "{a1} at {holder}"
-            );
-        }
+        let wrong: Vec<String> = FIXTURES
+            .iter()
+            .filter_map(|&(a1, holder, expected)| {
+                let got = form(a1, at(holder));
+                (got.as_deref() != Some(expected))
+                    .then(|| format!("{a1} at {holder}: gave {got:?}, Excel shows {expected:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -880,7 +882,7 @@ mod tests {
     /// another, and what [`shifted`] must make of them: the text a
     /// promotion writes, or the refusal, naming what it refuses. Taken from
     /// the hand-worked table of the prototype of #156 (ADR-0014).
-    const MOVES: [(&str, &str, &str, Result<&str, &str>); 30] = [
+    const MOVES: &[(&str, &str, &str, Result<&str, &str>)] = &[
         // A relative part moves by the distance, a `$` holds it, and a
         // whole row or column range moves on its own axis only.
         ("A1*2", "B1", "B3", Ok("A3*2")),
@@ -955,15 +957,17 @@ mod tests {
 
     #[test]
     fn a_text_moves_as_worked_out_by_hand_or_is_refused_naming_what_it_met() {
-        for (text, from, to, wanted) in MOVES {
-            let got = shifted(text, at(from), at(to));
-            let got = got.as_deref().map_err(|why| format!("{why:?}"));
-            assert_eq!(
-                got,
-                wanted.map_err(str::to_owned),
-                "{text} from {from} to {to}"
-            );
-        }
+        let wrong: Vec<String> = MOVES
+            .iter()
+            .filter_map(|&(text, from, to, wanted)| {
+                let got = shifted(text, at(from), at(to));
+                let got = got.as_deref().map_err(|why| format!("{why:?}"));
+                let wanted = wanted.map_err(str::to_owned);
+                (got != wanted)
+                    .then(|| format!("{text} from {from} to {to}: gave {got:?}, wanted {wanted:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The guard holds the arithmetic of a move: a writer moving the text by

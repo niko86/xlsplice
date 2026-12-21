@@ -35,18 +35,32 @@ looking for a binary expects. They are not decorative.
    that version with a `v` in front: `version = "0.1.0"` is tagged `v0.1.0`.
    If the version is being changed, change it, run `cargo check` so
    `Cargo.lock` follows, and commit both together — every build below uses
-   `--locked`, which fails if the two disagree.
+   `--locked`, which fails if the two disagree. The change goes through a pull
+   request of its own, titled `Version 0.1.0`, as v0.1.9's, v0.1.10's and
+   v0.1.11's did, since the owner merges every change to master. The tag goes
+   on that pull request's merge commit.
 
 2. **The suite is green, and so is the oracle.** `cargo test` everywhere, and
-   `scripts/oracle.sh "$XLSPLICE_CORPUS"` on the Mac, because a release is the
-   one moment the Excel verdict is worth having fresh.
+   `scripts/oracle.sh "$XLSPLICE_CORPUS_SMALL"` on the Mac at the bump's head,
+   because a release is the one moment the Excel verdict is worth having fresh.
+   The small corpus is the release's. With the fixtures, its 7 packages took
+   607 s at v0.1.10 and 1,161 s at v0.1.11; the large corpus is 1,576
+   packages, which Excel opens one at a time. Wait for the oracle before the
+   bump merges. A Repair stops the release, and a bump
+   already merged would leave master naming a version that was never released.
 
-3. **Tag it and push the tag.**
+3. **The notes are written and read** (below), before anything is tagged. The
+   owner reads them and says when to tag.
+
+4. **Tag it with the notes and push the tag.**
 
    ```
-   git tag -a v0.1.0 -m "xlsplice v0.1.0"
+   git tag -a v0.1.0 --cleanup=verbatim -F notes-v0.1.0.md
    git push origin v0.1.0
    ```
+
+   Without `--cleanup=verbatim`, git deletes every line of the notes that
+   starts with `#`, which is every heading.
 
    No workflow runs when you do this. The tag is what every machine below
    checks out, so that three binaries are three builds of one commit rather
@@ -106,17 +120,43 @@ There is no Linux machine here, so there are three honest options.
 - **The workflow.** A Linux runner bills at 1×, which is the cheapest minute
   Actions sells. See below.
 
+## The release notes
+
+`--generate-notes` lists the titles of the pull requests merged since the last
+release, and says nothing of what changed for a caller. v0.1.7's notes had to
+be edited after publishing to add an exit-code change. So the notes are a file
+written first, with the generated list after it. They are kept outside the
+repository, and they name no corpus file, template or sheet: counts only.
+
+- **For callers** comes first, in three parts. *New* holds new verbs, keys and
+  fields. *Changed* holds exit codes, messages, output, R1C1 forms, and the
+  Rust library's public types. *Checked* gives the measurements below.
+- **Each before-and-after claim is seen on both binaries**, the last release's
+  and this one's, against `tests/fixtures/`. `scripts/corpus-compare.py` leaves
+  both built, at `target/corpus-compare/bin-base/xlsplice` and
+  `bin-head/xlsplice`. Say what an older binary does with a new key, since a
+  caller may send it to one.
+- **Byte-identity is claimed against the last release only when measured
+  against its tag:** `scripts/corpus-compare.py --writes --base <the last
+  tag>` over both corpora. Say which writes the compare's operation set never reaches, so
+  that a 0 is not read as covering them.
+- **The oracle's counts** go in *Checked*: cases passed, corpus outputs opened
+  clean, and the negative control's Repair.
+
 ## Publishing
 
-With the archives on one machine:
+With the tag pushed:
 
 ```
-gh release create v0.1.0 --title "v0.1.0" --generate-notes xlsplice-v0.1.0-*
+gh release create v0.1.0 --title "v0.1.0" --notes-file notes-v0.1.0.md --generate-notes --verify-tag
 ```
 
-`--generate-notes` writes the notes from the commits since the last release,
-which is why the commit messages in this repository are written the way they
-are.
+The generated list carries each pull request's title as it was merged,
+`FINAL: ` prefixes included. Strip them, and put the body back with
+`gh release edit v0.1.0 --notes-file <the stripped body>`.
+
+Then build the archives: `gh workflow run release.yml -f tag=v0.1.0 -f
+platforms=all` (see the last section), or by hand as above.
 
 To add an archive to a release that already exists — the Windows zip arriving
 after the fact, say:

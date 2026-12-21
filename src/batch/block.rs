@@ -238,6 +238,7 @@ pub(super) fn written<R: Read + Seek>(
     })?;
     let counted = landed.counted;
     Ok(Asked {
+        promoted: None,
         block: Some(Block {
             sheet: at.address.sheet.clone(),
             area,

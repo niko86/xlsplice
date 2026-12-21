@@ -47,17 +47,23 @@ impl Cell {
 
     /// The cell in A1 form, without `$`.
     pub fn a1(self) -> String {
-        let mut letters = String::new();
-        let mut remaining = self.column;
-        while remaining > 0 {
-            let offset = (remaining - 1) % 26;
-            letters.push(char::from(b'A' + offset as u8));
-            remaining = (remaining - 1) / 26;
-        }
-        let mut a1: String = letters.chars().rev().collect();
+        let mut a1 = letters(self.column);
         a1.push_str(&self.row.to_string());
         a1
     }
+}
+
+/// The letters that spell `column`, counted from one, so 1 is `A` and 28 is
+/// `AB`.
+pub fn letters(column: u32) -> String {
+    let mut letters = String::new();
+    let mut remaining = column;
+    while remaining > 0 {
+        let offset = (remaining - 1) % 26;
+        letters.push(char::from(b'A' + offset as u8));
+        remaining = (remaining - 1) / 26;
+    }
+    letters.chars().rev().collect()
 }
 
 impl fmt::Display for Cell {

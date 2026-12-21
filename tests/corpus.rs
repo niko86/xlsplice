@@ -397,6 +397,7 @@ fn writes_as_its_cells(package: &Path) -> (CameTo, bool) {
                                 value: Some(field.to_owned()),
                                 csv: None,
                                 replace_formula: true,
+                                promote: false,
                             },
                         )
                     }
@@ -426,6 +427,7 @@ fn writes_as_its_cells(package: &Path) -> (CameTo, bool) {
         value: None,
         csv: Some(by_block.file(name, text.as_bytes())),
         replace_formula: true,
+        promote: false,
     };
     let block = Batch {
         operations: vec![
@@ -482,6 +484,7 @@ fn cut_is_refused(package: &Path, sheet: &str, area: Area) {
         value: None,
         csv: Some(workspace.file("cut.csv", text.as_bytes())),
         replace_formula: true,
+        promote: false,
     });
     let what = format!("{}: block {sheet}!{}", package.display(), area.a1());
 

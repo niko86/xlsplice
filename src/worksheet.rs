@@ -244,7 +244,8 @@ pub enum Located<'a, 'input> {
 
 /// Which shared groups of one worksheet part more than one cell carries: the
 /// one question a write to a master asks of the cells it does not name
-/// (#157).
+/// (#157); and, where the batch promotes in the part, which members of each
+/// group no operation names (#156).
 ///
 /// A master whose group no other cell carries has no child to orphan, so a
 /// write to it is a formula replace like any other. Whether another cell
@@ -255,25 +256,88 @@ pub enum Located<'a, 'input> {
 /// meets every cell of the part, as it passes, and keeps no row for it
 /// ([`crate::two_passes`]). Each group is counted to two and no further, and
 /// a part carrying no shared formula costs nothing.
+///
+/// A _promotion_ asks the same pass which member of the master's group comes
+/// first in part order among those the batch names nowhere, and the box of
+/// all of those, which is the promoted master's range (ADR-0014). The group
+/// is known only once the master is met, and a member may come before it, so
+/// every group is answered; only where the batch promotes in the part, and
+/// otherwise nothing more is counted.
 #[derive(Debug, Clone, Default)]
 pub struct Members {
     /// Each group met, and whether it was met more than once.
     more_than_one: BTreeMap<u32, bool>,
+    /// Where the batch promotes in the part: the cells its operations name
+    /// there, and each group's members left.
+    left: Option<(Vec<Area>, BTreeMap<u32, Left>)>,
+}
+
+/// The members of one shared group that no operation of a batch names: the
+/// first in part order, which a promotion makes the master, and the box of
+/// them all, which becomes its range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Left {
+    pub first: Cell,
+    pub across: Area,
 }
 
 impl Members {
-    /// A cell carrying `group`, master or child.
-    pub fn carried(&mut self, group: u32) {
+    /// Members counted for a batch whose operations name the cells `named`
+    /// of the part where it promotes there, and `None` where it does not.
+    pub fn new(named: Option<Vec<Area>>) -> Self {
+        Members {
+            more_than_one: BTreeMap::new(),
+            left: named.map(|named| (named, BTreeMap::new())),
+        }
+    }
+
+    /// A cell `at` carrying `group`, master or child: whether it is the
+    /// first member of the group, in part order, that no operation names.
+    pub fn carried(&mut self, group: u32, at: Cell) -> bool {
         self.more_than_one
             .entry(group)
             .and_modify(|more| *more = true)
             .or_insert(false);
+        let Some((named, left)) = &mut self.left else {
+            return false;
+        };
+        if named.iter().any(|area| area.contains(at)) {
+            return false;
+        }
+        match left.get_mut(&group) {
+            Some(left) => {
+                left.across = boxed(left.across, at);
+                false
+            }
+            None => {
+                let across = Area::from(at);
+                left.insert(group, Left { first: at, across });
+                true
+            }
+        }
     }
 
     /// Whether no more than one cell of the part carries `group`.
     pub fn alone(&self, group: u32) -> bool {
         self.more_than_one.get(&group) != Some(&true)
     }
+
+    /// The members of `group` no operation names, or `None` where there are
+    /// none, or they were not counted because the batch promotes nothing in
+    /// the part.
+    pub fn left(&self, group: u32) -> Option<Left> {
+        self.left.as_ref()?.1.get(&group).copied()
+    }
+}
+
+/// The box of `area` and the cell `at`.
+fn boxed(area: Area, at: Cell) -> Area {
+    let (near, far) = (area.anchor(), area.far_corner());
+    let corner = |column: u32, row: u32| Cell::new(column, row).unwrap_or(at);
+    Area::spanning(
+        corner(near.column().min(at.column()), near.row().min(at.row())),
+        corner(far.column().max(at.column()), far.row().max(at.row())),
+    )
 }
 
 /// The cells of one sheet, ready to be looked in.
@@ -410,11 +474,15 @@ impl<'a, 'input> Worksheet<'a, 'input> {
         Ok(())
     }
 
-    /// Which shared groups more than one cell of the sheet carries, counted
-    /// off the whole tree by [`Worksheet::shared_members`].
-    pub fn members(&self) -> Result<Members> {
-        let mut members = Members::default();
-        self.shared_members(|group, _| members.carried(group))?;
+    /// Which shared groups more than one cell of the sheet carries, and the
+    /// members of each that the cells `named` leave, where a batch promotes
+    /// ([`Members::new`]), counted off the whole tree by
+    /// [`Worksheet::shared_members`].
+    pub fn members(&self, named: Option<Vec<Area>>) -> Result<Members> {
+        let mut members = Members::new(named);
+        self.shared_members(|group, at| {
+            members.carried(group, at);
+        })?;
         Ok(members)
     }
 

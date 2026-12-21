@@ -29,7 +29,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
 
-use crate::batch::{OperationReport, Report};
+use crate::batch::{OperationReport, Promoted, Report};
 use crate::cells::{CellReport, ReadCell, SheetReport, Value};
 use crate::diff::{Difference, PartStatus};
 use crate::envelope::{Envelope, JsonStyle};
@@ -1273,6 +1273,11 @@ struct OperationEntry {
     /// The defined name the operand went through, in the package's own
     /// spelling, or `null` when the operand was an address.
     name: Option<String>,
+    /// What a write asking to promote came to, and `null` on every other
+    /// entry of a report that holds one; absent from a report holding none,
+    /// as `strings` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    promoted: Option<Option<PromotedEntry>>,
     /// The sheet, in the package's own spelling, or `null` for an operation
     /// that names no cell.
     sheet: Option<String>,
@@ -1288,6 +1293,26 @@ struct OperationEntry {
     /// How many cells a block wrote a value into, carried as `cleared` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     written: Option<Option<usize>>,
+}
+
+/// What a promotion came to: the cell promoted and the range it is now
+/// the master over; `range` `null` where it became a plain formula, being
+/// the one member left; both `null` where no member was left to promote.
+#[derive(Serialize)]
+struct PromotedEntry {
+    cell: Option<String>,
+    range: Option<String>,
+}
+
+impl From<Promoted> for PromotedEntry {
+    fn from(promoted: Promoted) -> Self {
+        let (cell, range) = match promoted {
+            Promoted::Shared { cell, range } => (Some(cell.a1()), Some(range.a1())),
+            Promoted::Plain { cell } => (Some(cell.a1()), None),
+            Promoted::Nothing => (None, None),
+        };
+        PromotedEntry { cell, range }
+    }
 }
 
 #[derive(Serialize)]
@@ -1313,7 +1338,15 @@ impl OperationEntry {
     /// A range clear or a block is reported by its range, top-left first,
     /// where a cell would be, in the address column and the cell column
     /// alike, so that its row is as wide as any other.
-    fn of(operation: &OperationReport, ranged: bool, blocked: bool, blanking: bool) -> Self {
+    /// `promoting` is whether it holds a write asking to promote, and so
+    /// whether every entry carries `promoted`.
+    fn of(
+        operation: &OperationReport,
+        ranged: bool,
+        blocked: bool,
+        blanking: bool,
+        promoting: bool,
+    ) -> Self {
         let at = operation.address.as_ref();
         let cleared = operation.cleared.as_ref();
         let block = operation.block.as_ref();
@@ -1347,6 +1380,7 @@ impl OperationEntry {
             ),
             inserted: of_block(|block| block.inserted),
             name: operation.name.clone(),
+            promoted: promoting.then(|| operation.promoted.map(PromotedEntry::from)),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
             strings: blanking.then_some(operation.strings),
@@ -1372,6 +1406,7 @@ impl Entry<4> for OperationEntry {
             formulas: _,
             inserted: _,
             name,
+            promoted: _,
             sheet: _,
             target,
             strings: _,
@@ -1404,12 +1439,16 @@ pub fn written(report: &Report) -> Result<Answer> {
         .operations
         .iter()
         .any(|operation| operation.strings.is_some());
+    let promoting = report
+        .operations
+        .iter()
+        .any(|operation| operation.promoted.is_some());
     let payload = WriteReport {
         dry_run: report.dry_run,
         operations: report
             .operations
             .iter()
-            .map(|operation| OperationEntry::of(operation, ranged, blocked, blanking))
+            .map(|operation| OperationEntry::of(operation, ranged, blocked, blanking, promoting))
             .collect(),
         output: report.output.display().to_string(),
         parts: PartsEntry {

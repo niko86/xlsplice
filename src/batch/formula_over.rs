@@ -143,6 +143,7 @@ pub(super) fn written<R: Read + Seek>(
         parts,
         insertions,
         block: None,
+        promoted: None,
     })
 }
 

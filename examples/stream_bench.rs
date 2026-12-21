@@ -401,6 +401,7 @@ fn write(path: &Path, bytes: u64, rows: u32) -> xlsplice::Result<()> {
             value: Some("7".to_owned()),
             csv: None,
             replace_formula: false,
+            promote: false,
         }),
         &Destination::InPlace,
         false,

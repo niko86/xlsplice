@@ -1149,6 +1149,7 @@ fn a_block_replacing_a_whole_shared_group_opens_clean() {
             value: None,
             csv: Some(values),
             replace_formula: true,
+            promote: false,
         }),
         &Destination::InPlace,
         false,

@@ -375,6 +375,7 @@ mod tests {
             insertions: Vec::new(),
             cleared: None,
             block: None,
+            promoted: None,
         }
     }
 

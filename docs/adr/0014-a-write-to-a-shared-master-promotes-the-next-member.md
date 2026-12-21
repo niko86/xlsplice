@@ -83,6 +83,11 @@ hand-worked texts in the tests, and by the oracle. That is why the refusals
 are drawn around what Excel puts in a shared formula, not around what the
 walk can read.
 
+Note of 2026-12-21: `LOG10 (A1)` is not a misreading. Excel reads it as the
+cell LOG10 intersected with A1, as the walk does, so Excel would move it to
+`LOH12 (B3)` too ([#158](https://github.com/niko86/xlsplice/issues/158#issuecomment-7910186741)).
+The guard's limit is still real, and the decision does not change.
+
 ## Which member, in a batch
 
 ADR-0004 refuses a batch that gives one cell two answers. A batch already

@@ -6,7 +6,12 @@
 The base is a git ref. Unless one is given it is `origin/master`, fetched
 first: the local `master` can be behind it, and on 2026-12-16 a comparison
 ran against a local `master` a merge behind without saying so. The other
-side is this checkout's working tree, uncommitted changes and all. Both are built here,
+side is this checkout's working tree, uncommitted changes and all, as it stands
+when the run starts: the head is built before any package is compared, so an
+edit made while the comparisons run is not in it, and the report says whether
+the tree it built had uncommitted changes. An edit made during the build itself
+is caught by reading the tree's status before the build and after, and the run
+stops rather than report on a binary that matches neither. Both are built here,
 each into its own target directory under target/corpus-compare/, the base
 from its own detached worktree, and both binaries are named `xlsplice` so
 that what clap writes about itself is the same on both sides. Nothing is
@@ -56,6 +61,7 @@ and 2 when it could not compare.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import pty
@@ -104,6 +110,17 @@ def built(ref):
     binary.write_bytes((target / "release" / "xlsplice").read_bytes())
     binary.chmod(0o755)
     return binary, source
+
+
+def tree_state():
+    """A digest of the working tree as the head is built from it: every change
+    against HEAD, and the bytes of every untracked file, so that an edit to a
+    file already changed shows as well as a new one."""
+    digest = hashlib.sha256(git("diff", "HEAD", "--binary").encode())
+    for name in sorted(git("ls-files", "--others", "--exclude-standard").splitlines()):
+        digest.update(name.encode())
+        digest.update((ROOT / name).read_bytes())
+    return digest.hexdigest()
 
 
 def git(*args):
@@ -269,7 +286,15 @@ def main():
 
     base, worktree = built(options.base)
     try:
+        before = tree_state()
         head, _ = built(None)
+        if tree_state() != before:
+            print(
+                "the working tree changed while the head was built, so the binary may match "
+                "neither state: run again once nothing is being edited",
+                file=sys.stderr,
+            )
+            return 2
         return compared_all(options, found, base, head)
     finally:
         git("worktree", "remove", "--force", str(worktree))

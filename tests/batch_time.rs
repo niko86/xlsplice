@@ -1,6 +1,7 @@
 //! How the time of a batch grows with its size, one test to each shape of
-//! batch: many operations each naming one cell, timed at n and 4n
-//! operations, and one operation covering a range, timed at n and 4n cells.
+//! batch: many operations each naming one cell, timed at n, 4n and 16n
+//! operations, and one operation covering a range, timed at n, 4n and 16n
+//! cells.
 //!
 //! A batch of single-cell writes on one sheet took time growing with the
 //! square of its size (#168): each operation parsed the sheet again, and on
@@ -19,9 +20,18 @@
 //! feature fixture with as many rows as the batch names, so that work done
 //! once for each operation over the whole sheet grows with the square too,
 //! as it does when a batch writes every row of a sheet. The one shape that
-//! writes into rows the sheet does not hold runs over the fixture itself. The sizes are picked
-//! so that each shape takes about a second on a debug build, since CI runs
-//! the suite.
+//! writes into rows the sheet does not hold runs over the fixture itself.
+//! The sizes were picked so that each shape took about a second on a debug
+//! build at n and 4n, since CI runs the suite; with 16n added, each takes
+//! 3 s to 6 s on a debug build (measured 2026-12-22 on an Apple M5, each row
+//! run alone).
+//!
+//! Each shape is held to two size steps, n to 4n and 4n to 16n, because one
+//! step lets through a time that is linear plus a smaller square term while
+//! the square term is still small at n. In #178, with two of its three fixes
+//! in, 1,000 promotions against 4,000 took 4.7 times as long and passed, and
+//! 4,000 against 16,000 took 6.9 times as long; that second step led to the
+//! third fix, in `Skeleton::moved`.
 
 mod support;
 
@@ -111,9 +121,9 @@ const AT_MOST: f64 = 6.0;
 static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Times the package and the batch that `case_at` builds in the workspace
-/// for a size, at `n` and at `4n`, and asserts that the second took at most
-/// [`AT_MOST`] times as long as the first. `what` names the shape in the
-/// failure.
+/// for a size, at `n`, `4n` and `16n`, and asserts of each step, `n` to
+/// `4n` and `4n` to `16n`, that the larger took at most [`AT_MOST`] times
+/// as long as the smaller. `what` names the shape in the failure.
 fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (PathBuf, Batch)) {
     let workspace = Workspace::new(what);
     let out = workspace.dir().join("out.xlsx");
@@ -124,15 +134,17 @@ fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (
     let _alone = ALONE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let small = timed(n);
-    let large = timed(4 * n);
-    let ratio = large.as_secs_f64() / small.as_secs_f64();
-    assert!(
-        ratio <= AT_MOST,
-        "{what}: at {n} the batch took {small:?} and at {} it took {large:?}, \
-         {ratio:.1} times as long",
-        4 * n
-    );
+    let (mut small_n, mut small) = (n, timed(n));
+    for large_n in [4 * n, 16 * n] {
+        let large = timed(large_n);
+        let ratio = large.as_secs_f64() / small.as_secs_f64();
+        assert!(
+            ratio <= AT_MOST,
+            "{what}, the step from {small_n} to {large_n}: at {small_n} the batch took \
+             {small:?} and at {large_n} it took {large:?}, {ratio:.1} times as long",
+        );
+        (small_n, small) = (large_n, large);
+    }
 }
 
 /// The shape #168 reported, and the only one this suite timed before #173.

@@ -326,9 +326,19 @@ fn written_both_ways(
     };
     let written = |write_path: WritePath, name: &str| {
         let out = original.beside(name);
-        batch::decide(&original, &asked, write_path)
-            .and_then(|decided| decided.write(&Destination::Out(out.clone())))
-            .unwrap_or_else(|err| panic!("{label}: {write_path:?} must write: {err}"));
+        batch::decide(
+            &original,
+            &asked,
+            write_path,
+            &xlsplice::batch::Progress::OFF,
+        )
+        .and_then(|decided| {
+            decided.write(
+                &Destination::Out(out.clone()),
+                &xlsplice::batch::Progress::OFF,
+            )
+        })
+        .unwrap_or_else(|err| panic!("{label}: {write_path:?} must write: {err}"));
         out
     };
     let two_passes = written(WritePath::TwoPasses, "two-passes.xlsx");

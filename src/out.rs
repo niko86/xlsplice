@@ -80,9 +80,14 @@ impl Out {
         write(outcome, self.mode)
     }
 
+    /// Whether `--verbose` asked for the trace.
+    pub fn verbose(&self) -> bool {
+        self.verbosity == Verbosity::Verbose
+    }
+
     /// A trace of what the command is doing, on stderr, only when asked.
     pub fn trace(&self, message: &str) {
-        if self.verbosity == Verbosity::Verbose {
+        if self.verbose() {
             eprintln!("{message}");
         }
     }

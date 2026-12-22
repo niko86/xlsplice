@@ -405,6 +405,7 @@ fn write(path: &Path, bytes: u64, rows: u32) -> xlsplice::Result<()> {
         }),
         &Destination::InPlace,
         false,
+        &xlsplice::batch::Progress::OFF,
     )?;
     let seconds = started.elapsed().as_secs_f64();
     println!(
@@ -436,6 +437,7 @@ fn clear(path: &Path, bytes: u64, rows: u32, dry_run: bool) -> xlsplice::Result<
         }),
         &Destination::InPlace,
         dry_run,
+        &xlsplice::batch::Progress::OFF,
     )?;
     let seconds = started.elapsed().as_secs_f64();
     let cleared = report.operations[0].cleared.as_ref();

@@ -41,7 +41,9 @@ pub struct GlobalArgs {
     #[arg(long, short, global = true, conflicts_with = "verbose")]
     pub quiet: bool,
 
-    /// Write extra diagnostics. Affects stderr only.
+    /// Write extra diagnostics: what the command is doing and, for a writing
+    /// verb, how long each phase of its batch took and, every few seconds,
+    /// how far one has got. Affects stderr only.
     #[arg(long, short, global = true)]
     pub verbose: bool,
 }

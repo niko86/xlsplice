@@ -82,8 +82,14 @@ fn best_of_three(package: &Path, batch: &Batch, out: &Path) -> Duration {
     (0..3)
         .map(|_| {
             let started = Instant::now();
-            let report = batch::run(package, batch, &Destination::Out(out.to_owned()), false)
-                .expect("the batch is applied");
+            let report = batch::run(
+                package,
+                batch,
+                &Destination::Out(out.to_owned()),
+                false,
+                &xlsplice::batch::Progress::OFF,
+            )
+            .expect("the batch is applied");
             let elapsed = started.elapsed();
             assert!(
                 report.operations.iter().all(|operation| operation.changed),

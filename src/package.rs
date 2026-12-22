@@ -31,7 +31,10 @@
 //! the container as it is when the rebuild starts, and refuses one whose
 //! parts are no longer the parts that were read. Which file that is, and
 //! putting it somewhere safely, is another level altogether, and lives in
-//! [`crate::atomic`].
+//! [`crate::atomic`]. While a part is written with its edits, the rebuild
+//! tells the [`Phase`] writing the result which part it is and how much of it
+//! is written, so that `--verbose` can say so (#169); how it is said is
+//! [`crate::progress`]'s.
 //!
 //! What a package sits on is the caller's to choose: the container is read
 //! through anything that reads and seeks. [`Package::open`] puts one on a
@@ -56,6 +59,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
+use crate::progress::Phase;
 
 /// What a rebuild is to make of one part.
 ///
@@ -370,10 +374,15 @@ impl<R: Read + Seek> Package<R> {
     /// must still have the CRC-32 and the size it was read with; where it
     /// does not, the rebuild fails as `internal`, because what it would
     /// write was decided against a package that is no longer there.
+    ///
+    /// While a part is written with its edits, `writing` is told which part
+    /// it is, as often as its interval allows: a part copied as it is takes
+    /// no time worth saying.
     pub fn rebuild<W: Write + Seek>(
         &mut self,
         content: &BTreeMap<String, Content>,
         out: W,
+        writing: &mut Phase,
     ) -> Result<()> {
         let file = self.name.clone();
         let mut archive = self.as_read()?;
@@ -412,7 +421,8 @@ impl<R: Read + Seek> Package<R> {
                     writer
                         .start_file(&part, options)
                         .map_err(|err| cannot_write(&err))?;
-                    fill(holds, &mut entry, &mut writer, |err| cannot_write(&err))?;
+                    let mut into = writing.writing(&part, &mut writer);
+                    fill(holds, &mut entry, &mut into, |err| cannot_write(&err))?;
                 }
             }
         }
@@ -548,7 +558,11 @@ mod tests {
     fn rebuilt(package: &mut Package<FromBytes>, content: &BTreeMap<String, Content>) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
         package
-            .rebuild(content, &mut out)
+            .rebuild(
+                content,
+                &mut out,
+                &mut crate::progress::Progress::OFF.phase(),
+            )
             .expect("a package rebuilds");
         out.into_inner()
     }
@@ -871,7 +885,11 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
 
         let error = package
-            .rebuild(&content, &mut out)
+            .rebuild(
+                &content,
+                &mut out,
+                &mut crate::progress::Progress::OFF.phase(),
+            )
             .expect_err("the part failed");
 
         assert_eq!(error.code(), crate::ErrorCode::Refused);

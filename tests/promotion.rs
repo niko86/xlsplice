@@ -46,8 +46,13 @@ fn promoted(package: &Copied, operations: &[serde_json::Value]) -> (PathBuf, ser
     let asked = Batch::parse(&document).expect("the batch parses");
     let written = |write_path: WritePath, name: &str| {
         let out = package.beside(name);
-        batch::decide(package, &asked, write_path)
-            .and_then(|decided| decided.write(&Destination::Out(out.clone())))
+        batch::decide(package, &asked, write_path, &xlsplice::batch::Progress::OFF)
+            .and_then(|decided| {
+                decided.write(
+                    &Destination::Out(out.clone()),
+                    &xlsplice::batch::Progress::OFF,
+                )
+            })
             .unwrap_or_else(|err| panic!("{write_path:?} must write {document}: {err}"));
         out
     };
@@ -79,7 +84,12 @@ fn refused(package: &Path, operations: &[serde_json::Value]) -> (u8, String) {
     let before = std::fs::read(package).expect("the package reads");
     let document = serde_json::json!(operations).to_string();
     let asked = Batch::parse(&document).expect("the batch parses");
-    let decided = |write_path: WritePath| match batch::decide(package, &asked, write_path) {
+    let decided = |write_path: WritePath| match batch::decide(
+        package,
+        &asked,
+        write_path,
+        &xlsplice::batch::Progress::OFF,
+    ) {
         Ok(_) => panic!("{document}: refused by {write_path:?}"),
         Err(err) => err,
     };

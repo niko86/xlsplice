@@ -50,6 +50,7 @@ pub mod formulas;
 pub mod help;
 pub mod merged;
 pub mod package;
+pub mod progress;
 pub mod properties;
 pub mod r1c1;
 pub mod reference;

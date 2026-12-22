@@ -81,9 +81,14 @@ fn applied(package: &Path, batch: &str) {
 /// The batch written as the JSON `batch`, made by the tree, in place.
 fn by_the_tree(package: &Path, batch: &str) {
     let asked = Batch::parse(batch).expect("the test writes a batch");
-    batch::decide(package, &asked, WritePath::Tree)
-        .and_then(|decided| decided.write(&Destination::InPlace))
-        .unwrap_or_else(|err| panic!("the tree writes {batch}: {err}"));
+    batch::decide(
+        package,
+        &asked,
+        WritePath::Tree,
+        &xlsplice::batch::Progress::OFF,
+    )
+    .and_then(|decided| decided.write(&Destination::InPlace, &xlsplice::batch::Progress::OFF))
+    .unwrap_or_else(|err| panic!("the tree writes {batch}: {err}"));
 }
 
 /// The guarantee: `writes` as one batch, by either path, is the package the

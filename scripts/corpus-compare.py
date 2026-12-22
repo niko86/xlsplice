@@ -11,7 +11,9 @@ when the run starts: the head is built before any package is compared, so an
 edit made while the comparisons run is not in it, and the report says whether
 the tree it built had uncommitted changes. An edit made during the build itself
 is caught by reading the tree's status before the build and after, and the run
-stops rather than report on a binary that matches neither. Both are built here,
+stops rather than report on a binary that matches neither. The tree is free to
+edit once the run has printed its `N packages` line, since both builds have
+ended by then and nothing is built again. Both are built here,
 each into its own target directory under target/corpus-compare/, the base
 from its own detached worktree, and both binaries are named `xlsplice` so
 that what clap writes about itself is the same on both sides. Nothing is

@@ -55,3 +55,10 @@ excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "e09893f9
 # only decompressing makes whole again. Pinned by `rev`, as the oracle is.
 # Tests only: xlsplice itself reads no VBA. See #87.
 vbasplice = { git = "https://github.com/niko86/vbasplice", rev = "6a0b8c2737e9f90f9ad7a2a544ece14bb805cb2b" }
+
+# The CPU clock: the batch timing suite reads `getrusage` through it, so
+# that a busy CI runner's other processes do not count in a batch's time.
+# Unix only, since `getrusage` is; the suite times by the wall clock off
+# Unix, and says so. See #184.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

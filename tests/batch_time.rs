@@ -32,11 +32,28 @@
 //! in, 1,000 promotions against 4,000 took 4.7 times as long and passed, and
 //! 4,000 against 16,000 took 6.9 times as long; that second step led to the
 //! third fix, in `Skeleton::moved`.
+//!
+//! A run is timed by the CPU time of this process, not by the clock on the
+//! wall. On a shared CI runner, other processes take the CPU for stretches
+//! shorter than a long run, so they slow a large size more than a small one
+//! and push the ratio up with nothing in xlsplice changed: on #183's first
+//! run, which changed no code, the formula sets gave 6.0 at 1,000 against
+//! 4,000 (#184). Measured 2026-12-22 on an Apple M5, debug build, two runs
+//! of each clock under 12 busy processes that ran for 0.7 s and rested for
+//! 0.9 s: the wall clock gave the 16 steps ratios of 2.39 to 5.40, and CPU
+//! time 3.01 to 4.67, where a quiet machine gives about 4 on either.
+//!
+//! While a shape is timed it holds [`ALONE`] and every other shape waits on
+//! it, so the process's CPU time is the batch's own. That includes the
+//! threads `walk` starts when it reads more than one part at once, which are
+//! the batch's work too. Off Unix there is no `getrusage`, so the suite
+//! times by the wall clock there and says so in what a failure prints: CI
+//! runs it on Linux, so that is only for a run on Windows.
 
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use support::container::SHEET1;
 use support::workspace::Workspace;
@@ -84,14 +101,14 @@ fn one_operation(operation: serde_json::Value) -> Batch {
     batch_of(std::iter::once(operation))
 }
 
-/// The least time of three runs of `batch` over `package`, each written to
-/// `out` over the last, so that one slow run on a busy machine does not
+/// The least time of three runs of `batch` over `package` on [`CLOCK`], each
+/// written to `out` over the last, so that one slow run on a busy machine does not
 /// decide it. Every operation must change something, so that what is timed
 /// is a write and not a batch that found nothing to do.
 fn best_of_three(package: &Path, batch: &Batch, out: &Path) -> Duration {
     (0..3)
         .map(|_| {
-            let started = Instant::now();
+            let started = clock();
             let report = batch::run(
                 package,
                 batch,
@@ -100,7 +117,7 @@ fn best_of_three(package: &Path, batch: &Batch, out: &Path) -> Duration {
                 &xlsplice::batch::Progress::OFF,
             )
             .expect("the batch is applied");
-            let elapsed = started.elapsed();
+            let elapsed = clock() - started;
             assert!(
                 report.operations.iter().all(|operation| operation.changed),
                 "every operation of the batch changes something"
@@ -109,6 +126,41 @@ fn best_of_three(package: &Path, batch: &Batch, out: &Path) -> Duration {
         })
         .min()
         .expect("three runs")
+}
+
+/// The clock [`best_of_three`] reads, as a failure names it.
+#[cfg(unix)]
+const CLOCK: &str = "CPU time";
+/// The clock [`best_of_three`] reads, as a failure names it.
+#[cfg(not(unix))]
+const CLOCK: &str = "wall-clock time";
+
+/// The CPU time this process has used so far, in user and system mode
+/// together and over all its threads, as `getrusage` gives it.
+#[cfg(unix)]
+fn clock() -> Duration {
+    // SAFETY: `rusage` is a plain C struct of integers and `timeval`s, for
+    // which all zeros is a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `RUSAGE_SELF` is a valid `who`, and `usage` is a valid,
+    // writable `rusage` that lives until the call returns, which is all
+    // `getrusage` writes into.
+    let failed = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    assert_eq!(failed, 0, "getrusage answers for this process");
+    let as_duration = |time: libc::timeval| {
+        let seconds = u64::try_from(time.tv_sec).expect("a CPU time is not negative");
+        let micros = u64::try_from(time.tv_usec).expect("a CPU time is not negative");
+        Duration::from_secs(seconds) + Duration::from_micros(micros)
+    };
+    as_duration(usage.ru_utime) + as_duration(usage.ru_stime)
+}
+
+/// The time on the wall since this suite first asked, off Unix, where it has
+/// no CPU clock.
+#[cfg(not(unix))]
+fn clock() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
 }
 
 /// Linear growth makes the ratio of a batch four times the size about 4 and
@@ -121,9 +173,9 @@ const AT_MOST: f64 = 6.0;
 static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Times the package and the batch that `case_at` builds in the workspace
-/// for a size, at `n`, `4n` and `16n`, and asserts of each step, `n` to
-/// `4n` and `4n` to `16n`, that the larger took at most [`AT_MOST`] times
-/// as long as the smaller. `what` names the shape in the failure.
+/// for a size, at `n`, `4n` and `16n`, on [`CLOCK`], and asserts of each
+/// step, `n` to `4n` and `4n` to `16n`, that the larger took at most
+/// [`AT_MOST`] times as long as the smaller. `what` names the shape in the failure.
 fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (PathBuf, Batch)) {
     let workspace = Workspace::new(what);
     let out = workspace.dir().join("out.xlsx");
@@ -141,7 +193,8 @@ fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (
         assert!(
             ratio <= AT_MOST,
             "{what}, the step from {small_n} to {large_n}: at {small_n} the batch took \
-             {small:?} and at {large_n} it took {large:?}, {ratio:.1} times as long",
+             {small:?} of {CLOCK} and at {large_n} it took {large:?}, {ratio:.1} times \
+             as long",
         );
         (small_n, small) = (large_n, large);
     }

@@ -20,10 +20,11 @@
 //! feature fixture with as many rows as the batch names, so that work done
 //! once for each operation over the whole sheet grows with the square too,
 //! as it does when a batch writes every row of a sheet. The one shape that
-//! writes into rows the sheet does not hold runs over the fixture itself. The sizes were picked
-//! so that each shape took about a second on a debug build at n and 4n,
-//! since CI runs the suite; with 16n added, each takes 3 s to 6 s (measured
-//! 2026-12-22 on an Apple M5, each row run alone).
+//! writes into rows the sheet does not hold runs over the fixture itself.
+//! The sizes were picked so that each shape took about a second on a debug
+//! build at n and 4n, since CI runs the suite; with 16n added, each takes
+//! 3 s to 6 s on a debug build (measured 2026-12-22 on an Apple M5, each row
+//! run alone).
 //!
 //! Each shape is held to two size steps, n to 4n and 4n to 16n, because one
 //! step lets through a time that is linear plus a smaller square term while
@@ -133,17 +134,16 @@ fn grows_linearly(what: &str, n: usize, case_at: impl Fn(&Workspace, usize) -> (
     let _alone = ALONE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut smaller = (n, timed(n));
-    for larger in [4 * n, 16 * n] {
-        let larger = (larger, timed(larger));
-        let ((small_n, small), (large_n, large)) = (smaller, larger);
+    let (mut small_n, mut small) = (n, timed(n));
+    for large_n in [4 * n, 16 * n] {
+        let large = timed(large_n);
         let ratio = large.as_secs_f64() / small.as_secs_f64();
         assert!(
             ratio <= AT_MOST,
             "{what}, the step from {small_n} to {large_n}: at {small_n} the batch took \
              {small:?} and at {large_n} it took {large:?}, {ratio:.1} times as long",
         );
-        smaller = larger;
+        (small_n, small) = (large_n, large);
     }
 }
 

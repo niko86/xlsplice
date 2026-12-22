@@ -277,11 +277,13 @@ pub struct Members {
 /// leaves the members outside of, held so that whether a cell is among
 /// them is answered without going through every operation (#178).
 ///
-/// A promoting batch is many writes of one cell each, and every cell
+/// A promoting batch can be many writes of one cell each, and every cell
 /// carrying a shared group is asked about as the part is read, so the cells
-/// named one at a time are held in a set, and only the ranges, which a
-/// batch holds few of, are gone through. It is built once for each part and
-/// shared, since every promotion in the part asks about the same cells.
+/// named one at a time are held in a set. The ranges are gone through for
+/// every cell asked about, on the assumption that a batch holds few of them;
+/// one holding many range operations as well as promotions still costs
+/// their number for each member. It is built once for each part and shared,
+/// since every promotion in the part asks about the same cells.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NamedCells {
     cells: HashSet<Cell>,

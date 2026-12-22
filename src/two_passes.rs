@@ -337,21 +337,18 @@ impl Skeleton {
     /// the first pass kept.
     ///
     /// The pieces lie end to end in the skeleton, in order, so the piece is
-    /// looked for by halving them: a batch of many writes keeps a row for
-    /// each, and going through every piece for every splice grew with the
-    /// square of the batch (#178).
+    /// the last one starting at or before the splice, found by halving them:
+    /// a batch of many writes keeps a row for each, and going through every
+    /// piece for every splice grew with the square of the batch (#178). End
+    /// to end, a splice starting at a seam starts the later piece, and one
+    /// ending inside the piece found starts inside it too, or is an
+    /// insertion at the end of the last.
     fn moved(&self, splice: &Splice) -> Result<Planned> {
         let Range { start, end } = splice.range;
         let after = self.pieces.partition_point(|piece| piece.at <= start);
         let piece = after
             .checked_sub(1)
             .map(|within| &self.pieces[within])
-            .filter(|piece| start < piece.at + piece.len)
-            .or_else(|| {
-                self.pieces
-                    .last()
-                    .filter(|last| start == end && start == last.at + last.len)
-            })
             .filter(|piece| end <= piece.at + piece.len)
             .ok_or_else(|| {
                 Error::internal(format!(
@@ -1723,10 +1720,23 @@ mod tests {
     fn a_splice_outside_the_kept_rows_is_an_internal_failure() {
         let skeleton = kept(&Keep::default());
 
-        let err = skeleton
-            .planned(&[replacing(&skeleton, "<extLst>", "<extLst> ")])
-            .expect_err("the envelope is no piece of the sheet data");
+        for (from, to, what) in [
+            (
+                "<extLst>",
+                "<extLst> ",
+                "the envelope is no piece of the sheet data",
+            ),
+            (
+                "</sheetData></worksheet>",
+                "</sheetData> </worksheet>",
+                "a splice from the sheet data into the envelope runs out of its piece",
+            ),
+        ] {
+            let err = skeleton
+                .planned(&[replacing(&skeleton, from, to)])
+                .expect_err(what);
 
-        assert_eq!(err.code(), ErrorCode::Internal);
+            assert_eq!(err.code(), ErrorCode::Internal, "{what}");
+        }
     }
 }

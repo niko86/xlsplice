@@ -402,6 +402,36 @@ fn with_no_member_left_nothing_is_promoted_and_the_answer_says_so() {
     }
 }
 
+/// A range clear in the batch names every cell of its range, not its first
+/// alone, so the members it covers are not promoted: clearing E3:E4 beside
+/// the write at E2 leaves E5, the one member left, which becomes a plain
+/// formula with E2's `A2*2` moved down three rows and keeps its cached
+/// value.
+#[test]
+fn the_members_a_range_clear_covers_are_not_the_one_promoted() {
+    let package = copy_of("promote-past-a-range", "feature.xlsx");
+    let operations = [
+        promoting("Inputs!E2"),
+        serde_json::json!({"op": "clear", "range": "Inputs!E3:E4", "replace_formula": true}),
+    ];
+
+    let (written, answer) = promoted(&package, &operations);
+
+    let sheet = part_text(&written, SHEET1);
+    for cell in [
+        r#"<c r="E2"><v>7</v></c>"#,
+        r#"<c r="E3"/>"#,
+        r#"<c r="E4"/>"#,
+        r#"<c r="E5"><f>A5*2</f><v>10</v></c>"#,
+    ] {
+        assert!(sheet.contains(cell), "no {cell} in: {sheet}");
+    }
+    assert_eq!(
+        answer["operations"][0]["promoted"],
+        serde_json::json!({"cell": "E5", "range": null})
+    );
+}
+
 /// `promote` licenses no replace: without `replace_formula` a master with
 /// children is refused as any formula is without the licence, naming its
 /// text.

@@ -70,6 +70,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,8 @@ use crate::walk::{self, Reading, Walked};
 use crate::wanted::{Applied, Settlement, Wanted};
 use crate::workbook::{DateSystem, SheetKind, Workbook};
 use crate::worksheet::{
-    self, FormulaRole, Located, Members, NewCell, Worksheet, Written, formula_of, value_splices,
+    self, FormulaRole, Located, Members, NamedCells, NewCell, Worksheet, Written, formula_of,
+    value_splices,
 };
 use sheets::{Parsed, Sheets, Texts};
 
@@ -1753,6 +1755,9 @@ pub(crate) struct Named {
     /// For each operation, in batch order, the part it names cells of and the
     /// range they make, or `None` for one naming no cell.
     spans: Vec<Option<(String, Area)>>,
+    /// The cells of each part the batch names, gathered once, since every
+    /// promotion in the part asks about all of them (#178).
+    in_parts: BTreeMap<String, Arc<NamedCells>>,
 }
 
 impl Named {
@@ -1775,19 +1780,22 @@ impl Named {
                     area.unwrap_or_else(|| Area::from(at.address.cell)),
                 ))
             })
+            .collect::<Vec<_>>();
+        let mut areas: BTreeMap<&str, Vec<Area>> = BTreeMap::new();
+        for (part, area) in spans.iter().flatten() {
+            areas.entry(part).or_default().push(*area);
+        }
+        let in_parts = areas
+            .into_iter()
+            .map(|(part, areas)| (part.to_owned(), Arc::new(NamedCells::of(areas))))
             .collect();
-        Named { spans }
+        Named { spans, in_parts }
     }
 
-    /// Every range the batch names of `part`, in batch order: what a
-    /// promotion leaves the members outside of.
-    fn in_part(&self, part: &str) -> Vec<Area> {
-        self.spans
-            .iter()
-            .flatten()
-            .filter(|(named, _)| named == part)
-            .map(|(_, area)| *area)
-            .collect()
+    /// Every cell the batch names of `part`: what a promotion leaves the
+    /// members outside of.
+    fn in_part(&self, part: &str) -> Arc<NamedCells> {
+        self.in_parts.get(part).cloned().unwrap_or_default()
     }
 
     /// The operation at `index`'s part and range, or `None` where it names
@@ -2142,7 +2150,7 @@ fn splices_of(
     at: &Resolution,
     written: &Written,
     licensed: bool,
-    promoting: Option<Vec<Area>>,
+    promoting: Option<Arc<NamedCells>>,
 ) -> Result<Wrote> {
     let Parsed {
         xml,
@@ -2916,7 +2924,10 @@ mod tests {
     }
 
     /// A batch whose other operations name no cell.
-    const NONE_NAMED: Named = Named { spans: Vec::new() };
+    const NONE_NAMED: Named = Named {
+        spans: Vec::new(),
+        in_parts: BTreeMap::new(),
+    };
 
     /// What the other operations of a batch name, for an operation asked on
     /// its own.

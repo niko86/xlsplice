@@ -14,8 +14,9 @@
 //! is what has to be put in and where: a cell into its row, or a row holding
 //! it into the sheet data.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
+use std::sync::Arc;
 
 use roxmltree::{Document, Node, NodeId};
 
@@ -269,7 +270,45 @@ pub struct Members {
     more_than_one: BTreeMap<u32, bool>,
     /// Where the batch promotes in the part: the cells its operations name
     /// there, and each group's members left.
-    left: Option<(Vec<Area>, BTreeMap<u32, Left>)>,
+    left: Option<(Arc<NamedCells>, BTreeMap<u32, Left>)>,
+}
+
+/// Every cell a batch's operations name in one part, which a promotion
+/// leaves the members outside of, held so that whether a cell is among
+/// them is answered without going through every operation (#178).
+///
+/// A promoting batch can be many writes of one cell each, and every cell
+/// carrying a shared group is asked about as the part is read, so the cells
+/// named one at a time are held in a set. The ranges are gone through for
+/// every cell asked about, on the assumption that a batch holds few of them;
+/// one holding many range operations as well as promotions still costs
+/// their number for each member. It is built once for each part and shared,
+/// since every promotion in the part asks about the same cells.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamedCells {
+    cells: HashSet<Cell>,
+    ranges: Vec<Area>,
+}
+
+impl NamedCells {
+    /// The cells of `areas`, each one cell or a range.
+    pub fn of(areas: impl IntoIterator<Item = Area>) -> Self {
+        let mut named = NamedCells::default();
+        for area in areas {
+            match area.is_one_cell() {
+                true => {
+                    named.cells.insert(area.anchor());
+                }
+                false => named.ranges.push(area),
+            }
+        }
+        named
+    }
+
+    /// Whether `cell` is one of the cells named.
+    pub fn contains(&self, cell: Cell) -> bool {
+        self.cells.contains(&cell) || self.ranges.iter().any(|area| area.contains(cell))
+    }
 }
 
 /// The members of one shared group that no operation of a batch names: the
@@ -284,7 +323,7 @@ pub struct Left {
 impl Members {
     /// Members counted for a batch whose operations name the cells `named`
     /// of the part where it promotes there, and `None` where it does not.
-    pub fn new(named: Option<Vec<Area>>) -> Self {
+    pub fn new(named: Option<Arc<NamedCells>>) -> Self {
         Members {
             more_than_one: BTreeMap::new(),
             left: named.map(|named| (named, BTreeMap::new())),
@@ -301,7 +340,7 @@ impl Members {
         let Some((named, left)) = &mut self.left else {
             return false;
         };
-        if named.iter().any(|area| area.contains(at)) {
+        if named.contains(at) {
             return false;
         }
         match left.get_mut(&group) {
@@ -538,7 +577,7 @@ impl<'a, 'input> Worksheet<'a, 'input> {
     /// members of each that the cells `named` leave, where a batch promotes
     /// ([`Members::new`]), counted off the whole tree by
     /// [`Worksheet::shared_members`].
-    pub fn members(&self, named: Option<Vec<Area>>) -> Result<Members> {
+    pub fn members(&self, named: Option<Arc<NamedCells>>) -> Result<Members> {
         let mut members = Members::new(named);
         self.shared_members(|group, at| {
             members.carried(group, at);

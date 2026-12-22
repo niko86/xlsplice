@@ -181,13 +181,17 @@ fn clears_of_single_formula_cells_grow_with_their_number() {
 /// child in E, so that each write at a master promotes the child. The
 /// fixture's own group is 0, so each row's group is its place past it.
 ///
-/// Measured 2026-12-21 on an Apple M5, debug build, each run alone on a
-/// machine running another suite: 1,000 promotions took 0.20 s to 0.25 s and
-/// 4,000 took 2.6 s to 4.1 s, 12.9 to 17.3 times as long. On a quiet
-/// machine, the suite run three times: 1,000 promotions took 0.168 s and
-/// 4,000 took 1.65 s, 9.8 to 9.9 times as long.
+/// Measured on 2026-12-22 on an Apple M5, debug build, quiet machine, the
+/// row run alone three times on each. On master 1d34728, before #178, 1,000
+/// promotions took 0.167 s to 0.169 s and 4,000 took 1.66 s to 1.73 s, 9.9
+/// to 10.3 times as long; after it, 1,000 took 0.082 s to 0.084 s and 4,000
+/// took 0.322 s to 0.323 s, 3.8 to 3.9 times as long. Three places each
+/// went through the whole batch for every member, master or splice:
+/// `Members::carried` and `Named::in_part`, which the profile in #173's
+/// second comment named, and `Skeleton::moved`, which `scripts/hot.py` gave
+/// 55% of a release run of 16,000 promotions once the first two were
+/// fixed.
 #[test]
-#[ignore = "promotions grow with the square of their number (#178)"]
 fn promotions_at_many_masters_grow_with_their_number() {
     grows_linearly("promotions", 1000, |workspace, k| {
         let package = with_rows(workspace, k, |r| {

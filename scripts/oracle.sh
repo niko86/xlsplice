@@ -16,20 +16,21 @@
 # process never sees — cannot quietly turn `require` off and make a suite of
 # skips look like a suite of verdicts.
 #
-# It has Excel to itself for as long as it runs: Excel opens and quits once
-# per package, and the oracle refuses to start if Excel has a window that is
-# not its own. It does not take the screen: each package is opened behind
+# It takes a turn at Excel for each package: Excel opens and quits once per
+# package, another run that asks through office-oracle alternates with this
+# one, and the oracle refuses to start if Excel has a window that is not its
+# own. It does not take the screen: each package is opened behind
 # whatever is in front, nothing is typed, and dialogs are answered through
 # accessibility, so the machine stays usable for anything but Excel. See
-# ADR-0001 in the excel-oracle crate, which was ADR-0006 here.
+# ADR-0001 in the office-oracle crate, which was ADR-0006 here.
 
 set -eu
 
 # A skip is a failure here. This is the machine the oracle is meant to run on,
 # so an oracle that cannot answer means the harness is broken rather than the
 # machine being the wrong one.
-EXCEL_ORACLE=require
-export EXCEL_ORACLE
+OFFICE_ORACLE=require
+export OFFICE_ORACLE
 
 case "${1-}" in
 -- | "") ;;
@@ -80,8 +81,8 @@ fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 log="$root/target/oracle/last-run.log"
 mkdir -p "$root/target/oracle"
-EXCEL_ORACLE_TRACE=1
-export EXCEL_ORACLE_TRACE
+OFFICE_ORACLE_TRACE=1
+export OFFICE_ORACLE_TRACE
 
 running() {
 	/usr/bin/pgrep -f 'MacOS/Microsoft Excel' >/dev/null 2>&1

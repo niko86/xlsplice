@@ -13,7 +13,7 @@ shared parse before anyone had read the ADR.
 | [0003](0003-a-batch-that-changes-nothing-writes-nothing.md) | A batch that changes no byte writes no file. | Rebuilding anyway and calling it unchanged. |
 | [0004](0004-a-batch-is-a-set-of-edits-over-one-snapshot.md) | A batch is edits over one snapshot, so one cell named twice is refused before a part is read. | Last write wins; leaving it to the overlap guard; a flag to allow a repeat. |
 | [0005](0005-operations-own-their-reading-and-the-package-memoises.md) | Each operation reads what it needs, and the package memoises a part's text. A sheet is parsed once for a batch's writes to one cell (note of 2026-12-21, #168). | Resolving every operation to a cell first; the batch handing each operation its text. |
-| [0006](0006-the-oracle-hands-excel-the-file-and-reads-the-screen.md) | Moved to the excel-oracle crate, as its ADR-0001. | |
+| [0006](0006-the-oracle-hands-excel-the-file-and-reads-the-screen.md) | Moved to the office-oracle crate, as its ADR-0001. | |
 | [0007](0007-an-empty-value-element-means-what-the-cell-type-says.md) | An empty `<v>` means what the cell's declared type says it means. | |
 | [0008](0008-a-sheet-is-read-by-its-occupied-cells-not-by-a-range.md) | A sheet is read by its occupied cells, through `cells`. | Range targets in `get`; a whole-sheet flag; the dimension in `sheets`; style-only cells by default. |
 | [0009](0009-merged-areas-are-read-through-a-verb-of-their-own.md) | Merged areas are read through `merged`. | An `areas` field on `cells`; a read that stops after `<mergeCells>`; areas as bare strings. |

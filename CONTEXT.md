@@ -265,6 +265,14 @@ property, setting the calculate-on-load flag. Named by what it does, not by the
 verb that carried it.
 _Avoid_: action, change, edit
 
+**Cell write**:
+An _operation_ that writes cells, a `set` or a `clear`, read into which of the
+six it is: a write or clear of one cell, a _promotion_, a _range_ clear, a
+_block_, a formula over a range, or a _group write_. It is read before any
+_part_ is, and one place reads it, so nothing after that asks an operation which
+fields it was given.
+_Avoid_: write request, command
+
 **Batch**:
 The list of operations one invocation asks of one package, validated whole
 before anything is spliced and applied whole afterwards. A command line builds

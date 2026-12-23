@@ -38,6 +38,24 @@ that brings. Operations still own their reading, the part-edit vocabulary did
 not move, and a range clear, a block, a group write and a formula over a range
 still parse their part themselves.
 
+Note of 2026-12-23: an operation that writes cells is now read once, before any
+part is, into a `CellWrite` that says which of six kinds of write it is and
+holds what that kind needs. The first option below was turned down partly
+because every later operation would have to be classified. They came to be
+classified all the same, by seven functions each matching on the optional fields
+of `set` and `clear`, so the classifying is now done in one place and the
+compiler asks for a new kind wherever one matters. What this ADR decides stands:
+an operation still reads its own parts and answers with part edits, and one that
+writes no cell is no `CellWrite` at all.
+
+The same change makes good the last consequence below. Targets, CSV files and
+values had come to be read in turn for the whole batch, so an unknown sheet in a
+later operation beat a bad value in an earlier one. Each operation is now read
+whole before the next, so among faults that need no part to find, the first
+operation's is the one reported. A fault only a part can show, such as a formula
+the write is not licensed to replace, still comes after all of those, and so do
+the refusals of two operations naming one cell.
+
 ## Considered options
 
 - Keep resolving to cells first and special-case the operations that have none:

@@ -100,8 +100,8 @@ fn a_string_a_row_the_batch_does_not_write_into_refers_to_is_not_blanked() {
     .expect("the batch is applied");
 
     assert_eq!(
-        report.operations[1].strings,
-        Some(1),
+        report.operations[1].detail,
+        batch::Detail::Strings(1),
         "hello, and only hello"
     );
     let table = part_text(&package, SHARED_STRINGS);

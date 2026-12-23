@@ -372,15 +372,11 @@ mod tests {
     /// One operation, answering with an edit for each of `parts`.
     fn asking(parts: &[(&str, PartEdit)]) -> Asked {
         Asked {
-            at: None,
             parts: parts
                 .iter()
                 .map(|(part, edit)| ((*part).to_owned(), edit.clone()))
                 .collect(),
-            insertions: Vec::new(),
-            cleared: None,
-            block: None,
-            promoted: None,
+            ..Asked::default()
         }
     }
 

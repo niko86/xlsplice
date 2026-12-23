@@ -4,9 +4,12 @@
 //! A batch is a list of operations over one package. It is validated whole
 //! before a byte is spliced and applied whole afterwards, so a failure on any
 //! operation leaves the package as it was. Nothing here reaches the disk until
-//! every operation has answered with the edits it wants. Each is asked in
-//! turn, so the failure a caller is told about is the first operation's that
-//! has one, whatever kind of failure the ones after it would have had.
+//! every operation has answered with the edits it wants. Each is first read
+//! as far as it can be before any part is ([`cell_write`]), and each is then
+//! asked for its edits, both in turn. So of the faults that need no part to
+//! find, the one a caller is told about is the first operation's that has one,
+//! whatever kind of fault the ones after it have; and so it is of the rest,
+//! which come after those.
 //!
 //! An operation is handed the package and answers with [`PartEdit`]s, named
 //! by part: a splice of a part's bytes, a sweep of its cells, the creation of
@@ -49,7 +52,7 @@
 //! operations' edits are merged and before anything is written, and so is how
 //! many cells a row being put into a sheet holds. Each is a settlement over
 //! [`crate::wanted::Wanted`], which is what the batch wants written
-//! and who asked for it; the three there are are listed in [`settlements`],
+//! and who asked for it; the four there are are listed in [`settlements`],
 //! and what the whole of it comes to is worked out there too.
 //!
 //! A batch that would change nothing writes nothing. The container is rebuilt
@@ -90,7 +93,7 @@ use crate::reference::{Address, Area};
 use crate::relationships::{PACKAGE_ROOT, Relationships, SHARED_STRINGS, part_or_conventional};
 use crate::splice::{self, Splice};
 use crate::strings;
-use crate::sweep::{Census, Rule, Sweep};
+use crate::sweep::{Census, Sweep};
 use crate::target::{Resolution, resolve};
 use crate::two_passes::{self, Emptying, Keep, Skeleton, Spliced};
 use crate::unused_strings;
@@ -101,6 +104,7 @@ use crate::worksheet::{
     self, FormulaRole, Located, Members, NamedCells, NewCell, Worksheet, Written, formula_of,
     value_splices,
 };
+use cell_write::{CellWrite, Covers};
 use sheets::{Parsed, Sheets, Texts};
 
 pub use block::Block;
@@ -108,6 +112,8 @@ pub use promotion::Promoted;
 pub use range::Cleared;
 
 mod block;
+mod cell_write;
+mod counted;
 mod formula_over;
 mod group_write;
 mod promotion;
@@ -286,35 +292,6 @@ impl Operation {
         }
     }
 
-    /// Whether the operation is a _group write_: a `set` naming the range a
-    /// shared master carries as its `group` ([`group_write`]).
-    fn is_a_group_write(&self) -> bool {
-        matches!(self, Operation::Set { group: Some(_), .. })
-    }
-
-    /// Whether the operation asks to promote a member of the group whose
-    /// master it writes ([`promotion`]).
-    fn promotes(&self) -> bool {
-        matches!(self, Operation::Set { promote: true, .. })
-    }
-
-    /// Whether the operation says a formula in the cell it names may be
-    /// replaced.
-    fn replaces_a_formula(&self) -> bool {
-        match self {
-            Operation::Set {
-                replace_formula, ..
-            }
-            | Operation::Clear {
-                replace_formula, ..
-            } => *replace_formula,
-            Operation::Calc { .. }
-            | Operation::PropsSet { .. }
-            | Operation::PropsUnset { .. }
-            | Operation::StringsBlank => false,
-        }
-    }
-
     /// What the operation is pointed at, or `None` where it is pointed at
     /// nothing in particular.
     ///
@@ -348,255 +325,102 @@ impl Operation {
         }
     }
 
-    /// The cell this operation names, resolved, or `None` where it names no
-    /// cell.
+    /// This operation read as far as it can be before any part is: the cells
+    /// it writes, as a [`CellWrite`], or `None` where it writes no cell.
     ///
-    /// Answering reads nothing: a target is resolved against the workbook
-    /// model and the relationships, which are in hand the moment the package
-    /// is opened. So the batch can hold its operations up against each other
-    /// before a single part comes out of the container, which is what lets
-    /// two operations on one cell be refused rather than spliced.
-    pub fn at<R: Read + Seek>(&self, opened: &Opened<R>) -> Result<Option<Resolution>> {
-        match self {
-            Operation::Set {
-                target,
-                range,
-                group,
-                write_type,
-                value,
-                csv,
-                promote,
-                ..
-            } => {
-                if *promote {
-                    promotion::asked(range, group, csv)?;
-                }
-                if group.is_some() {
-                    group_write::asked(*write_type, range)?;
-                }
-                block::asked_once(*write_type, value, csv)?;
-                formula_over::resolved(opened, *write_type, target, range).map(Some)
-            }
-            Operation::Clear { target, range, .. } => range::resolved(opened, target, range),
-            Operation::Calc { .. }
-            | Operation::PropsSet { .. }
-            | Operation::PropsUnset { .. }
-            | Operation::StringsBlank => Ok(None),
+    /// Every fault of an operation that needs no part to find is found here,
+    /// a property's value included, so that a batch read an operation at a
+    /// time fails on the first that has one.
+    fn read<R: Read + Seek>(&self, opened: &Opened<R>) -> Result<Option<CellWrite>> {
+        if let Operation::PropsSet {
+            write_type, value, ..
+        } = self
+        {
+            property_value(*write_type, value)?;
         }
+        CellWrite::read(self, opened)
     }
 
-    /// The range this operation covers, where it is a range clear, a block
-    /// or a formula written over a range, worked out before any part is
-    /// read; for a group write, the range it names as its group, where that
-    /// is one; `None` for any other.
+    /// The edits an operation that writes no cell wants made, named by the
+    /// part each lands in; those of one that writes cells are
+    /// [`CellWrite::edits`].
     ///
-    /// `at` is what the operation answered to [`Operation::at`]. A block's
-    /// range is as wide as its file's widest row and as tall as its rows, so
-    /// the file is read here, once, for its shape, and every field is read
-    /// under the write type, so that a field the type cannot read is refused
-    /// before anything else is (see [`block::shaped`]).
-    fn area(&self, at: Option<&Resolution>, dates: DateSystem) -> Result<Option<Area>> {
-        match (self, at) {
-            (
-                Operation::Clear {
-                    range: Some(range), ..
-                }
-                | Operation::Set {
-                    range: Some(range), ..
-                },
-                _,
-            ) => range::parsed(range).map(|(_, area)| Some(area)),
-            (
-                Operation::Set {
-                    group: Some(group), ..
-                },
-                _,
-            ) => Ok(group_write::area(group)),
-            (
-                Operation::Set {
-                    csv: Some(csv),
-                    write_type,
-                    ..
-                },
-                Some(at),
-            ) => block::shaped(&block::fields(csv, *write_type, dates), at).map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    /// The edits this operation wants made, named by the part each lands in.
-    ///
-    /// `at` is what the operation answered to [`Operation::at`], handed back
-    /// so that the cell the batch checked is the cell the operation acts on.
     /// The operation reads whatever parts it needs out of `opened`, which
     /// memoises them, and answers without changing anything: a batch is
     /// applied only once every operation has answered.
-    ///
-    /// `area` is the range a range clear or a block covers, as the batch
-    /// worked it out before any part was read, and `None` for any other.
-    ///
-    /// `others` is what the batch's other operations name, which a group
-    /// write asks of before it gives a member new text.
-    pub(crate) fn edits<R: Read + Seek>(
-        &self,
-        at: Option<Resolution>,
-        area: Option<Area>,
-        others: Others,
-        sheets: &Sheets,
-        opened: &mut Opened<R>,
-    ) -> Result<Asked> {
+    fn edits<R: Read + Seek>(&self, opened: &mut Opened<R>) -> Result<Asked> {
         match self {
             Operation::Calc { full_calc_on_load } => calculated(*full_calc_on_load, opened),
-            Operation::Set {
-                group: Some(group),
-                value: Some(text),
-                replace_formula,
-                ..
-            } => group_write::written(text, group, at, area, *replace_formula, others, opened),
-            Operation::Set {
-                range: Some(_),
-                value: Some(text),
-                replace_formula,
-                ..
-            } => formula_over::written(text, at, area, *replace_formula, opened),
-            Operation::Set {
+            Operation::PropsSet {
+                name,
                 write_type,
-                csv: Some(csv),
-                replace_formula,
-                ..
-            } => {
-                let fields = block::fields(csv, *write_type, opened.dates());
-                block::written(fields, at, area, *replace_formula, opened)
-            }
-            Operation::Clear {
-                range: Some(range),
-                replace_formula,
-                ..
-            } => range::cleared(range, at, *replace_formula, opened),
-            Operation::Set { .. } | Operation::Clear { .. } => {
-                self.written_into(at, others, sheets, opened)
-            }
-            Operation::PropsSet { name, .. } => {
-                // The value is read here, so that a value that is not one
-                // fails against the operation that gave it even though it is
-                // the batch that adds a property the part does not hold.
-                let value = self.property_value()?;
-                property_written(name, &value, opened)
-            }
+                value,
+            } => property_written(name, &property_value(*write_type, value)?, opened),
             Operation::PropsUnset { name } => property_withdrawn(name, opened),
             // What is unused is a question about the package as the whole
             // batch leaves it, so the batch answers it; see
             // [`unused_strings::blank_the_unused_strings`].
-            Operation::StringsBlank => Ok(nothing_asked()),
-        }
-    }
-
-    /// What this operation puts on the property it names, read the way it
-    /// says to.
-    ///
-    /// A property holds a moment rather than a serial, so a date here is not
-    /// the number a cell would hold and the workbook's date system has no say
-    /// in it.
-    fn property_value(&self) -> Result<properties::Value> {
-        let Operation::PropsSet {
-            write_type, value, ..
-        } = self
-        else {
-            return Err(Error::internal(
-                "only props.set has a property value to read".to_owned(),
-            ));
-        };
-        match write_type {
-            WriteType::Text => Ok(properties::Value::Text(value.clone())),
-            WriteType::Auto => Err(Error::usage(
-                "write type auto is for a block of cells alone; a property takes number, \
-                 text, bool or date."
-                    .to_owned(),
-            )),
-            WriteType::Number => match read_number(value)? {
-                Written::Number(number) => Ok(properties::Value::number(number)),
-                other => Err(Error::internal(format!("a number was read as {other:?}"))),
-            },
-            WriteType::Bool => match read_boolean(value)? {
-                Written::Bool(yes) => Ok(properties::Value::Bool(yes)),
-                other => Err(Error::internal(format!("a boolean was read as {other:?}"))),
-            },
-            WriteType::Date => date::utc(value).map(properties::Value::Moment),
-            WriteType::Formula => Err(Error::usage(
-                "write type formula is for a cell alone; a property takes number, text, bool \
-                 or date."
-                    .to_owned(),
-            )),
-        }
-    }
-
-    /// The edits that put this operation's value into the cell `at`, and take
-    /// a formula it replaced out of the calc chain.
-    ///
-    /// Where it promotes, `others` is asked which cells the batch names.
-    fn written_into<R: Read + Seek>(
-        &self,
-        at: Option<Resolution>,
-        others: Others,
-        sheets: &Sheets,
-        opened: &mut Opened<R>,
-    ) -> Result<Asked> {
-        match at {
-            Some(at) => {
-                let written = self.written(opened.dates(), &at.address)?;
-                let licensed = self.replaces_a_formula();
-                let promoting = self.promotes().then(|| others.named.in_part(&at.part));
-                let sheet = sheets.sheet(&at.part, opened)?;
-                let wrote = splices_of(sheet, &at, &written, licensed, promoting)
-                    .map_err(|err| err.within(&at.part))?;
-                let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
-                if wrote.replaced {
-                    let taken = Taken::Cell(at.address.cell);
-                    parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
-                }
-                Ok(Asked {
-                    parts,
-                    at: Some(at),
-                    insertions: wrote.insertions,
-                    cleared: None,
-                    block: None,
-                    promoted: wrote.promoted,
-                })
-            }
-            None => Err(Error::internal(format!(
-                "a {} names a cell, and this one was handed none",
+            Operation::StringsBlank => Ok(Asked::default()),
+            Operation::Set { .. } | Operation::Clear { .. } => Err(Error::internal(format!(
+                "a {} writes cells, and was asked for its edits as if it wrote none",
                 self.kind()
             ))),
         }
     }
+}
 
-    /// What this operation puts in the cell `address`, read the way it says
-    /// to.
-    ///
-    /// `dates` is the workbook's, because a date is a number only once the
-    /// workbook's date system has had its say, and clearing a cell puts
-    /// nothing in it. A formula is read against the cell it goes in, so that
-    /// a refusal of its text can name the cell.
-    fn written(&self, dates: DateSystem, address: &Address) -> Result<Written> {
-        match self {
-            Operation::Set {
-                write_type: WriteType::Formula,
-                value: Some(value),
-                ..
-            } => read_formula(value, address),
-            Operation::Set {
-                write_type,
-                value: Some(value),
-                ..
-            } => write_type.read(value, dates),
-            Operation::Clear { .. } => Ok(Written::Nothing),
-            // Only a cell-writing operation asks what it writes into a cell.
-            other => Err(Error::internal(format!(
-                "a {} was asked what it writes into a cell, and it writes into none",
-                other.kind()
-            ))),
-        }
+/// What a `props.set` of `value` puts on its property, read the way
+/// `write_type` says to.
+///
+/// A property holds a moment rather than a serial, so a date here is not
+/// the number a cell would hold and the workbook's date system has no say
+/// in it.
+fn property_value(write_type: WriteType, value: &str) -> Result<properties::Value> {
+    match write_type {
+        WriteType::Text => Ok(properties::Value::Text(value.to_owned())),
+        WriteType::Auto => Err(Error::usage(
+            "write type auto is for a block of cells alone; a property takes number, \
+             text, bool or date."
+                .to_owned(),
+        )),
+        WriteType::Number => read_number(value).map(properties::Value::number),
+        WriteType::Bool => read_boolean(value).map(properties::Value::Bool),
+        WriteType::Date => date::utc(value).map(properties::Value::Moment),
+        WriteType::Formula => Err(Error::usage(
+            "write type formula is for a cell alone; a property takes number, text, bool \
+             or date."
+                .to_owned(),
+        )),
     }
+}
+
+/// The edits that put `written` into the cell `at`, and take a formula it
+/// replaced out of the calc chain.
+///
+/// `promoting` is, where the write promotes, every cell the batch names in
+/// the part ([`promotion`]).
+fn cell_written<R: Read + Seek>(
+    at: Resolution,
+    written: &Written,
+    licensed: bool,
+    promoting: Option<Arc<NamedCells>>,
+    sheets: &Sheets,
+    opened: &mut Opened<R>,
+) -> Result<Asked> {
+    let sheet = sheets.sheet(&at.part, opened)?;
+    let wrote =
+        splices_of(sheet, &at, written, licensed, promoting).map_err(|err| err.within(&at.part))?;
+    let mut parts = vec![(at.part.clone(), PartEdit::Splice(wrote.splices))];
+    if wrote.replaced {
+        let taken = Taken::Cell(at.address.cell);
+        parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
+    }
+    Ok(Asked {
+        parts,
+        at: Some(at),
+        insertions: wrote.insertions,
+        detail: wrote.promoted.map_or(Detail::Nothing, Detail::Promoted),
+    })
 }
 
 /// What a write says a value is to become in the cell.
@@ -684,11 +508,13 @@ impl WriteType {
     /// number a date is depends on the workbook, and nothing else here does.
     pub fn read(self, text: &str, dates: DateSystem) -> Result<Written> {
         match self {
-            WriteType::Number => read_number(text),
+            WriteType::Number => read_number(text).map(Written::Number),
             WriteType::Text => Ok(Written::text(text)),
-            WriteType::Bool => read_boolean(text),
+            WriteType::Bool => read_boolean(text).map(Written::Bool),
             WriteType::Date => date::serial(text, dates).map(Written::Number),
-            WriteType::Auto => Ok(read_number(text).unwrap_or_else(|_| Written::text(text))),
+            WriteType::Auto => {
+                Ok(read_number(text).map_or_else(|_| Written::text(text), Written::Number))
+            }
             // A formula is read against the cell it goes in, or the top-left
             // cell of the range it is written over, by `read_formula`: a
             // block refuses the type before a field is read, and a property
@@ -718,7 +544,7 @@ impl WriteType {
 /// prefix in the formula's text: over the corpus on 2026-12-18, 5,310 of
 /// 628,533 formulas, in 413 of 1,583 packages, carry it, `XLOOKUP` among
 /// them 620 times as `_xlfn.XLOOKUP(`.
-pub(super) fn read_formula(text: &str, address: &Address) -> Result<Written> {
+pub(super) fn read_formula(text: &str, address: &Address) -> Result<String> {
     if text.is_empty() || text == "=" {
         return Err(Error::usage(format!(
             "the formula for {address} is empty. Give the formula's text, or use clear to \
@@ -738,7 +564,7 @@ pub(super) fn read_formula(text: &str, address: &Address) -> Result<Written> {
              cause; nothing else about a formula is checked, not even a parenthesis left open."
         )));
     }
-    Ok(Written::Formula(text.to_owned()))
+    Ok(text.to_owned())
 }
 
 /// Read a number.
@@ -746,11 +572,10 @@ pub(super) fn read_formula(text: &str, address: &Address) -> Result<Written> {
 /// Only a finite number is a number: Excel has no cell that holds an infinity
 /// or a not-a-number, so asking for one is a usage error rather than something
 /// to store.
-fn read_number(text: &str) -> Result<Written> {
+fn read_number(text: &str) -> Result<f64> {
     text.parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
-        .map(Written::Number)
         .ok_or_else(|| {
             Error::usage(format!(
                 "'{text}' is not a number; write type number takes a finite \
@@ -761,10 +586,10 @@ fn read_number(text: &str) -> Result<Written> {
 
 /// Read a boolean, in either the spelling the schema uses or the one Excel
 /// shows, and in any case.
-fn read_boolean(text: &str) -> Result<Written> {
+fn read_boolean(text: &str) -> Result<bool> {
     match text.to_ascii_lowercase().as_str() {
-        "true" | "1" => Ok(Written::Bool(true)),
-        "false" | "0" => Ok(Written::Bool(false)),
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
         _ => Err(Error::usage(format!(
             "'{text}' is not a boolean; write type bool takes true or false, \
              or 1 or 0"
@@ -890,7 +715,7 @@ impl PartEdit {
 /// A cell operation also answers with the cell it resolved to, for the
 /// report; an operation naming no cell answers with none, and the batch
 /// resolves nothing on its behalf.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Asked {
     /// The cell the operation named, or `None` where it named none.
     pub at: Option<Resolution>,
@@ -909,16 +734,28 @@ pub struct Asked {
     /// or rows into sheet data written so, would each open it. So the batch
     /// puts in what goes into each element once ([`put_the_insertions_in`]).
     pub insertions: Vec<NewCell>,
-    /// What a range clear or a formula written over a range came to, for
-    /// its report; `None` for every other operation, which reports no
-    /// counts, or reports a block's.
-    pub cleared: Option<Cleared>,
-    /// What a block came to, for its report; `None` for every other
-    /// operation.
-    pub block: Option<Block>,
-    /// What a write asking to promote came to, for its report; `None` for
-    /// every other operation.
-    pub promoted: Option<Promoted>,
+    /// What the report says of the operation beyond whether it changed.
+    pub detail: Detail,
+}
+
+/// What a report says of one operation beyond whether it changed anything,
+/// by what kind of operation it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// Nothing more: a write or a clear of one cell, the calculation flag, or
+    /// a property.
+    #[default]
+    Nothing,
+    /// What a range clear, a formula written over a range or a group write
+    /// came to: the range, top-left first, and its counts.
+    Range(Cleared),
+    /// What a block came to: the range, top-left first, and its counts.
+    Block(Block),
+    /// What a write asking to promote came to.
+    Promoted(Promoted),
+    /// How many unused strings a `strings.blank` blanked, which only a
+    /// settlement can count.
+    Strings(usize),
 }
 
 /// A package open for writing, with the models an operation reads it through.
@@ -1000,76 +837,19 @@ impl<R: Read + Seek> Opened<R> {
         })
     }
 
-    /// Say which worksheet parts `operations` write into, and which of
-    /// their rows, so that each is read by the first of ADR-0012's two
-    /// passes. `land_at` is what each operation answered to
-    /// [`Operation::at`]. Nothing is read here.
-    ///
-    /// `areas` is the range each range clear or block covers.
-    fn plan(
-        &mut self,
-        operations: &[Operation],
-        land_at: &[Option<Resolution>],
-        areas: &[Option<Area>],
-        named: &Named,
-    ) -> Result<()> {
+    /// Say which worksheet parts `writes` write into, and which of their
+    /// rows, so that each is read by the first of ADR-0012's two passes.
+    /// Nothing is read here.
+    fn plan(&mut self, writes: &[Option<CellWrite>], named: &Named) -> Result<()> {
         self.two_passes = true;
-        let dates = self.dates();
-        for ((operation, at), area) in operations.iter().zip(land_at).zip(areas) {
-            let Some(at) = at else { continue };
-            let Sheet::ToWalk(keep) = self
+        for write in writes.iter().flatten() {
+            if let Sheet::ToWalk(keep) = self
                 .sheets
-                .entry(at.part.clone())
+                .entry(write.at.part.clone())
                 .or_insert_with(|| Sheet::ToWalk(Keep::default()))
-            else {
-                continue;
-            };
-            let planned = match (operation, area) {
-                // The master's row is kept, so that the write reads what the
-                // master carries, and its group's range swept.
-                (
-                    Operation::Set {
-                        group: Some(_),
-                        value: Some(text),
-                        ..
-                    },
-                    area,
-                ) => {
-                    keep.cell(at.address.cell.row());
-                    match (area, group_write::counted_as(&at.address, text)) {
-                        (Some(area), Some(rule)) => keep.range(*area, rule),
-                        _ => Ok(()),
-                    }
-                }
-                // The master's row is kept, and the row of the member it
-                // promotes once the walk finds it.
-                (Operation::Set { promote: true, .. }, _) => {
-                    keep.promote(at.address.cell, named.in_part(&at.part));
-                    Ok(())
-                }
-                (Operation::Clear { .. }, Some(area)) => keep.range(*area, Rule::Clear),
-                (
-                    Operation::Set {
-                        csv: Some(csv),
-                        write_type,
-                        ..
-                    },
-                    Some(area),
-                ) => keep.range(*area, Rule::Block(block::fields(csv, *write_type, dates))),
-                (
-                    Operation::Set {
-                        range: Some(_),
-                        value: Some(text),
-                        ..
-                    },
-                    Some(area),
-                ) => keep.range(*area, formula_over::counted_as(text, *area)),
-                _ => {
-                    keep.cell(at.address.cell.row());
-                    Ok(())
-                }
-            };
-            planned?;
+            {
+                write.keep(keep, named)?;
+            }
         }
         Ok(())
     }
@@ -1486,20 +1266,8 @@ pub struct OperationReport {
     pub address: Option<Address>,
     /// Whether it changed a byte. A write of the value already there did not.
     pub changed: bool,
-    /// What a range clear or a formula written over a range came to: the
-    /// range, top-left first, how many cells it emptied or wrote, and how
-    /// many formulas it took out or replaced. `None` for every other
-    /// operation.
-    pub cleared: Option<Cleared>,
-    /// What a block came to: the range, top-left first, and its counts.
-    /// `None` for every other operation.
-    pub block: Option<Block>,
-    /// How many unused strings it blanked, or `None` for an operation that
-    /// blanks none by its nature.
-    pub strings: Option<usize>,
-    /// What a write asking to promote came to; `None` for every other
-    /// operation.
-    pub promoted: Option<Promoted>,
+    /// What there is to say of it beyond that.
+    pub detail: Detail,
 }
 
 /// Which parts of the package a batch left different from the ones it read.
@@ -1657,11 +1425,12 @@ fn decided<R: Read + Seek>(
     write_path: WritePath,
     deciding: &mut Phase,
 ) -> Result<(Vec<OperationReport>, Applied)> {
-    // Where every operation lands is settled before any part is read, both
-    // because the operations are held up against each other there and because
-    // a batch naming a sheet the package does not have is wrong whatever is
-    // in its parts.
-    let land_at: Vec<Option<Resolution>> = batch
+    // Every operation is read before any part is, both because the
+    // operations are held up against each other on what they cover and
+    // because a batch naming a sheet the package does not have is wrong
+    // whatever is in its parts. Each is read whole before the next, so the
+    // fault a caller is told of is the first operation's.
+    let writes: Vec<Option<CellWrite>> = batch
         .operations
         .iter()
         .enumerate()
@@ -1674,46 +1443,32 @@ fn decided<R: Read + Seek>(
                 )
             });
             operation
-                .at(opened)
+                .read(opened)
                 .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
-    // The range each range clear and each block covers, a block's read off
-    // its file, which is read here once for its shape and every field
-    // checked, before any part is.
-    let areas: Vec<Option<Area>> = batch
-        .operations
-        .iter()
-        .zip(&land_at)
-        .enumerate()
-        .map(|(index, (operation, at))| {
-            operation
-                .area(at.as_ref(), opened.dates())
-                .map_err(|err| err.within(operation.within(index)))
-        })
-        .collect::<Result<_>>()?;
-    let named = Named::of(&batch.operations, &land_at, &areas);
-    range::refuse_a_cell_inside_a_range(&batch.operations, &land_at, &areas)?;
-    group_write::refuse_a_range_reaching_in(&batch.operations, &land_at, &areas)?;
-    refuse_a_repeated_cell(&land_at)?;
+    let named = Named::of(&writes);
+    range::refuse_a_cell_inside_a_range(&writes)?;
+    group_write::refuse_a_range_reaching_in(&writes)?;
+    refuse_a_repeated_cell(&writes)?;
     refuse_a_repeated_property(&batch.operations)?;
     if write_path == WritePath::TwoPasses {
-        opened.plan(&batch.operations, &land_at, &areas, &named)?;
+        opened.plan(&writes, &named)?;
     }
 
     // Every operation is then asked what it wants before anything is done to
     // a part, so a batch that fails on its last operation has changed nothing
     // for its first.
-    let texts = Texts::of(&land_at);
+    let texts = Texts::of(&writes);
     let sheets = Sheets::of(&texts);
     let asked: Vec<Asked> = batch
         .operations
         .iter()
-        .zip(land_at.into_iter().zip(areas))
+        .zip(writes)
         .enumerate()
-        .map(|(index, (operation, (at, area)))| {
+        .map(|(index, (operation, write))| {
             deciding.reached(|| {
-                let part = at.as_ref().map(|at| format!(" ({})", at.part));
+                let part = write.as_ref().map(|write| format!(" ({})", write.at.part));
                 format!(
                     "deciding: {} of {}{}",
                     index + 1,
@@ -1725,9 +1480,11 @@ fn decided<R: Read + Seek>(
                 named: &named,
                 index,
             };
-            operation
-                .edits(at, area, others, &sheets, opened)
-                .map_err(|err| err.within(operation.within(index)))
+            match write {
+                Some(write) => write.edits(others, &sheets, opened),
+                None => operation.edits(opened),
+            }
+            .map_err(|err| err.within(operation.within(index)))
         })
         .collect::<Result<_>>()?;
 
@@ -1761,24 +1518,17 @@ pub(crate) struct Named {
 }
 
 impl Named {
-    /// What `operations` name, where `land_at` is what each answered to
-    /// [`Operation::at`] and `areas` to [`Operation::area`].
-    fn of(
-        operations: &[Operation],
-        land_at: &[Option<Resolution>],
-        areas: &[Option<Area>],
-    ) -> Self {
-        let spans = operations
+    /// What the operations of a batch name, read as `writes`.
+    fn of(writes: &[Option<CellWrite>]) -> Self {
+        let spans = writes
             .iter()
-            .zip(land_at)
-            .zip(areas)
-            .map(|((operation, at), area)| {
-                let at = at.as_ref()?;
-                let area = area.filter(|_| !operation.is_a_group_write());
-                Some((
-                    at.part.clone(),
-                    area.unwrap_or_else(|| Area::from(at.address.cell)),
-                ))
+            .map(|write| {
+                let write = write.as_ref()?;
+                let area = match write.covers() {
+                    Covers::Range(area, _) => area,
+                    Covers::Cell | Covers::Group(_) => Area::from(write.at.address.cell),
+                };
+                Some((write.at.part.clone(), area))
             })
             .collect::<Vec<_>>();
         let mut areas: BTreeMap<&str, Vec<Area>> = BTreeMap::new();
@@ -1850,10 +1600,12 @@ impl Others<'_> {
 /// cells is checked in time growing with its size, not its square (#168).
 /// The message names the first operation to name the cell again, and the
 /// first to have named it.
-fn refuse_a_repeated_cell(land_at: &[Option<Resolution>]) -> Result<()> {
+fn refuse_a_repeated_cell(writes: &[Option<CellWrite>]) -> Result<()> {
     let mut first: HashMap<(&str, &Address), usize> = HashMap::new();
-    for (later, one) in land_at.iter().enumerate() {
-        let Some(one) = one else { continue };
+    for (later, one) in writes.iter().enumerate() {
+        let Some(CellWrite { at: one, .. }) = one else {
+            continue;
+        };
         match first.entry((one.part.as_str(), &one.address)) {
             Entry::Vacant(vacant) => {
                 vacant.insert(later);
@@ -1921,10 +1673,7 @@ fn reports(operations: &[Operation], asked: &[Asked], applied: &Applied) -> Vec<
             name: edits.at.as_ref().and_then(|at| at.name.clone()),
             address: edits.at.as_ref().map(|at| at.address.clone()),
             changed: *changed,
-            cleared: edits.cleared.clone(),
-            block: edits.block.clone(),
-            strings: *strings,
-            promoted: edits.promoted,
+            detail: strings.map_or_else(|| edits.detail.clone(), Detail::Strings),
         })
         .collect()
 }
@@ -2029,7 +1778,12 @@ fn add_the_new_properties<R: Read + Seek>(
     let (part, held) = opened.properties()?;
     let mut adding: Vec<(usize, &str, properties::Value)> = Vec::new();
     for (index, operation) in wanted.operations().iter().enumerate() {
-        let Operation::PropsSet { name, .. } = operation else {
+        let Operation::PropsSet {
+            name,
+            write_type,
+            value,
+        } = operation
+        else {
             continue;
         };
         let there = match held {
@@ -2037,8 +1791,7 @@ fn add_the_new_properties<R: Read + Seek>(
             true => opened.read_part(&part, |xml| properties::holds(xml, name))?,
         };
         if !there {
-            let value = operation
-                .property_value()
+            let value = property_value(*write_type, value)
                 .map_err(|err| err.within(operation.within(index)))?;
             adding.push((index, name, value));
         }
@@ -2258,12 +2011,8 @@ fn calculated<R: Read + Seek>(full_calc_on_load: bool, opened: &mut Opened<R>) -
         calculation::set_full_calc_on_load(xml, full_calc_on_load)
     })?;
     Ok(Asked {
-        at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
-        insertions: Vec::new(),
-        cleared: None,
-        block: None,
-        promoted: None,
+        ..Asked::default()
     })
 }
 
@@ -2280,18 +2029,14 @@ fn property_written<R: Read + Seek>(
 ) -> Result<Asked> {
     let (part, held) = opened.properties()?;
     if !held {
-        return Ok(nothing_asked());
+        return Ok(Asked::default());
     }
     let written = opened.read_part(&part, |xml| properties::written(xml, name, value))?;
     Ok(match written {
-        None => nothing_asked(),
+        None => Asked::default(),
         Some(splices) => Asked {
-            at: None,
             parts: vec![(part, PartEdit::Splice(splices))],
-            insertions: Vec::new(),
-            cleared: None,
-            block: None,
-            promoted: None,
+            ..Asked::default()
         },
     })
 }
@@ -2308,25 +2053,9 @@ fn property_withdrawn<R: Read + Seek>(name: &str, opened: &mut Opened<R>) -> Res
     };
     let splices = splices.ok_or_else(|| no_such_property(name, opened))?;
     Ok(Asked {
-        at: None,
         parts: vec![(part, PartEdit::Splice(splices))],
-        insertions: Vec::new(),
-        cleared: None,
-        block: None,
-        promoted: None,
+        ..Asked::default()
     })
-}
-
-/// An operation that wants nothing done to any part.
-fn nothing_asked() -> Asked {
-    Asked {
-        at: None,
-        parts: Vec::new(),
-        insertions: Vec::new(),
-        cleared: None,
-        block: None,
-        promoted: None,
-    }
 }
 
 /// Why there is no property called `name` to take out, and what is there
@@ -2619,12 +2348,8 @@ mod tests {
             promote: false,
         };
 
-        let at = Address {
-            sheet: "Inputs".to_owned(),
-            cell: Cell::parse("A1").expect("A1 is a cell"),
-        };
         let err = operation
-            .written(DATES, &at)
+            .read(&opened(&[]))
             .expect_err("hello is not a number")
             .within(operation.within(1));
 
@@ -2818,18 +2543,11 @@ mod tests {
                     "xl/worksheets/sheet1.xml".to_owned(),
                     PartEdit::Splice(vec![splice()]),
                 )],
-                insertions: Vec::new(),
-                cleared: None,
-                block: None,
-                promoted: None,
+                ..Asked::default()
             },
             Asked {
-                at: None,
                 parts: vec![("xl/workbook.xml".to_owned(), PartEdit::Splice(Vec::new()))],
-                insertions: Vec::new(),
-                cleared: None,
-                block: None,
-                promoted: None,
+                ..Asked::default()
             },
         ];
 
@@ -2945,17 +2663,14 @@ mod tests {
     fn a_failure_raised_reading_a_part_comes_back_naming_the_part() {
         let mut opened = opened(&[(SHEET_PART, "<worksheet><sheetData>")]);
         let operation = writing("Inputs!A1", WriteType::Number, "1");
-        let at = operation.at(&opened).expect("the target resolves");
+        let write = [operation.read(&opened).expect("the target resolves")];
 
-        let texts = Texts::of(std::slice::from_ref(&at));
-        let err = operation
-            .edits(
-                at,
-                None,
-                alone(&NONE_NAMED),
-                &Sheets::of(&texts),
-                &mut opened,
-            )
+        let texts = Texts::of(&write);
+        let [Some(write)] = write else {
+            panic!("a set writes a cell");
+        };
+        let err = write
+            .edits(alone(&NONE_NAMED), &Sheets::of(&texts), &mut opened)
             .expect_err("that worksheet part is not valid XML");
 
         assert_eq!(err.code(), ErrorCode::Unreadable);
@@ -2979,12 +2694,8 @@ mod tests {
     /// given to work over.
     fn asking(part: &str, edit: PartEdit) -> Asked {
         Asked {
-            at: None,
             parts: vec![(part.to_owned(), edit)],
-            insertions: Vec::new(),
-            cleared: None,
-            block: None,
-            promoted: None,
+            ..Asked::default()
         }
     }
 
@@ -3079,7 +2790,7 @@ mod tests {
             write_type: WriteType::Text,
             value: "R-1".to_owned(),
         }];
-        let asked = [nothing_asked()];
+        let asked = [Asked::default()];
         let mut wanted = Wanted::of(&operations, &asked).expect("one operation");
 
         add_the_new_properties(&mut opened, &mut wanted).expect("the property is added");
@@ -3122,7 +2833,7 @@ mod tests {
                 value: "2".to_owned(),
             },
         ];
-        let asked = [nothing_asked(), nothing_asked()];
+        let asked = [Asked::default(), Asked::default()];
         let mut wanted = Wanted::of(&operations, &asked).expect("two operations");
 
         add_the_new_properties(&mut opened, &mut wanted).expect("both properties are added");
@@ -3161,7 +2872,7 @@ mod tests {
             write_type: WriteType::Text,
             value: "R-1".to_owned(),
         }];
-        let asked = [nothing_asked()];
+        let asked = [Asked::default()];
         let mut wanted = Wanted::of(&operations, &asked).expect("one operation");
 
         add_the_new_properties(&mut opened, &mut wanted).expect("the property is there");
@@ -3237,21 +2948,21 @@ mod tests {
             replace_formula: false,
             promote: false,
         };
-        let (one, two) = (write("Inputs!A4"), write("Inputs!B4"));
-        let at = |operation: &Operation| {
-            operation
-                .at(&opened)
-                .expect("both cells are in the package")
-        };
-
         let opening = opened.reads();
-        let (at_one, at_two) = (at(&one), at(&two));
-        let texts = Texts::of(&[at_one.clone(), at_two.clone()]);
+        let writes = ["Inputs!A4", "Inputs!B4"].map(|target| {
+            write(target)
+                .read(&opened)
+                .expect("both cells are in the package")
+        });
+        let texts = Texts::of(&writes);
         let sheets = Sheets::of(&texts);
-        one.edits(at_one, None, alone(&NONE_NAMED), &sheets, &mut opened)
+        let [Some(one), Some(two)] = writes else {
+            panic!("each set writes a cell");
+        };
+        one.edits(alone(&NONE_NAMED), &sheets, &mut opened)
             .expect("A4 must be writable");
         let after_one = opened.reads();
-        two.edits(at_two, None, alone(&NONE_NAMED), &sheets, &mut opened)
+        two.edits(alone(&NONE_NAMED), &sheets, &mut opened)
             .expect("B4 must be writable");
 
         assert_eq!(
@@ -3574,10 +3285,10 @@ mod tests {
             Operation::StringsBlank,
         ];
         let asked = [
-            nothing_asked(),
+            Asked::default(),
             asking(CHAIN_PART, PartEdit::Splice(vec![emptying_the_chain()])),
             new_cell("Inputs!A2", 1, 2),
-            nothing_asked(),
+            Asked::default(),
         ];
         let table = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>gone</t></si></sst>"#;
         let settled = |backwards: bool| {
@@ -3642,9 +3353,7 @@ mod tests {
                 style: None,
                 written: Written::text(&cell.a1()),
             }],
-            cleared: None,
-            block: None,
-            promoted: None,
+            detail: Detail::Nothing,
         }
     }
 }

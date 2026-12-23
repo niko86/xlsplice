@@ -45,8 +45,8 @@ XX `internal_error`.
 - The check is on the resolved part and cell, so one cell named by its address
   and again by a defined name anchoring there is one cell.
 - It runs before any part is read, which is why an operation answers where it
-  lands (`Operation::at`) separately from what it wants done
-  (`Operation::edits`). Resolving reads nothing, so the batch pays no I/O to
+  lands separately from what it wants done: `CellWrite::read` and
+  `CellWrite::edits`, `Operation::at` and `Operation::edits` until 2026-12-23. Resolving reads nothing, so the batch pays no I/O to
   hold its operations up against each other.
 - `splice::apply`'s overlap guard stays `internal` and its doc comment now says
   it is an assertion about splices rather than a check on targets, so it is not

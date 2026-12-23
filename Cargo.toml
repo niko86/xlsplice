@@ -45,11 +45,11 @@ quick-xml = { version = "0.42.0", default-features = false }
 # Pinned by `rev`, because the oracle's behaviour is part of what a verdict
 # means, so moving to a newer one is a change to review here. Its cases are
 # ignored, so CI only builds it. How it drives Excel is the crate's ADR-0001.
-# Pin only a commit on excel-oracle's master, so the pin never rests on a
+# Pin only a commit on office-oracle's master, so the pin never rests on a
 # branch that can be deleted: a change needing a new oracle question merges
-# there first. #144 merged pinning a branch's head while excel-oracle#23 was
+# there first. #144 merged pinning a branch's head while niko86/office-oracle#23 was
 # still open.
-excel-oracle = { git = "https://github.com/niko86/excel-oracle", rev = "e09893f9c2582dfcd087da6a85338add5907a81f" }
+office-oracle = { git = "https://github.com/niko86/office-oracle", rev = "769522ba8207cfe8dccade9b4ed6ee65314273ac" }
 # The VBA reader: the fixture hygiene check reads each committed VBA project's
 # compressed streams through it, because compression can split a string that
 # only decompressing makes whole again. Pinned by `rev`, as the oracle is.

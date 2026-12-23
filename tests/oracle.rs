@@ -23,10 +23,10 @@
 //! the line above because that line is the one that is right on both.
 //!
 //! On a machine with no Excel, or an operating system with no backend, they
-//! skip and say so. `EXCEL_ORACLE=require` turns a skip into a failure,
+//! skip and say so. `OFFICE_ORACLE=require` turns a skip into a failure,
 //! for the machine where the oracle is meant to run.
 //!
-//! The oracle itself is the `excel-oracle` crate, which holds how Excel is
+//! The oracle itself is the `office-oracle` crate, which holds how Excel is
 //! driven and the tests of its policy that need no Excel. What is here is
 //! what xlsplice puts in front of it.
 //!
@@ -118,7 +118,7 @@ use std::path::Path;
 
 use std::collections::HashMap;
 
-use excel_oracle::{Protection, Verdict, asked, asked_protection, asked_r1c1, asked_shown};
+use office_oracle::{Protection, Verdict, asked, asked_protection, asked_r1c1, asked_shown};
 use support::container::{
     CALC_CHAIN, CONTENT_TYPES, SHEET1, WORKBOOK, WORKBOOK_RELS, part_text, parts,
 };
@@ -179,7 +179,12 @@ fn assert_verdict(package: &Path, wanted: Verdict, what: &str) -> bool {
     let Some(said) = asked(package) else {
         return false;
     };
-    assert_eq!(said, wanted, "{what}");
+    // A repair is a repair whatever Excel said of it, in whatever language.
+    let agrees = match wanted {
+        Verdict::Repair(_) => matches!(said, Verdict::Repair(_)),
+        _ => said == wanted,
+    };
+    assert!(agrees, "{what}: Excel answered {said:?}, not {wanted:?}");
     true
 }
 
@@ -317,7 +322,11 @@ fn a_worksheet_whose_envelope_is_out_of_order_demands_repair() {
             .written()
     });
 
-    assert_verdict(&broken, Verdict::Repair, "a reordered worksheet envelope");
+    assert_verdict(
+        &broken,
+        Verdict::Repair(None),
+        "a reordered worksheet envelope",
+    );
 }
 
 /// The writes the byte-preservation suites make, put in front of Excel. Each

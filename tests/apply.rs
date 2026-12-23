@@ -124,6 +124,64 @@ fn an_operation_naming_a_sheet_the_package_lacks_names_its_index() {
     assert_same_bytes(&fixture("feature.xlsx"), &package);
 }
 
+/// A batch with two faults fails on the first operation that has one,
+/// whatever kind of fault each is, where neither needs a part read to find:
+/// a caller fixes a batch from the top, and ADR-0005 says so. Each pair puts
+/// a fault of a value in front of one that used to be looked for sooner.
+#[test]
+fn a_batch_with_two_faults_names_the_first_operation_that_has_one() {
+    let package = copy_of("two-faults", "feature.xlsx");
+    let workspace = package.workspace();
+    let file = package.display().to_string();
+    let csv = workspace.file("bad.csv", b"abc\n").display().to_string();
+    let number = r#"{"op": "set", "target": "Inputs!Z90", "type": "number", "value": "abc"}"#;
+    let block = format!(
+        r#"{{"op": "set", "target": "Inputs!Z95", "type": "number", "csv": {}}}"#,
+        serde_json::json!(csv)
+    );
+    let formula = r#"{"op": "set", "target": "Inputs!Z90", "type": "formula", "value": "=A1"}"#;
+    let nowhere = r#"{"op": "set", "target": "Nope!A1", "type": "number", "value": "1"}"#;
+
+    for (label, first, second, named) in [
+        (
+            "a value",
+            number,
+            nowhere,
+            "(set Inputs!Z90): 'abc' is not a number",
+        ),
+        (
+            "a property's value",
+            r#"{"op": "props.set", "name": "Pages", "type": "number", "value": "abc"}"#,
+            nowhere,
+            "(props.set Pages): 'abc' is not a number",
+        ),
+        (
+            "a field",
+            block.as_str(),
+            nowhere,
+            "(set Inputs!Z95): the field at row 1",
+        ),
+        (
+            "a formula",
+            formula,
+            block.as_str(),
+            "(set Inputs!Z90): the formula for Inputs!Z90",
+        ),
+    ] {
+        let batch = batch_file(workspace, "batch.json", &format!("[{first}, {second}]"));
+
+        let out = run(&["apply", &file, &batch, "--json"]);
+
+        assert_eq!(exit_code(&out), 2, "{label}: {}", stdout(&out));
+        let message = json(&out)["error"]["message"].to_string();
+        assert!(
+            message.contains(&format!("operation at index 0 {named}")),
+            "{label}: {message}"
+        );
+    }
+    assert_same_bytes(&fixture("feature.xlsx"), &package);
+}
+
 #[test]
 fn a_dash_reads_the_batch_from_stdin() {
     let package = copy_of("stdin", "feature.xlsx");

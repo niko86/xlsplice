@@ -65,7 +65,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use xlsplice::batch::{self, Batch, Destination, Operation, WriteType};
+use xlsplice::batch::{self, Batch, Destination, Detail, Operation, WriteType};
 use xlsplice::cells::Filter;
 use xlsplice::package::Package;
 use xlsplice::render::render_to;
@@ -440,7 +440,10 @@ fn clear(path: &Path, bytes: u64, rows: u32, dry_run: bool) -> xlsplice::Result<
         &xlsplice::batch::Progress::OFF,
     )?;
     let seconds = started.elapsed().as_secs_f64();
-    let cleared = report.operations[0].cleared.as_ref();
+    let cleared = match &report.operations[0].detail {
+        Detail::Range(cleared) => Some(cleared),
+        _ => None,
+    };
     println!(
         "cleared {range}{}, {} cells and {} formulas, changing {:?}, {:.1} MB of sheet XML, in {:.2} s, {}: {:.0} MB/s",
         if dry_run { " as a dry run" } else { "" },

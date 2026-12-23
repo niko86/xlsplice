@@ -15,7 +15,7 @@
 //! roxmltree's tree borrows the text it was parsed from, so the text and the
 //! tree live in two values, [`Texts`] owning each part's text and [`Sheets`]
 //! borrowing it, made one after the other by the batch before its operations
-//! are asked. That ties [`super::Operation::edits`] to the lifetime of the
+//! are asked. That ties [`CellWrite::edits`] to the lifetime of the
 //! texts, which ADR-0005 put off until a parse was measured to cost; #168
 //! measured it. The text is copied out of the [`Opened`] that holds it,
 //! because the operations after the first still read other parts through
@@ -39,9 +39,9 @@ use std::io::{Read, Seek};
 use roxmltree::Document;
 
 use super::Opened;
+use super::cell_write::CellWrite;
 use crate::array_formulas::ArrayFormulas;
 use crate::error::{Error, Result};
-use crate::target::Resolution;
 use crate::worksheet::{self, Members, RowIndex};
 
 /// The text of each part the batch's operations land in, read once each.
@@ -57,10 +57,10 @@ struct Text {
 }
 
 impl Texts {
-    /// Room for each part that `land_at` names, none of them read yet.
-    pub(crate) fn of(land_at: &[Option<Resolution>]) -> Self {
+    /// Room for each part that `writes` land in, none of them read yet.
+    pub(crate) fn of(writes: &[Option<CellWrite>]) -> Self {
         let mut parts: Vec<(String, OnceCell<Text>)> = Vec::new();
-        for at in land_at.iter().flatten() {
+        for CellWrite { at, .. } in writes.iter().flatten() {
             if !parts.iter().any(|(part, _)| *part == at.part) {
                 parts.push((at.part.clone(), OnceCell::new()));
             }

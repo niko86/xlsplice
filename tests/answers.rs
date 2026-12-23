@@ -19,7 +19,7 @@ use support::library::{envelope, in_text, targets, under_json};
 use support::workspace::Workspace;
 use xlsplice::answer;
 use xlsplice::batch::Destination;
-use xlsplice::batch::{OperationReport, Parts, Report, WriteType};
+use xlsplice::batch::{Detail, OperationReport, Parts, Report, WriteType};
 use xlsplice::reference::{Address, Cell};
 use xlsplice::verb::{self, Trace};
 
@@ -138,20 +138,14 @@ fn an_operation_naming_no_cell_reports_a_null_address_and_one_naming_one_does_no
                     cell: Cell::parse("A1").expect("the test asks for a cell"),
                 }),
                 changed: true,
-                cleared: None,
-                block: None,
-                strings: None,
-                promoted: None,
+                detail: Detail::Nothing,
             },
             OperationReport {
                 target: None,
                 name: None,
                 address: None,
                 changed: true,
-                cleared: None,
-                block: None,
-                strings: None,
-                promoted: None,
+                detail: Detail::Nothing,
             },
         ],
         parts: Parts {

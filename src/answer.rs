@@ -29,7 +29,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
 
-use crate::batch::{OperationReport, Promoted, Report};
+use crate::batch::{Block, Detail, OperationReport, Promoted, Report};
 use crate::cells::{CellReport, ReadCell, SheetReport, Value};
 use crate::diff::{Difference, PartStatus};
 use crate::envelope::{Envelope, JsonStyle};
@@ -1348,42 +1348,49 @@ impl OperationEntry {
         promoting: bool,
     ) -> Self {
         let at = operation.address.as_ref();
-        let cleared = operation.cleared.as_ref();
-        let block = operation.block.as_ref();
-        let range = match (cleared, block) {
-            (Some(cleared), _) => Some((cleared.address(), cleared.area)),
-            (_, Some(block)) => Some((block.address(), block.area)),
+        // What each kind of operation counts: its range, the cells it changed
+        // and the formulas it took out, for one that covers a range.
+        let covered = match &operation.detail {
+            Detail::Range(range) => {
+                Some((range.address(), range.area, range.cells, range.formulas))
+            }
+            Detail::Block(block) => {
+                Some((block.address(), block.area, block.cells(), block.formulas))
+            }
+            Detail::Nothing | Detail::Promoted(_) | Detail::Strings(_) => None,
+        };
+        let block = match &operation.detail {
+            Detail::Block(block) => Some(block),
             _ => None,
         };
-        let counted = |count: Option<usize>| ranged.then_some(count);
-        let of_block = |count: fn(&crate::batch::Block) -> usize| blocked.then(|| block.map(count));
+        let promoted = match operation.detail {
+            Detail::Promoted(promoted) => Some(PromotedEntry::from(promoted)),
+            _ => None,
+        };
+        let strings = match operation.detail {
+            Detail::Strings(strings) => Some(strings),
+            _ => None,
+        };
+        let of_block = |count: fn(&Block) -> usize| blocked.then(|| block.map(count));
         OperationEntry {
-            address: match &range {
-                Some((address, _)) => Some(address.clone()),
+            address: match &covered {
+                Some((address, ..)) => Some(address.clone()),
                 None => at.map(ToString::to_string),
             },
-            cell: match range {
-                Some((_, area)) => Some(area.a1()),
+            cell: match &covered {
+                Some((_, area, ..)) => Some(area.a1()),
                 None => at.map(|address| address.cell.a1()),
             },
-            cells: counted(
-                cleared
-                    .map(|cleared| cleared.cells)
-                    .or(block.map(crate::batch::Block::cells)),
-            ),
+            cells: ranged.then(|| covered.as_ref().map(|(_, _, cells, _)| *cells)),
             changed: operation.changed,
             cleared: of_block(|block| block.cleared),
-            formulas: counted(
-                cleared
-                    .map(|cleared| cleared.formulas)
-                    .or(block.map(|block| block.formulas)),
-            ),
+            formulas: ranged.then(|| covered.as_ref().map(|(.., formulas)| *formulas)),
             inserted: of_block(|block| block.inserted),
             name: operation.name.clone(),
-            promoted: promoting.then(|| operation.promoted.map(PromotedEntry::from)),
+            promoted: promoting.then_some(promoted),
             sheet: at.map(|address| address.sheet.clone()),
             target: operation.target.clone(),
-            strings: blanking.then_some(operation.strings),
+            strings: blanking.then_some(strings),
             written: of_block(|block| block.written),
         }
     }
@@ -1426,23 +1433,14 @@ pub fn written(report: &Report) -> Result<Answer> {
     // entry, in the envelope alone. A report holding a `strings.blank`
     // carries `strings` on every entry and in a column of its own. One
     // holding none is laid out exactly as it was before there were counts.
-    let blocked = report
-        .operations
-        .iter()
-        .any(|operation| operation.block.is_some());
-    let ranged = blocked
-        || report
-            .operations
-            .iter()
-            .any(|operation| operation.cleared.is_some());
-    let blanking = report
-        .operations
-        .iter()
-        .any(|operation| operation.strings.is_some());
-    let promoting = report
-        .operations
-        .iter()
-        .any(|operation| operation.promoted.is_some());
+    let holds = |is: fn(&Detail) -> bool| {
+        let mut operations = report.operations.iter();
+        operations.any(|operation| is(&operation.detail))
+    };
+    let blocked = holds(|detail| matches!(detail, Detail::Block(_)));
+    let ranged = blocked || holds(|detail| matches!(detail, Detail::Range(_)));
+    let blanking = holds(|detail| matches!(detail, Detail::Strings(_)));
+    let promoting = holds(|detail| matches!(detail, Detail::Promoted(_)));
     let payload = WriteReport {
         dry_run: report.dry_run,
         operations: report

@@ -47,19 +47,19 @@ use std::path::{Path, PathBuf};
 
 use roxmltree::Document;
 
+use super::counted::{Landed, counted};
 use super::range::{Swept, judged, spelled};
-use super::{Asked, Opened, PartEdit, WriteType, nowhere_to_put, uncalculated};
+use super::{Asked, Detail, Opened, WriteType, nowhere_to_put};
 use crate::array_formulas::ArrayFormulas;
-use crate::calc_chain::Taken;
 use crate::csv::Records;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, MAX_COLUMN, MAX_ROW};
-use crate::splice::{Element, Splice};
-use crate::sweep::{self, Cells, Census, Counted, Fields, Insertions, Rows, Rule, Sweep};
+use crate::splice::Element;
+use crate::sweep::{Census, Fields, Insertions, Rule};
 use crate::tables::{self, Table};
 use crate::target::Resolution;
 use crate::workbook::DateSystem;
-use crate::worksheet::{self, Located, NewCell, Worksheet};
+use crate::worksheet::{self, Worksheet};
 
 /// What a block came to, for its report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,15 +92,23 @@ impl Block {
     }
 }
 
-/// Refuse a `set` that does not give exactly one of a value and a file, one
-/// giving a value under `auto`, which is for a block alone, and one giving a
-/// file under `formula`, which is written into one cell or over a range,
-/// never from a file.
-pub(super) fn asked_once(
+/// What a `set` gives to write: exactly one of the two.
+pub(super) enum Given<'a> {
+    /// A value, as the caller spelled it.
+    Value(&'a str),
+    /// A CSV file of values.
+    File(&'a Path),
+}
+
+/// What a `set` gives to write, refusing one that does not give exactly one
+/// of a value and a file, one giving a value under `auto`, which is for a
+/// block alone, and one giving a file under `formula`, which is written into
+/// one cell or over a range, never from a file.
+pub(super) fn given<'a>(
     write_type: WriteType,
-    value: &Option<String>,
-    csv: &Option<PathBuf>,
-) -> Result<()> {
+    value: &'a Option<String>,
+    csv: &'a Option<PathBuf>,
+) -> Result<Given<'a>> {
     match (value, csv) {
         (Some(_), None) if write_type == WriteType::Auto => Err(auto_alone()),
         (None, Some(_)) if write_type == WriteType::Formula => Err(Error::usage(
@@ -110,7 +118,8 @@ pub(super) fn asked_once(
              in a batch."
                 .to_owned(),
         )),
-        (Some(_), None) | (None, Some(_)) => Ok(()),
+        (Some(value), None) => Ok(Given::Value(value)),
+        (None, Some(csv)) => Ok(Given::File(csv)),
         _ => Err(Error::usage(
             "a set names what it writes with a value, or with a CSV file of values, \
              --csv on the command line and \"csv\" in a batch: one of the two, and not both."
@@ -212,34 +221,21 @@ pub(super) fn shaped(fields: &Fields, at: &Resolution) -> Result<Area> {
 /// `area`, whose top-left cell is `at`, put in the cells and rows it gives
 /// values that the sheet does not hold, and take the formulas it replaces out
 /// of the calc chain.
-///
-/// Where the first pass walked the part, the block is a sweep, and what it
-/// needs of the sheet is the census the walk took of it (ADR-0012), with what
-/// the second pass needs to put cells in ([`Insertions`]); where the tree reads
-/// the part, the same census is taken off the tree, and the block is a splice
-/// a cell, the cells the part does not hold handed to the batch to put in
-/// with every other operation's ([`Asked::insertions`]). Either way
-/// the census is judged here, by the one function, so the two paths refuse
-/// alike and count alike.
 pub(super) fn written<R: Read + Seek>(
     fields: Fields,
-    at: Option<Resolution>,
-    area: Option<Area>,
+    at: Resolution,
+    area: Area,
     licensed: bool,
     opened: &mut Opened<R>,
 ) -> Result<Asked> {
-    let (Some(at), Some(area)) = (at, area) else {
-        return Err(Error::internal(
-            "a block names a range of cells, and this one was handed none".to_owned(),
-        ));
-    };
-    let landed = landed(&at, area, licensed, Swept::Block, opened, |_, _| {
-        Ok(Rule::Block(fields))
-    })?;
-    let counted = landed.counted;
+    let rule = Rule::Block(fields);
+    let Landed {
+        counted,
+        parts,
+        insertions,
+    } = landed(&at, area, licensed, Swept::Block, rule, opened)?;
     Ok(Asked {
-        promoted: None,
-        block: Some(Block {
+        detail: Detail::Block(Block {
             sheet: at.address.sheet.clone(),
             area,
             written: counted.values,
@@ -248,120 +244,34 @@ pub(super) fn written<R: Read + Seek>(
             formulas: counted.formulas,
         }),
         at: Some(at),
-        parts: landed.parts,
-        insertions: landed.insertions,
-        cleared: None,
-    })
-}
-
-/// What a sweep giving values to the cells of a range comes to: what it
-/// counted of the range, and its edits.
-pub(super) struct Landed {
-    /// What the range held, and what the rule did to it.
-    pub counted: Counted,
-    /// The edits, named by the part each lands in: the sheet, and the calc
-    /// chain where formulas were replaced.
-    pub parts: Vec<(String, PartEdit)>,
-    /// The cells to put in, where the tree reads the part, which the batch
-    /// puts in with every other operation's ([`Asked::insertions`]).
-    pub insertions: Vec<NewCell>,
-}
-
-/// The edits a sweep giving values over the range `area`, whose top-left
-/// cell is `at`, comes to: a block, or a formula written over a range,
-/// which `swept` says, for the words its refusals are made in. Each cell the
-/// sheet holds is put through the sweep's rule, each cell it gives a value
-/// that the sheet does not hold is put in, and the formulas it replaces go
-/// out of the calc chain.
-///
-/// `rule` is asked for the rule once the highest shared group the sheet holds
-/// is known, which is what a formula written over a range takes its group
-/// above, with the package. Where the first pass walked the part, the rule
-/// is a sweep's, and what it needs of the sheet is the census the walk took
-/// of it (ADR-0012), with what the second pass needs to put cells in
-/// ([`Insertions`]); where the tree reads the part, the same census is taken
-/// off the tree with the rule's values, and the edit is a splice a cell, the
-/// cells the part does not hold handed to the batch to put in with every
-/// other operation's ([`Asked::insertions`]). Either way the census is judged
-/// here, by the one function, so the two paths refuse alike and count alike.
-pub(super) fn landed<R: Read + Seek>(
-    at: &Resolution,
-    area: Area,
-    licensed: bool,
-    swept: Swept,
-    opened: &mut Opened<R>,
-    rule: impl FnOnce(Option<u32>, &mut Opened<R>) -> Result<Rule>,
-) -> Result<Landed> {
-    let sheet = at.address.sheet.as_str();
-    let (census, shape, tree, rule) = match opened.census(&at.part, area) {
-        Some(census) => {
-            let shape = opened.read_part(&at.part, |xml| {
-                Shape::of(&worksheet::parsed(xml)?, xml, area, sheet)
-            })?;
-            let rule = rule(census.highest_group, opened)?;
-            (census, shape, None, Some(rule))
-        }
-        None => {
-            // Only a formula written over a range takes a group, so a
-            // block's part is not read for one.
-            let highest = match swept {
-                Swept::Formula => opened.read_part(&at.part, highest_group)?,
-                Swept::Block | Swept::Range => None,
-            };
-            let rows = rule(highest, opened)?
-                .rows(area)?
-                .ok_or_else(|| Error::internal("a sweep giving values gives none".to_owned()))?;
-            let (census, shape, tree) =
-                opened.read_part(&at.part, |xml| counted_off_the_tree(xml, area, rows, sheet))?;
-            (census, shape, Some(tree), None)
-        }
-    };
-    let tables = match shape.table_parts.is_empty() {
-        true => Vec::new(),
-        false => tables::read(opened.package(), &at.part, &shape.table_parts)?,
-    };
-    refused(&census, &shape, &tables, at, area, licensed, swept)
-        .map_err(|err| err.within(&at.part))?;
-
-    let (edit, insertions) = match (tree, rule) {
-        (Some(tree), _) => (PartEdit::Splice(tree.splices), tree.insertions),
-        (None, Some(rule)) => (
-            PartEdit::Sweep {
-                sweeps: vec![Sweep::Cells(Cells {
-                    area,
-                    rule,
-                    counted: census.counted,
-                    insertions: shape.insertions,
-                })],
-                splices: Vec::new(),
-            },
-            Vec::new(),
-        ),
-        (None, None) => {
-            return Err(Error::internal(
-                "a sweep was counted by neither pass nor the tree".to_owned(),
-            ));
-        }
-    };
-    let mut parts = vec![(at.part.clone(), edit)];
-    if census.counted.formulas > 0 {
-        let taken = Taken::Cells(census.formulas);
-        parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
-    }
-    Ok(Landed {
-        counted: census.counted,
         parts,
         insertions,
     })
 }
 
-/// The highest shared group any cell of the part whose text is `xml`
-/// carries, or `None` where none carries one.
-fn highest_group(xml: &str) -> Result<Option<u32>> {
-    let document = worksheet::parsed(xml)?;
-    let mut highest = None;
-    Worksheet::of(&document)?.shared_members(|group, _| highest = highest.max(Some(group)))?;
-    Ok(highest)
+/// The edits a sweep giving values over the range `area`, whose top-left
+/// cell is `at`, comes to: a block, or a formula written over a range, which
+/// `swept` says, for the words its refusals are made in. The range is counted
+/// by `rule`, judged, and then edited ([`super::counted`]).
+pub(super) fn landed<R: Read + Seek>(
+    at: &Resolution,
+    area: Area,
+    licensed: bool,
+    swept: Swept,
+    rule: Rule,
+    opened: &mut Opened<R>,
+) -> Result<Landed> {
+    let sheet = at.address.sheet.as_str();
+    let (count, shape) = counted(opened, at, area, rule, |document, xml| {
+        Shape::of(document, xml, area, sheet)
+    })?;
+    let tables = match shape.table_parts.is_empty() {
+        true => Vec::new(),
+        false => tables::read(opened.package(), &at.part, &shape.table_parts)?,
+    };
+    refused(&count.census, &shape, &tables, at, area, licensed, swept)
+        .map_err(|err| err.within(&at.part))?;
+    count.landed(at, shape.insertions, opened)
 }
 
 /// What a block asks of its sheet besides its census: the array formulas and
@@ -457,82 +367,4 @@ fn refused(
         })),
         _ => Ok(()),
     }
-}
-
-/// What a block comes to on a part the tree reads: the splices that write
-/// every cell of it the sheet holds, and the cells it gives values that the
-/// sheet does not hold, which the batch puts in, into their rows or with
-/// them, together with every other operation's.
-struct OffTheTree {
-    splices: Vec<Splice>,
-    insertions: Vec<NewCell>,
-}
-
-/// The census of the block over `area` of the sheet called `sheet_name`,
-/// taken off the tree of the part whose text is `xml`, the shape of the part,
-/// and what the block comes to on it: a block on a part the tree reads.
-///
-/// The file is read a row at a time, as the first pass reads it, and each
-/// row's cells are put through the sweep's rule with their fields. Each cell
-/// it gives a value that the row does not hold is put in as a single cell's
-/// write puts it in, by the same functions.
-fn counted_off_the_tree(
-    xml: &str,
-    area: Area,
-    mut rows: Rows,
-    sheet_name: &str,
-) -> Result<(Census, Shape, OffTheTree)> {
-    let document = worksheet::parsed(xml)?;
-    let sheet = Worksheet::of(&document)?;
-    let mut held = sheet.held_in(area)?;
-    held.sort_by_key(|(cell, _)| (cell.row(), cell.column()));
-    let mut census = Census::default();
-    let mut tree = OffTheTree {
-        splices: Vec::new(),
-        insertions: Vec::new(),
-    };
-    let mut held = held.into_iter().peekable();
-    for row in area.anchor().row()..=area.far_corner().row() {
-        rows.to(row, |_, _| {})?;
-        let mut columns = Vec::new();
-        while let Some((cell, node)) = held.next_if(|(cell, _)| cell.row() == row) {
-            let ruled = sweep::rule(node, xml, cell, &rows.written(cell)?)?;
-            census.held(cell, &ruled);
-            tree.splices.extend(ruled.splices);
-            columns.push(cell);
-        }
-        let missing = rows.missing(row, |cell| columns.contains(&cell))?;
-        let Some((first, _)) = missing.first() else {
-            continue;
-        };
-        for (cell, _) in &missing {
-            census.inserted(*cell);
-        }
-        let into = match sheet.locate(*first)? {
-            Located::InRow(node) => Some(node),
-            Located::InSheetData(_) => None,
-            // Refused, as a single cell's write into it is.
-            Located::Nowhere => continue,
-            Located::Cell(_) => {
-                return Err(Error::internal(format!(
-                    "{first} was found missing from its row, and the row holds it"
-                )));
-            }
-        };
-        let cells: Vec<NewCell> = missing
-            .into_iter()
-            .map(|(cell, written)| NewCell {
-                at: cell,
-                style: worksheet::style_of_an_absent_cell(into, sheet.column_style(cell.column())),
-                written,
-            })
-            .collect();
-        tree.insertions.extend(cells);
-    }
-    if !census.masters.is_empty() {
-        sheet.shared_members(|group, cell| census.member(area, group, cell))?;
-    }
-    census.done();
-    let shape = Shape::of(&document, xml, area, sheet_name)?;
-    Ok((census, shape, tree))
 }

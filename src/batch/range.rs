@@ -29,15 +29,14 @@
 
 use std::io::{Read, Seek};
 
-use super::{Asked, Opened, Operation, PartEdit, uncalculated};
+use super::cell_write::{CellWrite, Covers};
+use super::counted::{Landed, counted};
+use super::{Asked, Detail, Opened};
 use crate::array_formulas::{ArrayFormula, ArrayFormulas};
-use crate::calc_chain::Taken;
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell, quote_sheet_name, unquote_sheet_name};
-use crate::splice::Splice;
-use crate::sweep::{self, Cells, Census, Insertions, LISTED, Outside, Rule, Sweep};
+use crate::sweep::{Census, Insertions, LISTED, Outside, Rule};
 use crate::target::{Resolution, resolve_sheet};
-use crate::worksheet::{self, Worksheet, Written};
 
 /// What a range clear came to, for its report, and what a formula written
 /// over a range came to, which reports as a range clear does.
@@ -99,10 +98,10 @@ pub(super) fn resolved<R: Read + Seek>(
     opened: &Opened<R>,
     target: &Option<String>,
     range: &Option<String>,
-) -> Result<Option<Resolution>> {
+) -> Result<Resolution> {
     match (target, range) {
-        (Some(target), None) => opened.resolve(target).map(Some),
-        (None, Some(range)) => landing(opened, range).map(Some),
+        (Some(target), None) => opened.resolve(target),
+        (None, Some(range)) => landing(opened, range),
         _ => Err(Error::usage(
             "a clear names what it empties with \"target\", one cell, or with \"range\", a \
              rectangle of cells: one of the two, and not both."
@@ -128,103 +127,36 @@ pub(super) fn landing<R: Read + Seek>(opened: &Opened<R>, range: &str) -> Result
     })
 }
 
-/// The edits that empty every cell of `range` the sheet holds, and take the
-/// formulas they held out of the calc chain.
-///
-/// `at` is what [`resolved`] answered: the range's top-left cell and the part
-/// the range is in.
-///
-/// Where the first pass walked the part, the range is a sweep, and what it
-/// needs of the sheet is the census the walk took of it (ADR-0012); where the
-/// tree reads the part, the same census is taken off the tree, and the range
-/// is a splice a cell. Either way the census is judged here, by the one
-/// function, so the two paths refuse alike and count alike.
+/// The edits that empty every cell of `area` the sheet holds, and take the
+/// formulas they held out of the calc chain. `at` is the range's top-left
+/// cell and the part the range is in.
 pub(super) fn cleared<R: Read + Seek>(
-    range: &str,
-    at: Option<Resolution>,
+    at: Resolution,
+    area: Area,
     licensed: bool,
     opened: &mut Opened<R>,
 ) -> Result<Asked> {
-    let Some(at) = at else {
-        return Err(Error::internal(
-            "a range clear names cells, and this one was handed none".to_owned(),
-        ));
-    };
-    let (_, area) = parsed(range)?;
-    let (census, arrays, splices) = match opened.census(&at.part, area) {
-        Some(census) => {
-            let arrays = opened.read_part(&at.part, |xml| {
-                let document = worksheet::parsed(xml)?;
-                Worksheet::of(&document)?;
-                Ok(ArrayFormulas::of(&document))
-            })?;
-            (census, arrays, None)
-        }
-        None => {
-            let (census, arrays, splices) =
-                opened.read_part(&at.part, |xml| counted_off_the_tree(xml, area))?;
-            (census, arrays, Some(splices))
-        }
-    };
-    judged(&census, &arrays, &at, area, licensed, Swept::Range)
+    let (count, arrays) = counted(opened, &at, area, Rule::Clear, |document, _| {
+        Ok(ArrayFormulas::of(document))
+    })?;
+    judged(&count.census, &arrays, &at, area, licensed, Swept::Range)
         .map_err(|err| err.within(&at.part))?;
-
-    let edit = match splices {
-        Some(splices) => PartEdit::Splice(splices),
-        None => PartEdit::Sweep {
-            sweeps: vec![Sweep::Cells(Cells {
-                area,
-                rule: Rule::Clear,
-                counted: census.counted,
-                insertions: Insertions::default(),
-            })],
-            splices: Vec::new(),
-        },
-    };
-    let mut parts = vec![(at.part.clone(), edit)];
-    if census.counted.formulas > 0 {
-        let taken = Taken::Cells(census.formulas);
-        parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
-    }
+    let Landed {
+        counted,
+        parts,
+        insertions,
+    } = count.landed(&at, Insertions::default(), opened)?;
     Ok(Asked {
-        cleared: Some(Cleared {
+        detail: Detail::Range(Cleared {
             sheet: at.address.sheet.clone(),
             area: area.top_left_first(),
-            cells: census.counted.cells,
-            formulas: census.counted.formulas,
+            cells: counted.cells,
+            formulas: counted.formulas,
         }),
         at: Some(at),
         parts,
-        insertions: Vec::new(),
-        block: None,
-        promoted: None,
+        insertions,
     })
-}
-
-/// The census of `area` taken off the tree of the part whose text is `xml`,
-/// the array formulas and data tables the part holds, and the splices that
-/// empty every cell of the range: a range clear of a part the tree reads.
-///
-/// Each cell the range holds goes through the sweep's rule, the function the
-/// first pass puts each through as it walks a part. A group's members are
-/// every cell carrying its `si`, found by one walk of the whole sheet, made
-/// only when the range holds a master; the range a master carries is never
-/// read.
-fn counted_off_the_tree(xml: &str, area: Area) -> Result<(Census, ArrayFormulas, Vec<Splice>)> {
-    let document = worksheet::parsed(xml)?;
-    let sheet = Worksheet::of(&document)?;
-    let mut census = Census::default();
-    let mut splices = Vec::new();
-    for (cell, node) in sheet.held_in(area)? {
-        let emptied = sweep::rule(node, xml, cell, &Written::Nothing)?;
-        census.held(cell, &emptied);
-        splices.extend(emptied.splices);
-    }
-    if !census.masters.is_empty() {
-        sheet.shared_members(|group, cell| census.member(area, group, cell))?;
-    }
-    census.done();
-    Ok((census, ArrayFormulas::of(&document), splices))
 }
 
 /// What a sweep of cells is, for the words its refusals are made in: a
@@ -238,19 +170,6 @@ pub(super) enum Swept {
 }
 
 impl Swept {
-    /// What sweeping `operation` is, where it sweeps the range it covers:
-    /// `None` for a group write, whose range is swept by the rules of
-    /// [`super::group_write`], and for an operation naming no range, whose
-    /// range [`Operation::area`] gives as none.
-    pub(super) fn by(operation: &Operation) -> Option<Self> {
-        match operation {
-            _ if operation.is_a_group_write() => None,
-            Operation::Set { range: Some(_), .. } => Some(Swept::Formula),
-            Operation::Set { .. } => Some(Swept::Block),
-            _ => Some(Swept::Range),
-        }
-    }
-
     /// What a refusal calls the cells it covers.
     pub(super) fn noun(self) -> &'static str {
         match self {
@@ -435,27 +354,26 @@ fn array_cut(
 /// ADR-0004's refusal of one cell named twice, extended to rectangles: a range
 /// clear is the clear of every cell in it, and a block the write of every
 /// cell in it, so a write inside either is that cell named twice. Made on
-/// what the operations resolved to, and the range each covers (`areas`),
-/// before any part is read. Two operations naming one cell each are left to
+/// what the operations resolved to, and the range each covers, before any
+/// part is read. Two operations naming one cell each are left to
 /// the check that has always refused them, which says it in its own words.
-pub(super) fn refuse_a_cell_inside_a_range(
-    operations: &[Operation],
-    land_at: &[Option<Resolution>],
-    areas: &[Option<Area>],
-) -> Result<()> {
+pub(super) fn refuse_a_cell_inside_a_range(writes: &[Option<CellWrite>]) -> Result<()> {
     // Where each operation lands, and the range it covers, if it covers one.
     type Span<'a> = Option<(&'a Resolution, Option<(Area, Swept)>)>;
-    let spans: Vec<Span> = operations
+    let spans: Vec<Span> = writes
         .iter()
-        .zip(land_at)
-        .zip(areas)
-        .map(|((operation, at), area)| {
-            // A group write reaches the members of its group alone, which
-            // are known only once its range is read, and refuses another
-            // operation naming one there (see [`super::group_write`]); a cell
-            // of the range that is no member is free to a single cell's write.
-            // So it is held here to its master alone.
-            at.as_ref().map(|at| (at, area.zip(Swept::by(operation))))
+        .map(|write| {
+            let write = write.as_ref()?;
+            let range = match write.covers() {
+                Covers::Range(area, swept) => Some((area, swept)),
+                // A group write reaches the members of its group alone, which
+                // are known only once its range is read, and refuses another
+                // operation naming one there (see [`super::group_write`]); a
+                // cell of the range that is no member is free to a single
+                // cell's write. So it is held here to its master alone.
+                Covers::Cell | Covers::Group(_) => None,
+            };
+            Some((&write.at, range))
         })
         .collect();
     // A pair is refused only where one of the two covers a range, so an

@@ -38,17 +38,15 @@
 
 use std::io::{Read, Seek};
 
+use super::cell_write::{CellWrite, Covers};
+use super::counted::{Landed, counted};
 use super::range::{Swept, spelled};
-use super::{
-    Asked, Cleared, Opened, Operation, Others, PartEdit, WriteType, read_formula, uncalculated,
-};
-use crate::calc_chain::Taken;
+use super::{Asked, Cleared, Detail, Opened, Others, WriteType};
 use crate::error::{Error, Result};
 use crate::reference::{Address, Area, Cell};
-use crate::splice::Splice;
-use crate::sweep::{self, Cells, Census, GroupText, Insertions, Rule, Sweep};
+use crate::sweep::{Census, GroupText, Insertions, Rule};
 use crate::target::Resolution;
-use crate::worksheet::{self, Formula, FormulaRole, Located, Worksheet, Written, formula_of};
+use crate::worksheet::{self, Formula, FormulaRole, Located, Worksheet, formula_of};
 
 /// Refuse a `set` naming a group that no group write can be, whatever the
 /// package holds: one naming a range besides, or of a type other than
@@ -78,60 +76,40 @@ pub(super) fn area(group: &str) -> Option<Area> {
 }
 
 /// The rule the first pass counts a group write of `text` at `master` by,
-/// before the group is known, or `None` where the text cannot be written,
-/// which the write is refused for before the range is counted.
-pub(super) fn counted_as(master: &Address, text: &str) -> Option<Rule> {
-    let Ok(Written::Formula(text)) = read_formula(text, master) else {
-        return None;
-    };
-    Some(Rule::Group(GroupText {
-        master: master.cell,
+/// before the master has been read and has said which group it is.
+pub(super) fn before_its_group(master: Cell, text: String) -> Rule {
+    Rule::Group(GroupText {
+        master,
         text,
         group: None,
-    }))
+    })
 }
 
 /// The edits that give the group mastered at `at` the formula `text`, where
 /// `group` is the range the caller says the master carries and `area` what
 /// it reads as, and take every member's calc chain entry out.
 pub(super) fn written<R: Read + Seek>(
-    text: &str,
+    text: String,
     group: &str,
-    at: Option<Resolution>,
+    at: Resolution,
     area: Option<Area>,
     licensed: bool,
     others: Others,
     opened: &mut Opened<R>,
 ) -> Result<Asked> {
-    let Some(at) = at else {
-        return Err(Error::internal(
-            "a group write names its master, and this one was handed none".to_owned(),
-        ));
-    };
-    let Written::Formula(text) = read_formula(text, &at.address)? else {
-        return Err(Error::internal(
-            "a formula's text was read as something else".to_owned(),
-        ));
-    };
     let master = opened.read_part(&at.part, |xml| master_of(xml, &at, group, licensed))?;
     let (Some(area), Some(si)) = (area, master.group) else {
         return Err(Error::internal(
             "a master judged to carry the group named has no group or no range".to_owned(),
         ));
     };
-    let rule = GroupText {
+    let rule = Rule::Group(GroupText {
         master: at.address.cell,
         text,
         group: Some(si),
-    };
-    let (census, splices) = match opened.census(&at.part, area) {
-        Some(census) => (census.of_group(si), None),
-        None => {
-            let (census, splices) =
-                opened.read_part(&at.part, |xml| counted_off_the_tree(xml, area, &rule))?;
-            (census, Some(splices))
-        }
-    };
+    });
+    let (count, ()) = counted(opened, &at, area, rule, |_, _| Ok(()))?;
+    let census = &count.census;
     if let Some(outside) = census.outside.get(&si).and_then(|left| left.first.first()) {
         return Err(Error::refused(format!(
             "shared group {si}, mastered at {} over {}, has a member outside that range, {}, \
@@ -144,36 +122,23 @@ pub(super) fn written<R: Read + Seek>(
         ))
         .within(&at.part));
     }
-    refuse_a_member_named_twice(&census, &at, area, &others)?;
+    refuse_a_member_named_twice(census, &at, area, &others)?;
 
-    let edit = match splices {
-        Some(splices) => PartEdit::Splice(splices),
-        None => PartEdit::Sweep {
-            sweeps: vec![Sweep::Cells(Cells {
-                area,
-                rule: Rule::Group(rule),
-                counted: census.counted,
-                insertions: Insertions::default(),
-            })],
-            splices: Vec::new(),
-        },
-    };
-    // The master is a member, so there is always an entry to take out.
-    let mut parts = vec![(at.part.clone(), edit)];
-    let taken = Taken::Cells(census.formulas);
-    parts.extend(uncalculated(opened, &at.address.sheet, taken)?);
+    let Landed {
+        counted,
+        parts,
+        insertions,
+    } = count.landed(&at, Insertions::default(), opened)?;
     Ok(Asked {
-        cleared: Some(Cleared {
+        detail: Detail::Range(Cleared {
             sheet: at.address.sheet.clone(),
             area,
-            cells: census.counted.formulas,
-            formulas: census.counted.formulas,
+            cells: counted.formulas,
+            formulas: counted.formulas,
         }),
         at: Some(at),
         parts,
-        insertions: Vec::new(),
-        block: None,
-        promoted: None,
+        insertions,
     })
 }
 
@@ -248,27 +213,6 @@ pub(super) fn holding(formula: Option<&Formula>) -> String {
     }
 }
 
-/// The census of `area` taken off the tree of the part whose text is `xml`,
-/// and the splices that give each member `rule`'s text: a group write to a
-/// part the tree reads. Each cell the range holds goes through the sweep's
-/// rule, as the first pass puts each through as it walks a part, and the
-/// members of every group outside the range are found by one walk of the
-/// whole sheet.
-fn counted_off_the_tree(xml: &str, area: Area, rule: &GroupText) -> Result<(Census, Vec<Splice>)> {
-    let document = worksheet::parsed(xml)?;
-    let sheet = Worksheet::of(&document)?;
-    let mut census = Census::default();
-    let mut splices = Vec::new();
-    for (cell, node) in sheet.held_in(area)? {
-        let given = sweep::rule(node, xml, cell, &rule.written(cell))?;
-        census.held(cell, &given);
-        splices.extend(given.splices);
-    }
-    sheet.shared_members(|group, cell| census.member(area, group, cell))?;
-    census.done();
-    Ok((census, splices))
-}
-
 /// Refuse a batch another of whose operations names a member of the group
 /// `census` counted over `area`: the write gives the member new text, and the
 /// other operation asks it something else over the same snapshot (ADR-0004).
@@ -314,19 +258,17 @@ fn named(at: &Resolution, cell: Cell) -> Address {
 /// (ADR-0012). So the refusal is made on the ranges, before any part is read,
 /// whether the cell they share is a member or not. A single cell's write or
 /// clear is no sweep, and is refused only where it names a member, once the
-/// range is counted ([`refuse_a_member_named_twice`]). `areas` is the range
-/// each operation covers, a group write's being its group.
-pub(super) fn refuse_a_range_reaching_in(
-    operations: &[Operation],
-    land_at: &[Option<Resolution>],
-    areas: &[Option<Area>],
-) -> Result<()> {
+/// range is counted ([`refuse_a_member_named_twice`]).
+pub(super) fn refuse_a_range_reaching_in(writes: &[Option<CellWrite>]) -> Result<()> {
     let swept = |index: usize| -> Option<(&Resolution, Area, Option<Swept>)> {
-        let at = land_at.get(index)?.as_ref()?;
-        let area = (*areas.get(index)?)?;
-        Some((at, area, Swept::by(operations.get(index)?)))
+        let write = writes.get(index)?.as_ref()?;
+        match write.covers() {
+            Covers::Cell => None,
+            Covers::Range(area, swept) => Some((&write.at, area, Some(swept))),
+            Covers::Group(area) => Some((&write.at, area?, None)),
+        }
     };
-    for later in 0..operations.len() {
+    for later in 0..writes.len() {
         let Some((one, one_area, one_swept)) = swept(later) else {
             continue;
         };
